@@ -2503,6 +2503,15 @@ DEFAULT_CONFIG = {
         #             and computer_use then act OUTSIDE the terminal sandbox. Explicit opt-in.
         # The sandbox image needs the desktop stack: nousresearch/hermes-sandbox:desktop.
         "placement": "auto",
+        # Empty uses the local Xvnc socket. Otherwise attach to host:port (IPv6: [host]:port).
+        "remote_endpoint": "",
+        # Prefer HERMES_BOT_DESKTOP_REMOTE_PASSWORD in this profile's .env (env > config).
+        # Empty requires RFB None auth. Never returned by display.status.
+        "remote_password": "",
+        # Allow an SSH-forwarded loopback port only with explicit opt-in.
+        "remote_allow_loopback": False,
+        # Warn once when unencrypted RFB goes to an address outside private/tailnet networks.
+        "remote_warn_public": True,
     },
     "computer_use": {
         # cua-driver's upstream PostHog telemetry defaults ON; Hermes sets
@@ -2719,6 +2728,8 @@ from hermes_cli.config_defaults_env import OptionalEnvVars, _base_url, _env, _ms
 # checklists; category: provider|tool|skill|messaging|setting, advanced=True hides from checklists,
 # tools=[...] lists the model tools the key unlocks. Provider entries: config_provider_env (on first read).
 OPTIONAL_ENV_VARS = OptionalEnvVars({
+    "HERMES_BOT_DESKTOP_REMOTE_PASSWORD": _setting(
+        "Bot Desktop remote RFB password", "Remote RFB password", None, password=True),
     # ── Provider (handled in provider selection, not shown in checklists) ──
     "NOUS_BASE_URL": _base_url("Nous Portal"),
     "HERMES_ANON_API_SECRET": _env(

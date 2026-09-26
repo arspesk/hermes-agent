@@ -18,8 +18,8 @@ THUMB_MAX = (960, 600)
 _grab_lock = threading.Lock()
 
 
-def thumbnail_data_url(max_size: tuple[int, int] = THUMB_MAX, quality: int = 72) -> Optional[str]:
-    """``data:image/jpeg;base64,...`` of the running screen, or ``None`` when no screen is up."""
+def _local_grab(max_size: tuple[int, int], quality: int):
+    """The local (Xvnc) screen: a PIL image, a ready data URL (sandbox screen), or ``None`` when no screen is up."""
     env = runtime.published_env()
     display = env.get("DISPLAY")
     if not display:
@@ -41,12 +41,25 @@ def thumbnail_data_url(max_size: tuple[int, int] = THUMB_MAX, quality: int = 72)
         if env.get("XAUTHORITY"):
             os.environ["XAUTHORITY"] = env["XAUTHORITY"]
         try:
-            image = ImageGrab.grab(xdisplay=display)
+            return ImageGrab.grab(xdisplay=display)
         finally:
             if previous is None:
                 os.environ.pop("XAUTHORITY", None)
             else:
                 os.environ["XAUTHORITY"] = previous
+
+
+def thumbnail_data_url(max_size: tuple[int, int] = THUMB_MAX, quality: int = 72) -> Optional[str]:
+    """``data:image/jpeg;base64,...`` of the running screen, or ``None`` when no screen is up."""
+    endpoint = runtime.remote_endpoint()
+    if endpoint is not None:
+        import asyncio
+        from tools.bot_desktop.rfb_thumbnail import grab
+        image = asyncio.run(grab(endpoint, runtime.remote_password()))
+    else:
+        image = _local_grab(max_size, quality)
+        if isinstance(image, str) or image is None:
+            return image
     image.thumbnail(max_size)
     buf = io.BytesIO()
     image.convert("RGB").save(buf, "JPEG", quality=quality, optimize=True)
