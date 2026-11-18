@@ -427,8 +427,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         from agent.skill_utils import parse_config_string_list
         enabled = self._resolve_enabled_toolsets_for_source(user_config, source, platform_key)
         disabled = parse_config_string_list((user_config.get("agent") or {}).get("disabled_toolsets")) or None
+        # local patch 2026-09-24 nsfw-v2: ephemeral channels drop the memory
+        # and skills toolsets (memory tool, skill_manage writes, nudges).
+        # Shared by _run_agent and /background, so both stay isolated.
+        if self._source_is_ephemeral(source):
+            disabled = sorted(
+                set(disabled or ()) | set(self._EPHEMERAL_DISABLED_TOOLSETS)
+            )
         return enabled, disabled
-
 
     def _mcp_reload_refresh_cached_agents(self, multiplex: bool, profile) -> None:
         """Refresh cached agents so existing sessions see new MCP tools on their next turn without

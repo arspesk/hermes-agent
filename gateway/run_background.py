@@ -59,6 +59,10 @@ class GatewayBackgroundMixin:
 
             platform_key = _platform_config_key(source.platform)
             enabled_toolsets, disabled_toolsets = self._resolve_turn_toolsets(user_config, source, platform_key)
+            # local patch 2026-09-24 nsfw-v2: /background in an ephemeral
+            # channel is isolated the same way as a normal turn (toolsets are
+            # dropped inside _resolve_turn_toolsets).
+            _bg_ephemeral = self._source_is_ephemeral(source)
             pr = self._provider_routing
             max_iterations = _current_max_iterations()
             reasoning_config = self._resolve_session_reasoning_config(source=source, model=model)
@@ -108,8 +112,18 @@ class GatewayBackgroundMixin:
                     session_db=getattr(self._session_db, "_db", self._session_db),
                     # Reload from disk — do not reuse the startup snapshot.
                     # See #60955.
-                    fallback_model=self._refresh_fallback_model(),
+                    fallback_model=self._fallback_for_source(source),  # nsfw-nofallback
+                    # local patch 2026-09-24 nsfw-v2 (see _source_is_ephemeral)
+                    skip_memory=_bg_ephemeral,
+                    skip_background_review=_bg_ephemeral,
                 )
+                if _bg_ephemeral:
+                    # The background session row is created lazily by the
+                    # agent from this dict, so it is born marked.
+                    agent._session_init_model_config = dict(
+                        getattr(agent, "_session_init_model_config", None) or {},
+                        _ephemeral=True,
+                    )
                 # Built outside the turn wiring, so it takes its chat's Daybreak verdicts here.
                 agent.daybreak_surface = self._daybreak_surface(source) is True
                 agent.daybreak = self._load_daybreak(source) is True

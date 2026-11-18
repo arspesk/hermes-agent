@@ -154,7 +154,7 @@ class GatewaySessionAgentMixin:
         )
 
     def _build_fresh_agent(self, turn_route, platform_key, combined_ephemeral, max_iterations,
-                           reasoning_config, pr, skip_context_files):
+                           reasoning_config, pr, skip_context_files, _ephemeral_session=False):
         from gateway.run import _checkpoint_agent_kwargs
         ctx = self._ctx
         runner = self._runner
@@ -182,11 +182,15 @@ class GatewaySessionAgentMixin:
             session_db=getattr(runner._session_db, "_db", runner._session_db),
             # Reload from disk — do not reuse the startup snapshot.
             # See #60955.
-            fallback_model=None if api_runtime_locked() else self._runner._refresh_fallback_model(),
+            fallback_model=None if api_runtime_locked() else self._runner._fallback_for_source(src),  # nsfw-nofallback
             skip_context_files=skip_context_files,
             # Keep the persona even with minimal context: soul identity is one small file.
             load_soul_identity=not bool(policy and policy.ignore_rules),
-            skip_memory=bool(policy and policy.ignore_rules),
+            # local patch 2026-09-24 nsfw-v2: ephemeral sessions get no memory provider (no
+            # recall/prefetch, no sync_turn/retain, no session-end extraction) and no background
+            # review fork.
+            skip_memory=bool(policy and policy.ignore_rules) or _ephemeral_session,
+            skip_background_review=_ephemeral_session,
             pass_session_id=bool(policy and policy.pass_session_id),
             # A local session's frozen budget (`--run-budget` / its profile's agent.run_budget_seconds);
             # None leaves the agent reading the owner's config, as before.
@@ -199,9 +203,18 @@ class GatewaySessionAgentMixin:
         ctx = self._ctx
         runner = self._runner
         skip_context_files = self._skip_context_files(platform_key)
+        # local patch 2026-09-24 nsfw-v2: ephemeral (memory-isolated) channel.
+        # Folded into the cache signature so a cached non-ephemeral agent is
+        # never reused for an ephemeral session (and vice versa); the session
+        # row is marked durably before any of this turn's messages land.
+        _ephemeral_session = runner._source_is_ephemeral(ctx.source)
+        _sig_cache_keys = runner._extract_cache_busting_config(ctx.user_config)
+        if _ephemeral_session:
+            _sig_cache_keys = dict(_sig_cache_keys or {}, _nsfw_v2_ephemeral=True)
+            runner._mark_session_ephemeral(ctx.session_id)
         sig = runner._agent_config_signature(
             turn_route["model"], turn_route["runtime"], ctx.enabled_toolsets, combined_ephemeral,
-            cache_keys=runner._extract_cache_busting_config(ctx.user_config),
+            cache_keys=_sig_cache_keys,
             user_id=getattr(ctx.source, "user_id", None),
             user_id_alt=getattr(ctx.source, "user_id_alt", None),
             skip_context_files=skip_context_files,
@@ -222,7 +235,8 @@ class GatewaySessionAgentMixin:
             with cache_lock:
                 cache.pop(ctx.session_key, None)
         if found.reused and agent is not None:
-            self._runner._apply_fallback_chain_to_agent(agent, None if locked else runner._refresh_fallback_model())
+            self._runner._apply_fallback_chain_to_agent(
+                agent, None if locked else runner._fallback_for_source(ctx.source))  # nsfw-nofallback
         if found.evicted is not None:
             self._release_evicted_agent(found.evicted)
         if agent is None:
@@ -235,7 +249,15 @@ class GatewaySessionAgentMixin:
             with gateway_delegation_inline_scope(inline):
                 agent = self._build_fresh_agent(
                     turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
-                    skip_context_files,
+                    skip_context_files, _ephemeral_session=_ephemeral_session,
+                )
+            if _ephemeral_session:
+                # Rows the agent creates itself (compression continuations,
+                # degraded-DB lazy creation) are seeded from this dict, so
+                # they are born carrying the durable marker too.
+                agent._session_init_model_config = dict(
+                    getattr(agent, "_session_init_model_config", None) or {},
+                    _ephemeral=True,
                 )
             if cache_lock and cache is not None:
                 with cache_lock:

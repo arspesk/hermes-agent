@@ -403,13 +403,41 @@ class ChannelOverride:
     provider: Optional[str] = None
     system_prompt: Optional[str] = None
     allow_silence: Optional[bool] = None
+    # local patch 2026-09-24 nsfw-v2: memory-isolated channel. Sessions whose
+    # resolved override (threads inherit the parent entry) is ephemeral get no
+    # memory-provider recall/retain, no memory/skills toolsets, no background
+    # review, and are hidden from session_search in other sessions.
+    ephemeral: bool = False
+    # local patch 2026-10-21 nsfw-nofallback (re-port to v0.22): sessions whose
+    # resolved override (threads inherit the parent entry) sets no_fallback get
+    # an EMPTY fallback chain, so a local-model failure errors instead of
+    # silently routing the conversation to a cloud provider.
+    no_fallback: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {k: v for k, v in asdict(self).items() if v is not None}
+        # local patch 2026-09-24 nsfw-v2: ``ephemeral`` is written only when set,
+        # so a plain override serialises exactly as before.
+        return {
+            k: v for k, v in asdict(self).items()
+            if v is not None and not (k in ("ephemeral", "no_fallback") and not v)
+        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ChannelOverride":
-        return cls(**{f.name: data.get(f.name) for f in fields(cls)}) if data else cls()
+        if not data:
+            return cls()
+        # local patch 2026-09-24 nsfw-v2: tolerate YAML/env string booleans.
+        _eph = data.get("ephemeral", False)
+        if isinstance(_eph, str):
+            _eph = _eph.strip().lower() in ("1", "true", "yes", "on")
+        _nf = data.get("no_fallback", False)
+        if isinstance(_nf, str):
+            _nf = _nf.strip().lower() in ("1", "true", "yes", "on")
+        return cls(
+            **{f.name: data.get(f.name) for f in fields(cls) if f.name not in ("ephemeral", "no_fallback")},
+            ephemeral=bool(_eph),
+            no_fallback=bool(_nf),
+        )
 
 
 # Platforms whose primary credential is ``PlatformConfig.token`` → its env var (empty-token

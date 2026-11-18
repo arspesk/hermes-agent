@@ -300,6 +300,99 @@ class GatewayConfigLoadersMixin:
             return (override.system_prompt or "").strip()
         return self._load_ephemeral_system_prompt()
 
+    # local patch 2026-09-24 nsfw-v2: memory-isolated ("ephemeral") channels.
+    # Toolsets an ephemeral session never gets: no memory writes, no skill
+    # writes (skills is one toolset, so skill reads go with it) — and with
+    # skill_manage absent the skill-creation nudge can never fire either.
+    _EPHEMERAL_DISABLED_TOOLSETS = ("memory", "skills")
+
+    def _source_is_ephemeral(self, source: Optional[SessionSource]) -> bool:
+        """True when *source* resolves to a ``channel_overrides`` entry with
+        ``ephemeral: true`` (threads inherit their parent channel's entry)."""
+        from gateway.run import _get_channel_override
+        config = getattr(self, "config", None)
+        if not config or source is None:
+            return False
+        try:
+            override = _get_channel_override(
+                config,
+                source.platform,
+                str(source.chat_id) if source.chat_id else "",
+                thread_id=(
+                    str(source.thread_id)
+                    if getattr(source, "thread_id", None)
+                    else None
+                ),
+                parent_id=(
+                    str(source.parent_chat_id)
+                    if getattr(source, "parent_chat_id", None)
+                    else None
+                ),
+            )
+        except Exception:
+            return False
+        return bool(getattr(override, "ephemeral", False))
+
+    def _source_no_fallback(self, source: Optional[SessionSource]) -> bool:
+        """True when *source* resolves to a ``channel_overrides`` entry with
+        ``no_fallback: true`` (threads inherit their parent channel's entry).
+        local patch 2026-10-21 nsfw-nofallback."""
+        from gateway.run import _get_channel_override
+        config = getattr(self, "config", None)
+        if not config or source is None:
+            return False
+        try:
+            override = _get_channel_override(
+                config,
+                source.platform,
+                str(source.chat_id) if source.chat_id else "",
+                thread_id=str(source.thread_id) if getattr(source, "thread_id", None) else None,
+                parent_id=str(source.parent_chat_id) if getattr(source, "parent_chat_id", None) else None,
+            )
+        except Exception:
+            return False
+        return bool(getattr(override, "no_fallback", False))
+
+    def _fallback_for_source(self, source: Optional[SessionSource]) -> list | None:
+        """Fallback chain for *source*: empty for ``no_fallback`` channels, else the refreshed chain.
+        local patch 2026-10-21 nsfw-nofallback."""
+        if self._source_no_fallback(source):
+            return None
+        return self._refresh_fallback_model()
+
+    def _mark_session_ephemeral(self, session_id: Optional[str]) -> None:
+        """Durably flag *session_id* as ephemeral in state.db.
+
+        Written as a ``_ephemeral`` marker in ``sessions.model_config`` (the
+        same merge-safe JSON the ``_delegate_from`` lineage marker uses) so
+        session_search and the nsfw wipe can recognise the session after a
+        restart even if the channel config later changes. Idempotent; one
+        write per session per process.
+        """
+        if not session_id:
+            return
+        marked = getattr(self, "_ephemeral_marked_session_ids", None)
+        if marked is None:
+            marked = set()
+            self._ephemeral_marked_session_ids = marked
+        if session_id in marked:
+            return
+        db = getattr(self, "_session_db", None)
+        db = getattr(db, "_db", db)
+        patch = getattr(db, "patch_session_model_config", None)
+        if not callable(patch):
+            return
+        try:
+            getter = getattr(db, "get_session", None)
+            if callable(getter) and not getter(session_id):
+                return  # row not created yet — retried on the next turn
+            patch(session_id, {"_ephemeral": True})
+            marked.add(session_id)
+        except Exception:
+            logger.debug(
+                "Failed to mark session %s ephemeral", session_id, exc_info=True
+            )
+
     @staticmethod
     def _load_reasoning_config(model: str = "") -> dict | None:
         """Reasoning effort from config.yaml via :func:`hermes_constants.resolve_reasoning_config`.

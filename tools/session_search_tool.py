@@ -213,6 +213,41 @@ def _session_left_live_context(db, session_id: str) -> bool:
     return end_reason == "compression" or end_reason in _FRESH_RESET_END_REASONS
 
 
+def _ephemeral_hidden(
+    db,
+    session_id: Optional[str],
+    current_lineage_root: Optional[str] = None,
+    memo: Optional[dict[str, bool]] = None,
+) -> bool:
+    """True when *session_id* is an ephemeral session outside the caller's lineage.
+
+    local patch 2026-09-24 nsfw-v2: sessions from ``ephemeral`` channels
+    (``channel_overrides.<id>.ephemeral``; see ``gateway.ephemeral``) never
+    surface in session_search from any other session. The session itself (its
+    own compression/reset lineage) can still search its own history.
+    """
+    if not session_id:
+        return False
+    if memo is not None and session_id in memo:
+        return memo[session_id]
+    hidden = False
+    try:
+        from gateway.ephemeral import session_row_is_ephemeral
+
+        meta = db.get_session(session_id) or {}
+        if meta and session_row_is_ephemeral(meta):
+            hidden = not (
+                current_lineage_root
+                and _resolve_lineage(db, session_id) == current_lineage_root
+            )
+    except Exception:
+        logging.debug("ephemeral check failed for %s", session_id, exc_info=True)
+        hidden = False
+    if memo is not None:
+        memo[session_id] = hidden
+    return hidden
+
+
 def _get_message_storage_state(db, message_id) -> Optional[dict[str, Any]]:
     """Owning session and visibility flags for *message_id* (None if missing/error)."""
     def _lookup():
@@ -449,6 +484,12 @@ def _discover(db, query: str, role_filter: Optional[list[str]], limit: int, sort
     current_lineage_root = _resolve_lineage(db, current_session_id) if current_session_id else None
     excluded_roots = _excluded_lineage_roots(db, exclude_session_ids or [])
     title_result = _title_match_result(db, query, current_lineage_root)
+    # local patch 2026-09-24 nsfw-v2: drop ephemeral-session hits.
+    _eph_memo: dict[str, bool] = {}
+    if title_result and _ephemeral_hidden(
+        db, title_result.get("session_id"), current_lineage_root, _eph_memo
+    ):
+        title_result = None
     # FTS rows are time-bounded in SQL (_search_filter_clauses); the title match bypasses that
     # query, so it is the one place the window is re-checked in Python.
     if title_result:
@@ -491,6 +532,8 @@ def _discover(db, query: str, role_filter: Optional[list[str]], limit: int, sort
         raw_sid, resolved_sid = r["session_id"], _resolve_lineage(db, r["session_id"])
         if raw_sid in excluded_roots or resolved_sid in excluded_roots:
             continue
+        if _ephemeral_hidden(db, raw_sid, current_lineage_root, _eph_memo):
+            continue  # local patch 2026-09-24 nsfw-v2
         # Skip the current session lineage — UNLESS the hit's transcript has left live context. Three
         # sub-cases: Legacy compression rotation: the FTS hit lives in a session that itself ended with
         # end_reason='compression'. That session's content has been replaced by a summary in the
@@ -647,13 +690,17 @@ def _list_recent_sessions(db, limit: int, current_session_id: str | None = None,
         # Compression continuation: the root was summarised into the live child, so hide
         # it. /new-reset children carry no transcript — keep that root browsable.
         hidden = {current_session_id, current_root if has_compression_hop and current_root else None}
+        # local patch 2026-09-24 nsfw-v2: never list ephemeral sessions.
+        _eph_root = _resolve_lineage(db, current_session_id) if current_session_id else None
+        _eph_memo: dict[str, bool] = {}
         results = [{
             "session_id": s.get("id", ""), "link": _session_link(s.get("id", ""), link_profile),
             "title": redact_derived_text(s.get("title")) or None,
             **{k: s.get(k, "") for k in ("source", "started_at", "last_active")},
             "message_count": s.get("message_count", 0),
             "preview": _derived_preview(s.get("preview"))}
-            for s in [x for x in sessions if x.get("id", "") not in hidden][:limit]]
+            for s in [x for x in sessions if x.get("id", "") not in hidden
+                      and not _ephemeral_hidden(db, x.get("id", ""), _eph_root, _eph_memo)][:limit]]
         return _ok(mode="browse", results=results, count=len(results), message=(
             f"Showing {len(results)} most recent sessions. Pass a query= to search, "
             "or session_id+around_message_id to scroll."))
@@ -730,6 +777,22 @@ def _dispatch(query, role_filter, limit, db, current_session_id, session_id,
               around_message_id, window, sort, profile, detail,
               after=None, before=None, exclude_session_ids=None) -> str:
     """Mode dispatch (see module docstring); scroll wins when an anchor is set."""
+    # local patch 2026-09-24 nsfw-v2: an ephemeral session (or an anchor
+    # message owned by one) reads as "not found" from any other session.
+    if isinstance(session_id, str) and session_id.strip():
+        _eph_root = (
+            _resolve_lineage(db, current_session_id) if current_session_id else None
+        )
+        _eph_ids = [session_id.strip()]
+        if around_message_id is not None:
+            try:
+                _anchor = _get_message_storage_state(db, int(around_message_id))
+            except (TypeError, ValueError):
+                _anchor = None
+            if _anchor and _anchor.get("session_id"):
+                _eph_ids.append(_anchor["session_id"])
+        if any(_ephemeral_hidden(db, _sid, _eph_root) for _sid in _eph_ids):
+            return tool_error(f"session_id not found: {session_id.strip()}", success=False)
     if isinstance(session_id, str) and session_id.strip():
         if around_message_id is not None:
             return _scroll(db, session_id.strip(), around_message_id, window, current_session_id)
