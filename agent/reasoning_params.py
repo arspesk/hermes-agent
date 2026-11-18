@@ -202,7 +202,14 @@ class ReasoningParamsMixin:
     def _reasoning_echo_opt_in(self) -> bool:
         """``model.reasoning_echo``: treat the *current* provider as must-echo (pad tool-call turns) — for
         gateways proxying DeepSeek/Kimi/MiMo that the host rules miss. Replay itself is on by default;
-        fallback activation swaps the flag and ``restore_primary_runtime()`` restores it."""
+        fallback activation swaps the flag and ``restore_primary_runtime()`` restores it.
+
+        clawbro-local: the flag is resolved per active route by
+        ``agent_runtime_helpers.apply_route_reasoning_echo`` — a matching ``custom_providers`` entry's
+        ``reasoning_echo`` is authoritative for its route wherever it becomes active (init incl. gateway
+        overrides, ``/model``, fallback) and is bounded to the newest ``reasoning_echo_max_turns``
+        assistant turns (``_reasoning_echo_max_turns``; default 10); otherwise ``model.reasoning_echo``
+        (primary, unbounded) or the fallback entry's ``reasoning_echo``."""
         return bool(getattr(self, "_reasoning_echo_flag", False))
 
     @staticmethod

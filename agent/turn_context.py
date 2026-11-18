@@ -92,6 +92,13 @@ def _preflight_request_tokens(
             return estimate_native_anthropic_request_tokens_rough(
                 estimate_messages, system_prompt=system_prompt or "", tools=tools
             )
+    window = _agent_reasoning_echo_window(agent) if charge_stale_thinking else None
+    if window:
+        # Opt-in echo bounded to the newest N assistant turns: charge
+        # exactly the turns the wire replays (window_reasoning_echo).
+        from agent.model_metadata import _strip_stale_thinking_for_estimate
+
+        estimate_messages = _strip_stale_thinking_for_estimate(messages, keep_newest=window)
     return estimate_request_tokens_rough(
         estimate_messages, system_prompt=system_prompt or "", tools=tools,
         charge_stale_thinking=charge_stale_thinking,
@@ -105,10 +112,29 @@ def _agent_stale_thinking_on_wire(agent: Any) -> bool:
         from agent.message_sanitization import stale_thinking_reaches_wire
 
         return stale_thinking_reaches_wire(
-            *(_str_attr(agent, k) for k in ("api_mode", "provider", "model", "base_url"))
+            *(_str_attr(agent, k) for k in ("api_mode", "provider", "model", "base_url")),
+            echo_opt_in=bool(getattr(agent, "_reasoning_echo_flag", False)),
         )
     except Exception:
         return True
+
+
+def _agent_reasoning_echo_window(agent: Any) -> Optional[int]:
+    """The active route's opt-in replay window, or ``None`` (unbounded / off).
+
+    Require-side families (DeepSeek/Kimi/MiMo) are never windowed.
+    """
+    window = getattr(agent, "_reasoning_echo_max_turns", None)
+    if not window or not getattr(agent, "_reasoning_echo_flag", False):
+        return None
+    try:
+        from agent.message_sanitization import needs_reasoning_echo
+
+        if needs_reasoning_echo(*(_str_attr(agent, k) for k in ("provider", "model", "base_url"))):
+            return None
+    except Exception:
+        return None
+    return window
 
 
 def compose_multimodal_context_part(
@@ -1521,6 +1547,14 @@ def build_api_messages(
     # images on this wire copy (vision.replay_recent_images; native image input only).
     from agent.image_replay import replay_for_agent
     replay_for_agent(agent, api_messages)
+
+    # Opt-in reasoning replay (custom_providers ``reasoning_echo``) is
+    # bounded to the newest ``reasoning_echo_max_turns`` assistant turns.
+    # Applied here so the mid-turn preflight measures the windowed
+    # payload; the retry loop re-applies it after any fallback swap.
+    from agent.agent_runtime_helpers import apply_reasoning_echo_window
+
+    apply_reasoning_echo_window(agent, api_messages)
 
     # A provider-rejected Anthropic signature is suppressed outside canonical history and
     # survives fresh request construction / process resume via session model_config.

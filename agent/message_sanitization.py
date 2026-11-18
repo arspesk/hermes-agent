@@ -535,6 +535,7 @@ __all__ = [
     "reasoning_replay_route",
     "record_reasoning_field_rejection",
     "rejected_reasoning_carriers",
+    "replayed_thinking_indices",
     "route_reasoning_carriers",
     "sanitize_outbound_kwargs",
     "stale_thinking_reaches_wire",
@@ -543,6 +544,7 @@ __all__ = [
     "tool_call_id_variants",
     "tool_result_id_variants",
     "uniquify_tool_call_ids",
+    "window_reasoning_echo",
 ]
 
 
@@ -826,7 +828,9 @@ def reasoning_replay_route(
     return ReasoningReplayRoute(pad and RC in carriers, carriers)
 
 
-def stale_thinking_reaches_wire(api_mode: Any, provider: Any, model: Any, base_url: Any) -> bool:
+def stale_thinking_reaches_wire(
+    api_mode: Any, provider: Any, model: Any, base_url: Any, *, echo_opt_in: bool = False,
+) -> bool:
     """True when stale assistant reasoning text is actually replayed on the wire for the route.
 
     The single wire-truth predicate the compaction TRIGGER estimator and the tail-budget
@@ -834,18 +838,83 @@ def stale_thinking_reaches_wire(api_mode: Any, provider: Any, model: Any, base_u
     to preflight yet fully tail-protected to the walk — an infinite compaction loop.
     ``codex_responses`` never reads the text keys (continuity rides the encrypted sidecar).
     A runtime rejection is not visible here; both sides then over-charge identically.
+
+    ``echo_opt_in`` is the agent's ``_reasoning_echo_flag`` (``model.reasoning_echo``, a
+    fallback entry's ``reasoning_echo``, or a ``custom_providers`` entry's
+    ``reasoning_echo``): the same replay as the must-echo tier, so the same answer. A
+    ``reasoning_echo_max_turns`` window narrows WHICH turns are charged (see
+    ``replayed_thinking_indices``), not whether stale thinking ships at all.
     """
     if (api_mode or "") == "anthropic_messages":
         from agent.anthropic_thinking_policy import native_anthropic_preserves_prior_thinking
         if native_anthropic_preserves_prior_thinking(base_url, model):
             return True
     if not api_mode:
-        # No route facts (a bare compressor): only the must-echo tier is known to replay.
-        return needs_reasoning_echo(provider, model, base_url)
-    route = reasoning_replay_route(api_mode, provider, model, base_url)
+        # No route facts (a bare compressor): only the must-echo tier (or an opt-in echo)
+        # is known to replay.
+        return bool(echo_opt_in) or needs_reasoning_echo(provider, model, base_url)
+    route = reasoning_replay_route(api_mode, provider, model, base_url, echo_opt_in=echo_opt_in)
     if route.carriers is None:
         return (api_mode or "") != "codex_responses" and route.pad
     return bool(route.carriers & {RC, R})
+
+
+def replayed_thinking_indices(messages: list, max_turns: int) -> set:
+    """Indices of the newest ``max_turns`` assistant messages in ``messages``.
+
+    Single owner of the replay-window shape: ``window_reasoning_echo`` keeps
+    reasoning text on exactly these turns, and the compaction estimators charge
+    stale thinking on exactly these turns, so trigger and tail walks agree with
+    the wire (#84371).
+    """
+    indices: set = set()
+    if not max_turns or max_turns <= 0:
+        return indices
+    for i in range(len(messages) - 1, -1, -1):
+        msg = messages[i]
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            indices.add(i)
+            if len(indices) >= max_turns:
+                break
+    return indices
+
+
+def window_reasoning_echo(api_messages: list, max_turns: int) -> int:
+    """Keep replayed reasoning text (``reasoning_content``, and ``reasoning`` on the
+    local/custom routes that read it) only on the newest ``max_turns`` assistant turns
+    of an already-built ``api_messages`` list.
+
+    For opt-in echo routes (``reasoning_echo`` on a custom provider): the
+    endpoint accepts reasoning on assistant turns but does not require it,
+    so older turns are stripped, and whitespace-only pads (``" "`` / ``""``
+    written for require-side providers) are dropped everywhere — they carry no
+    thinking. Never call this for require-side families (DeepSeek/Kimi/MiMo):
+    they 400 without the field on every assistant turn.
+
+    Deterministic and position-based: a turn's wire bytes depend only on how
+    many assistant turns follow it, so a replayed prefix is byte-stable until
+    the window slides past it. Idempotent. Returns the number of assistant
+    turns whose reasoning text was removed.
+    """
+    keep = replayed_thinking_indices(api_messages, max_turns)
+    removed = 0
+    for i, api_msg in enumerate(api_messages):
+        if not isinstance(api_msg, dict) or api_msg.get("role") != "assistant":
+            continue
+        stripped = False
+        # ``reasoning`` too: since upstream 336b11584c local/custom routes replay the
+        # same text on both carriers, so an RC-only window would still ship it.
+        for key in (RC, R):
+            if key not in api_msg:
+                continue
+            value = api_msg.get(key)
+            if i in keep and isinstance(value, str) and value.strip():
+                continue
+            api_msg.pop(key, None)
+            stripped = True
+        if stripped:
+            removed += 1
+    return removed
 
 
 def _orphaned_tool_calls(messages: list[Any], i: int) -> bool:

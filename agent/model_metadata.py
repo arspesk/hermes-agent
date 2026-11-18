@@ -2401,15 +2401,25 @@ def estimate_native_anthropic_request_tokens_rough(
 _STALE_THINKING_ESTIMATE_KEYS = ("reasoning", "reasoning_content")
 
 
-def _strip_stale_thinking_for_estimate(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Copy of ``messages`` with stale thinking keys removed (newest kept). Shallow stripped copies
-    share the original value objects, so the per-message memo still hits for the stripped shape."""
+def _strip_stale_thinking_for_estimate(
+    messages: list[dict[str, Any]], keep_newest: int = 1,
+) -> list[dict[str, Any]]:
+    """Copy of ``messages`` with stale thinking keys removed. The newest ``keep_newest`` assistant
+    turns keep theirs: 1 for routes that replay newest-turn thinking only, a
+    ``reasoning_echo_max_turns`` window for opt-in echo routes
+    (``message_sanitization.window_reasoning_echo``). Shallow stripped copies share the original
+    value objects, so the per-message memo still hits for the stripped shape."""
     def _is_assistant(m: Any) -> bool:
         return isinstance(m, dict) and m.get("role") == "assistant"
-    newest = next((i for i in range(len(messages) - 1, -1, -1) if _is_assistant(messages[i])), -1)
+    kept: set[int] = set()
+    for i in range(len(messages) - 1, -1, -1):
+        if len(kept) >= max(1, keep_newest):
+            break
+        if _is_assistant(messages[i]):
+            kept.add(i)
     return [
         {k: v for k, v in m.items() if k not in _STALE_THINKING_ESTIMATE_KEYS}
-        if i != newest and _is_assistant(m) and any(m.get(k) for k in _STALE_THINKING_ESTIMATE_KEYS) else m
+        if i not in kept and _is_assistant(m) and any(m.get(k) for k in _STALE_THINKING_ESTIMATE_KEYS) else m
         for i, m in enumerate(messages)
     ]
 

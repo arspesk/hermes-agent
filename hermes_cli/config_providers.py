@@ -124,7 +124,8 @@ _KNOWN_PROVIDER_KEYS = {
     "context_length", "rate_limit_delay", "request_timeout_seconds", "stale_timeout_seconds",
     "discover_models", "extra_body", "extra_headers", "capabilities", "ssl_ca_cert", "ssl_verify",
     "catalog_provider", "session_affinity_header",
-    "gemini_api"}  # read by the gemini provider plugin (which Gemini API a model's calls use)
+    "gemini_api",  # read by the gemini provider plugin (which Gemini API a model's calls use)
+    "reasoning_echo", "reasoning_echo_max_turns"}
 
 
 def _pick_provider_base_url(entry: dict[str, Any], provider_key: str) -> str:
@@ -273,6 +274,20 @@ def _normalize_custom_provider_entry(
     if isinstance(entry.get("extra_body"), dict):
         normalized["extra_body"] = dict(entry["extra_body"])
 
+    # Per-provider reasoning_content replay ("keep thinking between steps"),
+    # resolved for whichever route is active by
+    # ``agent.agent_init._custom_provider_reasoning_echo_for_agent``.
+    reasoning_echo = entry.get("reasoning_echo")
+    if isinstance(reasoning_echo, bool):
+        normalized["reasoning_echo"] = reasoning_echo
+    reasoning_echo_max_turns = entry.get("reasoning_echo_max_turns")
+    if (
+        isinstance(reasoning_echo_max_turns, int)
+        and not isinstance(reasoning_echo_max_turns, bool)
+        and reasoning_echo_max_turns > 0
+    ):
+        normalized["reasoning_echo_max_turns"] = reasoning_echo_max_turns
+
     # Per-provider extra HTTP headers may carry credentials — never log them downstream.
     _put("extra_headers", normalize_extra_headers(entry.get("extra_headers")))
     _put("session_affinity_header", _stripped("session_affinity_header"))
@@ -297,7 +312,8 @@ def _custom_provider_entry_to_provider_config(
     provider_entry: dict[str, Any] = {"api": normalized["base_url"]}
     for field in (
         "name", "api_key", "key_env", "key_cmd", "models", "models_discovered", "context_length",
-        "rate_limit_delay", "discover_models", "extra_body", "extra_headers",
+        "rate_limit_delay", "discover_models", "extra_body", "reasoning_echo",
+        "reasoning_echo_max_turns", "extra_headers",
         "session_affinity_header", "ssl_ca_cert", "ssl_verify", "catalog_provider"):
         if field in normalized:
             provider_entry[field] = normalized[field]

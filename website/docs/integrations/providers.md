@@ -1369,7 +1369,7 @@ providers:
     transport: anthropic_messages  # for Anthropic-compatible proxies
 ```
 
-Each entry accepts: `api` (the endpoint base URL — `base_url`/`url` are accepted aliases), `name` (optional display name; defaults to the dict key), `key_env` or inline `api_key` or `key_cmd` (see below), `transport` (`chat_completions` / `anthropic_messages` / `codex_responses`), `default_model`, `models`, `context_length`, `discover_models`, `extra_body`, `extra_headers`, `session_affinity_header` (name of a header that carries the conversation id, for session-aware proxies; off unless set), `ssl_ca_cert` / `ssl_verify`, `catalog_provider` (see below), and `enabled: false` to hide an entry without deleting it.
+Each entry accepts: `api` (the endpoint base URL — `base_url`/`url` are accepted aliases), `name` (optional display name; defaults to the dict key), `key_env` or inline `api_key` or `key_cmd` (see below), `transport` (`chat_completions` / `anthropic_messages` / `codex_responses`), `default_model`, `models`, `context_length`, `discover_models`, `extra_body`, `extra_headers`, `session_affinity_header` (name of a header that carries the conversation id, for session-aware proxies; off unless set), `reasoning_echo` / `reasoning_echo_max_turns`, `ssl_ca_cert` / `ssl_verify`, `catalog_provider` (see below), and `enabled: false` to hide an entry without deleting it.
 
 An entry keyed like a built-in provider (`openrouter:`, `Anthropic:`, `deepseek:`, in any case) that sets its own `api`/`base_url` **is** what that name means: `--provider openrouter`, `/model`, `hermes model` and the dashboard save it as `custom:openrouter` and every turn goes to your endpoint. When the entry declares a key (`api_key`, `key_env` or `key_cmd`), that key is used and the built-in's own key is never sent. An entry with no key gets the built-in's env and pooled keys only while its address is on the built-in's own host (scheme, host and port); anywhere else (a proxy, a mirror, another region's host such as Kimi's `.cn` endpoint) it sends no key, because a built-in's key is never sent to a host other than its own unless you say so. To use the built-in's key on your endpoint, name it: `key_env: DEEPSEEK_API_KEY` (the built-in's variable), or add the endpoint's key with `hermes auth add deepseek` while the entry is configured, which records the entry's address. A same-named block without an endpoint (for example `providers.openrouter: {request_timeout_seconds: 300}`) only tunes the built-in. `hermes doctor` warns when `model.provider` names a built-in that such an entry takes over.
 
@@ -1452,6 +1452,23 @@ extra_body:
 ```
 
 The configured `extra_body` follows the provider everywhere: it is merged at agent construction, **survives every gateway turn** (including turns where `/fast` layers `service_tier`/`speed` overrides on top — those merge over your `extra_body` rather than replacing it), and is **re-derived on `/model` switches** — switching to a named custom provider applies its `extra_body`, and switching away clears it so it never leaks to another provider.
+
+**Keep thinking between tool steps (`reasoning_echo`).** By default Hermes strips each assistant turn's stored `reasoning_content` before replaying history, so a local thinking model re-plans from scratch on every tool step (and tends to loop). If your server's chat template renders `reasoning_content` on assistant turns (llama.cpp `llama-server` reports `chat_template_caps.supports_preserve_reasoning: true` on `/props`; Qwen-family templates do), opt the provider in:
+
+```yaml
+providers:
+  pc-local:
+    api: http://127.0.0.1:9095/v1
+    reasoning_echo: true
+    reasoning_echo_max_turns: 10   # default 10: only the newest N assistant turns replay their thinking
+    extra_body:                    # llama.cpp anti-repetition sampling
+      presence_penalty: 0.4
+      dry_multiplier: 0.8
+      dry_base: 1.75
+      dry_allowed_length: 2
+```
+
+Like `extra_body`, the setting travels with the provider into every activation path (primary, per-channel/thread overrides, `/model`, fallback) for every model the entry serves, and an explicit `reasoning_echo: false` overrides `model.reasoning_echo` for that provider. Older turns stay stripped, and compaction accounts for exactly the replayed window. Each new step slides the window, so the provider's prompt cache is re-filled from the turn that dropped out — fine for a local server, a real cost on a paid cached API.
 
 The `hermes model` → Custom Endpoint wizard now prompts for the API mode explicitly and persists your answer to `config.yaml` (as `transport` on the provider entry). URL-based auto-detection (e.g. `/anthropic` paths → `anthropic_messages`) still happens as a fallback when the field is left blank.
 

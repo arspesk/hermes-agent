@@ -2144,6 +2144,14 @@ class ContextCompressor(
     """Default context engine: prune tool results, protect head/tail, summarize the middle
     with an LLM, and iteratively update the previous summary on later compactions."""
 
+    # Opt-in reasoning_content replay for the active route (model /
+    # fallback / custom_providers ``reasoning_echo``) — agent state the
+    # route facts can't reveal, mirrored here by
+    # ``agent_runtime_helpers.sync_reasoning_echo_to_compressor``.
+    # ``reasoning_echo_max_turns`` bounds which turns replay (None = all).
+    reasoning_echo_active: bool = False
+    reasoning_echo_max_turns: Optional[int] = None
+
     @property
     def name(self) -> str:
         return "compressor"
@@ -2698,20 +2706,29 @@ class ContextCompressor(
         # latch: the next response supplies usage or enables the usage-less fallback.
         self.last_prompt_tokens = self.last_completion_tokens = self.last_total_tokens = 0
         self._reset_real_usage_pairing()
-        # Strikes were judged against the previous threshold; void them durably too.
-        self._record_ineffective_compression_verdict(0)
-        self._prellm_skip_count = 0
-        if runtime_changed:
-            self._fallback_compression_streak = 0
-            self._persist_fallback_compression_streak()
-            # Cooldowns are scoped to the failed model/provider; a switch gets an immediate attempt.
-            self._clear_compression_failure_cooldown()
-            # The overload budget rode those cooldowns; a new runtime restarts it too.
-            self._reset_consecutive_overload_aborts()
-        self._verify_compaction_cleared_threshold = self._last_compression_made_progress = False
-        # Runway was computed against the previous model's trigger; clear the durable copy too.
-        self._reset_proactive_prune_rearm()
-        self._clear_durable_proactive_prune_rearm()
+        # A request-scoped runtime recalibrates its private compressor copy.
+        # Switching that copy must not reset the text runtime's durable guards;
+        # real compression during the turn still uses the bound session DB.
+        session_db = getattr(self, "_session_db", None)
+        if getattr(self, "_transient_runtime", False):
+            self._session_db = None
+        try:
+            # Strikes were judged against the previous threshold; void them durably too.
+            self._record_ineffective_compression_verdict(0)
+            self._prellm_skip_count = 0
+            if runtime_changed:
+                self._fallback_compression_streak = 0
+                self._persist_fallback_compression_streak()
+                # Cooldowns are scoped to the failed model/provider; a switch gets an immediate attempt.
+                self._clear_compression_failure_cooldown()
+                # The overload budget rode those cooldowns; a new runtime restarts it too.
+                self._reset_consecutive_overload_aborts()
+            self._verify_compaction_cleared_threshold = self._last_compression_made_progress = False
+            # Runway was computed against the previous model's trigger; clear the durable copy too.
+            self._reset_proactive_prune_rearm()
+            self._clear_durable_proactive_prune_rearm()
+        finally:
+            self._session_db = session_db
 
     # When the MINIMUM_CONTEXT_LENGTH floor binds on a small window, trigger near the top instead.
     _MIN_CTX_TRIGGER_RATIO = 0.85
@@ -3134,13 +3151,14 @@ class ContextCompressor(
 
     def _tail_row_pricer(self, messages: list[dict[str, Any]]) -> Callable[[int], int]:
         """Per-row tail price ``index -> tokens``: the walk's accounting, shared by every gate that sizes a tail region."""
-        newest_asst_idx = _last_assistant_index(messages)
-        charge_all_thinking = self._stale_thinking_on_wire()
+        # Newest assistant turn only (#73624), every turn on echo-back routes, or exactly the
+        # turns a bounded opt-in ``reasoning_echo`` keeps on the wire (None = charge all).
+        thinking_charged = self._thinking_charged_indices(messages)
         native_budget = self._native_anthropic_budget()
         if native_budget:
             costs = native_budget(messages)
             return lambda i: costs[i]
-        return lambda i: _estimate_msg_budget_tokens(messages[i], charge_all_thinking or i == newest_asst_idx)
+        return lambda i: _estimate_msg_budget_tokens(messages[i], thinking_charged is None or i in thinking_charged)
 
     def _prune_boundary(
         self, result: list[dict[str, Any]], protect_tail_count: int, protect_tail_tokens: int | None,
@@ -4783,10 +4801,43 @@ Write only the summary body. Do not include any preamble or prefix."""
         try:
             from agent.message_sanitization import stale_thinking_reaches_wire
             return stale_thinking_reaches_wire(
-                *(getattr(self, attr, "") or "" for attr in ("api_mode", "provider", "model", "base_url"))
+                *(getattr(self, attr, "") or "" for attr in ("api_mode", "provider", "model", "base_url")),
+                echo_opt_in=bool(getattr(self, "reasoning_echo_active", False)),
             )
         except Exception:
             return False
+
+    def _thinking_charged_indices(
+        self, messages: list[dict[str, Any]]
+    ) -> Optional[set]:
+        """Assistant indices whose stale thinking the tail walks must charge.
+
+        ``None`` = every turn (echo-back family, or unbounded opt-in echo);
+        otherwise the newest assistant turn plus — for an opt-in echo bounded
+        by ``reasoning_echo_max_turns`` — exactly the turns
+        ``window_reasoning_echo`` keeps on the wire (#84371 parity).
+        """
+        newest = {_last_assistant_index(messages)}
+        if not self._stale_thinking_on_wire():
+            return newest
+        window = getattr(self, "reasoning_echo_max_turns", None)
+        if not window or not getattr(self, "reasoning_echo_active", False):
+            return None
+        try:
+            from agent.message_sanitization import (
+                needs_reasoning_echo,
+                replayed_thinking_indices,
+            )
+
+            if needs_reasoning_echo(
+                getattr(self, "provider", "") or "",
+                getattr(self, "model", "") or "",
+                getattr(self, "base_url", "") or "",
+            ):
+                return None
+            return newest | replayed_thinking_indices(messages, window)
+        except Exception:
+            return None
 
     def _native_anthropic_budget(self):
         """Tail prices on a preserved-thinking native Anthropic route, else None (``context_compressor_tail``)."""
