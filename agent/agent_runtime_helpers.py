@@ -1108,6 +1108,8 @@ def _apply_primary_runtime_fields(agent, rt: dict[str, Any]) -> None:
         agent._transport_cache.clear()
     agent.api_key = rt["api_key"]
     agent._reasoning_echo_flag = rt.get("reasoning_echo_flag", False)
+    agent._reasoning_echo_max_turns = rt.get("reasoning_echo_max_turns")
+    sync_reasoning_echo_to_compressor(agent)
     agent.request_overrides = dict(rt.get("request_overrides") or {})
     agent._client_kwargs = dict(rt["client_kwargs"])
 
@@ -1444,10 +1446,19 @@ def restore_primary_runtime(agent) -> bool:
         if provider_fallback_active:
             # Notification surfaces are best-effort and must never undo a successful restore.
             with contextlib.suppress(Exception):
-                agent._emit_diagnostic_status(
+                # _emit_status directly (what _emit_diagnostic_status wraps) so the
+                # acceptance receipt reaches the Patch #23 forget below.
+                from gateway.warning_notifications import DiagnosticText
+                restore_notice_accepted = agent._emit_status(DiagnosticText(
                     f"✅ Primary model restored: {agent.model} via {agent.provider}; "
                     f"fallback {previous_model} via {previous_provider} is no longer active."
-                )
+                ))
+                # Once a surface accepted "restored", a later hop is news again —
+                # let the one-per-pair notice fire once more.  If the surface
+                # refused it, the user still believes the fallback, so keep it.
+                if restore_notice_accepted is True:
+                    from agent.chat_completion_helpers import forget_fallback_notices
+                    forget_fallback_notices(agent)
         return True
     except Exception as e:
         logger.warning("Failed to restore primary runtime: %s", e)
@@ -2086,7 +2097,7 @@ def _apply_switched_provider_request_overrides(agent, new_provider):
 _SWITCH_SNAPSHOT_FIELDS = (
     "model", "provider", "requested_provider", "base_url", "api_mode", "api_key", "client",
     "_anthropic_client", "_anthropic_api_key", "_anthropic_base_url", "_is_anthropic_oauth",
-    "_config_context_length", "_reasoning_echo_flag", "runtime_capabilities",
+    "_config_context_length", "_reasoning_echo_flag", "_reasoning_echo_max_turns", "runtime_capabilities",
     "_credential_pool", "_credential_pool_entry_id", *ROUTE_VERDICT_FIELDS,
 )
 _MISSING = object()
@@ -2108,6 +2119,7 @@ def _restore_switch_snapshot(agent, snapshot: dict[str, Any]) -> None:
             continue  # attribute did not exist before the swap; don't fabricate it
         with contextlib.suppress(Exception):
             setattr(agent, name, value)
+    sync_reasoning_echo_to_compressor(agent)
 
 
 def _resolve_switch_destination(agent, new_model, new_provider, base_url, api_mode, capabilities, old_norm, new_norm):
@@ -2229,8 +2241,6 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
     agent._config_context_length = None
     agent.model = new_model
     agent.provider = agent.requested_provider = new_provider
-    # Re-read reasoning_echo so the flag reflects the new primary model (see _reasoning_echo_opt_in).
-    agent._reasoning_echo_flag = agent._read_reasoning_echo_from_config()
     # Empty base_url while the provider changes means upstream resolution failed; falling back to
     # the old provider's URL pairs the wrong host and persists via _primary_runtime. Fail loud.
     # Same-provider re-select (credential refresh) may keep the URL.
@@ -2243,6 +2253,12 @@ def _swap_switch_runtime(agent, new_model, new_provider, api_key, base_url, api_
             "refusing to keep the previous provider's endpoint"
         )
     agent.api_mode = api_mode
+    # Resolve reasoning_echo for the switched-to route now that provider,
+    # model and base_url are final: the new route's custom_providers
+    # entry wins, else ``model.reasoning_echo`` (see _reasoning_echo_opt_in).
+    apply_route_reasoning_echo(
+        agent, default=agent._read_reasoning_echo_from_config()
+    )
     # New api_mode may need a different transport.
     if hasattr(agent, "_transport_cache"):
         agent._transport_cache.clear()
@@ -2384,7 +2400,8 @@ def _persist_switch_billing_route(agent) -> None:
 
 
 def switch_model(
-    agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None
+    agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None,
+    *, transient=False,
 ):
     """Switch the model/provider in-place for a live agent (rebuild clients, caching flags,
     compressor). Mirrors ``_try_activate_fallback()`` but also updates ``_primary_runtime`` so
@@ -2432,8 +2449,10 @@ def switch_model(
         )
     except Exception as _reasoning_err:
         logger.debug("switch_model: could not re-resolve reasoning_config: %s", _reasoning_err)
-    # Invalidate the cached system prompt so it rebuilds next turn.
-    agent._cached_system_prompt = None
+    # Invalidate the cached system prompt so it rebuilds next turn.  A transient
+    # (request-scoped, e.g. voice) switch keeps the session prefix byte-stable.
+    if not transient:
+        agent._cached_system_prompt = None
     # Publish the destination capability map only after every runtime setup above has succeeded.
     # Failed switches must leave the old map intact.
     agent.runtime_capabilities = destination_capabilities
@@ -2447,7 +2466,9 @@ def switch_model(
         "Model switched in-place: %s (%s) -> %s (%s)",
         old_model, old_provider, new_model, new_provider,
     )
-    _persist_switch_billing_route(agent)
+    # A transient switch must not rewrite the session's billing route.
+    if not transient:
+        _persist_switch_billing_route(agent)
 
 
 def _pre_tool_block_message(agent, function_name, function_args, effective_task_id, tool_call_id, middleware_trace):
@@ -3420,6 +3441,97 @@ def copy_reasoning_content_for_api(agent, source_msg: dict, api_msg: dict) -> No
     apply_reasoning_content_policy(source_msg, api_msg, *agent._reasoning_replay_route())
 
 
+def apply_route_reasoning_echo(agent, default: bool = False) -> None:
+    """Resolve the reasoning_content echo opt-in for the agent's ACTIVE route.
+
+    A ``custom_providers`` entry that sets ``reasoning_echo`` is authoritative
+    for its own route (matched by provider key, base_url, and model — the
+    ``extra_body`` matcher), so it travels with that provider into every
+    activation path: primary init (incl. gateway per-channel/thread override
+    rebuilds), ``/model`` switch, fallback activation and — via the
+    ``_primary_runtime`` snapshot — restore. Routes whose entry doesn't set
+    it keep ``default`` (``model.reasoning_echo`` for the primary / switch,
+    the fallback entry's own ``reasoning_echo`` for a fallback), unbounded as
+    before.
+
+    Sets ``_reasoning_echo_flag`` + ``_reasoning_echo_max_turns`` and mirrors
+    them onto the context compressor (``sync_reasoning_echo_to_compressor``).
+    """
+    from agent.agent_init import _custom_provider_reasoning_echo_for_agent
+
+    custom_providers = getattr(agent, "_custom_providers", None)
+    if custom_providers is None:
+        try:
+            from hermes_cli.config import load_config, get_compatible_custom_providers
+            custom_providers = get_compatible_custom_providers(load_config())
+        except Exception:
+            custom_providers = []
+
+    resolved = None
+    try:
+        resolved = _custom_provider_reasoning_echo_for_agent(
+            provider=getattr(agent, "provider", "") or "",
+            model=getattr(agent, "model", "") or "",
+            base_url=getattr(agent, "base_url", "") or "",
+            custom_providers=custom_providers or [],
+        )
+    except Exception:
+        logger.debug("reasoning_echo route resolution failed", exc_info=True)
+    if resolved is None:
+        agent._reasoning_echo_flag = bool(default)
+        agent._reasoning_echo_max_turns = None
+    else:
+        agent._reasoning_echo_flag, agent._reasoning_echo_max_turns = resolved
+    sync_reasoning_echo_to_compressor(agent)
+
+
+def sync_reasoning_echo_to_compressor(agent) -> None:
+    """Mirror the active route's echo opt-in onto the context compressor.
+
+    The compressor's stale-thinking predicate (#84371) only sees route facts
+    (api_mode/provider/model/base_url); an opt-in echo is agent state, so it
+    is pushed here whenever the flag changes. Without it the tail walks would
+    charge newest-turn-only thinking while the wire replays the window — the
+    trigger/walk disagreement behind the infinite ineffective compaction loop.
+    """
+    compressor = getattr(agent, "context_compressor", None)
+    if compressor is None:
+        return
+    try:
+        compressor.reasoning_echo_active = bool(
+            getattr(agent, "_reasoning_echo_flag", False)
+        )
+        compressor.reasoning_echo_max_turns = getattr(
+            agent, "_reasoning_echo_max_turns", None
+        )
+    except Exception:
+        pass
+
+
+def apply_reasoning_echo_window(agent, api_messages: list) -> int:
+    """Bound opt-in reasoning replay to the route's ``reasoning_echo_max_turns``.
+
+    No-op unless the active route opted in with a window. Require-side
+    families (DeepSeek/Kimi/MiMo) are never windowed — they 400 without the
+    field on every assistant turn.
+    """
+    max_turns = getattr(agent, "_reasoning_echo_max_turns", None)
+    if not max_turns or not getattr(agent, "_reasoning_echo_flag", False):
+        return 0
+    from agent.message_sanitization import (
+        needs_reasoning_echo,
+        window_reasoning_echo,
+    )
+
+    if needs_reasoning_echo(
+        getattr(agent, "provider", None),
+        getattr(agent, "model", None),
+        getattr(agent, "base_url", None),
+    ):
+        return 0
+    return window_reasoning_echo(api_messages, max_turns)
+
+
 def reapply_reasoning_echo_for_provider(agent, api_messages: list) -> int:
     """Reconcile assistant turns' reasoning keys with the CURRENT route after a fallback switch or
     a recorded field rejection: ``api_messages`` is shaped for the primary; must-echo providers
@@ -3433,7 +3545,10 @@ def reapply_reasoning_echo_for_provider(agent, api_messages: list) -> int:
     request falls back to Mistral, and Mistral 422s on the stale pad.
     """
     from agent.message_sanitization import reapply_reasoning_echo
-    return reapply_reasoning_echo(api_messages, *agent._reasoning_replay_route())
+    changed = reapply_reasoning_echo(api_messages, *agent._reasoning_replay_route())
+    # Re-padding above restores a field the window stripped on a previous
+    # attempt; re-bound it so every attempt ships the same windowed payload.
+    return changed + apply_reasoning_echo_window(agent, api_messages)
 
 
 def _iter_httpx_pools_with_owner(http_client: Any):

@@ -34,25 +34,33 @@ class StatusOutputMixin:
 
     def _safe_print(self, *args, diagnostic: bool = False, **kwargs):
         """Print that swallows broken pipes / closed stdout (headless stdout can vanish mid-session);
-        routes through ``self._print_fn`` so the CLI can inject an ANSI-aware renderer."""
+        routes through ``self._print_fn`` so the CLI can inject an ANSI-aware renderer.
+
+        Returns whether the print went through (existing callers ignore it) — clawbro-local
+        2026-10 fallback-notice acceptance receipts: a muted/suppressed or swallowed print is
+        not acceptance."""
         if getattr(self, "_mute_notification_reply", False):
-            return
+            return False
         if diagnostic and not self._warning_presentation_enabled():
-            return
+            return False
         try:
             (self._print_fn or print)(*args, **kwargs)
+            return True
         except (OSError, ValueError):
-            pass
+            return False
 
     def _vprint(self, *args, force: bool = False, diagnostic: bool = False, **kwargs):
         """Verbose print — suppressed while tokens are streaming (allowed during tool execution) and after
-        the main response; ``force=True`` bypasses both. ``suppress_status_output`` (``hermes chat -q``) wins."""
+        the main response; ``force=True`` bypasses both. ``suppress_status_output`` (``hermes chat -q``) wins.
+
+        Returns whether the line was printed (existing callers ignore it)."""
         if getattr(self, "suppress_status_output", False):
-            return
+            return False
         if diagnostic and not self._warning_presentation_enabled():
-            return
-        if force or not (getattr(self, "_mute_post_response", False) or (self._has_stream_consumers() and not self._executing_tools)):
-            self._safe_print(*args, **kwargs)
+            return False
+        if not force and (getattr(self, "_mute_post_response", False) or (self._has_stream_consumers() and not self._executing_tools)):
+            return False
+        return self._safe_print(*args, **kwargs)
 
     def _should_start_quiet_spinner(self) -> bool:
         """True when quiet-mode spinner output has a safe sink (``_print_fn`` or a real TTY); a raw spinner
@@ -86,15 +94,30 @@ class StatusOutputMixin:
             except Exception:
                 logger.debug("%s error in %s", name, origin, exc_info=True)
 
-    def _emit_status_kind(self, kind: str, message: str, *, origin: str) -> None:
-        """Print to the CLI (``_vprint(force=True)``) and forward to ``status_callback(kind, message)``. Never raises."""
+    def _emit_status_kind(self, kind: str, message: str, *, origin: str) -> bool:
+        """Print to the CLI (``_vprint(force=True)``) and forward to ``status_callback(kind, message)``. Never raises.
+
+        Returns whether a surface accepted the message (clawbro-local fallback-notice receipts):
+        the status_callback when one is set (authoritative — a CLI print does not count if the
+        callback failed), otherwise the CLI print.  A callback refuses by raising or by returning
+        False; None (what every current callback returns) counts as accepted.  Accepted means
+        taken or enqueued, not a remote delivery ack.  Existing callers ignore the return value.
+        """
         from gateway.warning_notifications import is_warning_status
+        printed = False
         try:
             if not is_warning_status(kind, message) or self._warning_presentation_enabled():
-                self._vprint(f"{self.log_prefix}{message}", force=True)
+                printed = self._vprint(f"{self.log_prefix}{message}", force=True) is True
         except Exception:
             pass
-        self._call_callback("status_callback", kind, message, origin=origin)
+        if self.status_callback:
+            try:
+                callback_result = self.status_callback(kind, message)
+            except Exception:
+                logger.debug("status_callback error in %s", origin, exc_info=True)
+                return False
+            return callback_result is not False
+        return printed
 
     def _warning_presentation_enabled(self) -> bool:
         from gateway.warning_notifications import warning_notifications_enabled
@@ -107,15 +130,19 @@ class StatusOutputMixin:
             # A presentation preference must never turn a recoverable notice into a failed turn.
             return True
 
-    def _emit_diagnostic_status(self, message: str) -> None:
-        """A diagnostic on the lifecycle rail, without changing legacy formatting."""
+    def _emit_diagnostic_status(self, message: str) -> bool:
+        """A diagnostic on the lifecycle rail, without changing legacy formatting.
+
+        Returns ``_emit_status``'s acceptance receipt."""
         from gateway.warning_notifications import DiagnosticText
         # A finer producer class (TerminalFailureText) stays: the gateway filter reads it.
-        self._emit_status(message if isinstance(message, DiagnosticText) else DiagnosticText(message))
+        return self._emit_status(message if isinstance(message, DiagnosticText) else DiagnosticText(message))
 
-    def _emit_status(self, message: str) -> None:
-        """Emit a lifecycle status message (CLI + gateway ``status_callback``)."""
-        self._emit_status_kind("lifecycle", message, origin="_emit_status")
+    def _emit_status(self, message: str) -> bool:
+        """Emit a lifecycle status message (CLI + gateway ``status_callback``).
+
+        Returns whether a surface accepted it (see ``_emit_status_kind``)."""
+        return self._emit_status_kind("lifecycle", message, origin="_emit_status")
 
     def _emit_warning(self, message: str) -> None:
         """Emit a user-visible warning for degraded side paths where the turn continues but the user must know."""
@@ -250,30 +277,52 @@ class StatusOutputMixin:
             return
         # Clear before emitting so a (swallowed) callback error can't leave a stale re-emit.
         self._pending_fallback_notice = None
+        accepted = []
         for item in notice if isinstance(notice, list) else [notice]:
             try:
-                self._emit_diagnostic_status(item)
+                if self._emit_diagnostic_status(str(item)) is True:
+                    accepted.append(str(item))
             except Exception:
                 # One surface failure must not hide later switches from the same chain.
                 continue
+        # clawbro-local fallback-notice receipts: only hops whose notice a surface
+        # accepted count as announced (one notice per from→to pair); a rejected one
+        # re-announces next time.
+        try:
+            from agent.chat_completion_helpers import record_fallback_notices_sent
+            record_fallback_notices_sent(self, accepted)
+        except Exception:
+            # Never break the conversation loop on a notice hiccup.
+            pass
 
     def _flush_status_buffer(self) -> None:
         """Emit buffered retry messages — call on terminal failure so the user sees what was tried."""
         # The buffered trace already carries the switch line; drop the one-shot notice.
         self._pending_fallback_notice = None
         buf = getattr(self, "_retry_status_buffer", None)
-        if not buf:
-            return
-        # Drain first so a callback exception doesn't double-emit.
-        messages = list(buf)
-        buf.clear()
-        replay = {"status": self._emit_status, "warn": self._emit_warning}
+        # Drain first so a callback exception doesn't double-emit.  No early return on an
+        # empty buffer: the queued fallback-notice pairs must still be settled below.
+        messages = list(buf or ())
+        if buf:
+            buf.clear()
+        accepted = []
         for kind, msg in messages:
             try:
-                if kind in replay:
-                    replay[kind](msg)
+                if kind == "status":
+                    if self._emit_status(msg) is True:
+                        accepted.append(msg)
+                elif kind == "warn":
+                    self._emit_warning(msg)
                 else:
                     if self._warning_presentation_enabled():
                         self._vprint(f"{self.log_prefix}{msg}", force=True)
             except Exception:
                 pass
+        # clawbro-local fallback-notice receipts: the buffered switch lines are what the
+        # user sees of this turn's hops; those a surface accepted count for the
+        # one-per-pair rule.
+        try:
+            from agent.chat_completion_helpers import record_fallback_notices_sent
+            record_fallback_notices_sent(self, accepted)
+        except Exception:
+            pass

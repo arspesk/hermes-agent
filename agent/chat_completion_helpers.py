@@ -1491,6 +1491,9 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
     """
     from agent.opencode_affinity import merge_session_affinity_headers
 
+    from agent.pc_local_policy import private_image_call
+    agent._pc_private_image_request = private_image_call(
+        {"messages": api_messages}, getattr(agent, "base_url", None))
     kwargs = _build_api_kwargs_for_mode(agent, api_messages, tools_for_api)
     return merge_session_affinity_headers(
         kwargs,
@@ -1727,6 +1730,10 @@ def rewrite_prompt_model_identity(agent, model: str, provider: str) -> None:
     Not persisted: the stored row keeps the primary's labels so a restored primary replays a
     byte-identical prompt (prefix cache intact). Only the LAST occurrence of each line is touched —
     earlier matches may be user content (memory snapshots, context files)."""
+    # Request-scoped routing keeps the conversation's prefix for the next text
+    # turn. Neither fallback nor primary recovery may rewrite that identity.
+    if getattr(agent, "_transient_model_runtime", False):
+        return
     sp = getattr(agent, "_cached_system_prompt", None)
     if not isinstance(sp, str) or not sp:
         return
@@ -1790,6 +1797,78 @@ def _fallback_reason_text(reason: FailoverReason | None) -> str:
     """Return a concise operator-facing explanation for a fallback switch."""
     label = _FALLBACK_REASON_LABELS.get(reason)
     return label or str(getattr(reason, "value", None) or reason or "provider failure").replace("_", " ")
+
+
+# One "⚠️ Model fallback" notice per (session, from→to pair).  The hop itself
+# repeats every turn: the gateway evicts the cached agent after a turn that
+# ended on a fallback model and builds a fresh AIAgent for the next message,
+# and restore_primary_runtime / switch_model reset the fallback state on a
+# long-lived agent.  So "already told the user" cannot live on the agent; it
+# is keyed by session_id here (bounded LRU).  A pair is recorded only once a
+# status surface accepted its notice (_emit_status's receipt from
+# _emit_pending_fallback_notice or _flush_status_buffer: the status_callback
+# when set, else the CLI print; accepted/enqueued, not a remote delivery ack),
+# so an interrupted turn or a rejected emit cannot swallow the session's only
+# notice.
+_FALLBACK_NOTICE_MAX_SESSIONS = 512
+_fallback_notices_sent: dict[str, set] = {}
+_fallback_notices_lock = threading.Lock()
+
+
+def _fallback_notice_session(agent) -> str:
+    # Status-suppressed forks (background review shares the parent's
+    # session_id) never reach the user, so they neither consult nor record.
+    if getattr(agent, "suppress_status_output", False):
+        return ""
+    return str(getattr(agent, "session_id", "") or "")
+
+
+def _fallback_notice_already_sent(agent, pair: tuple) -> bool:
+    """True when this session already delivered (or has queued) this hop's notice."""
+    session = _fallback_notice_session(agent)
+    if not session:
+        return False
+    if any(p == pair for p, _ in getattr(agent, "_pending_fallback_notice_pairs", None) or ()):
+        return True
+    with _fallback_notices_lock:
+        sent = _fallback_notices_sent.pop(session, None)
+        if sent is None:
+            return False
+        _fallback_notices_sent[session] = sent  # refresh LRU position
+        return pair in sent
+
+
+def record_fallback_notices_sent(agent, delivered) -> None:
+    """Remember the queued hops whose notice text a status surface accepted.
+
+    Called wherever pending notices leave the agent (success emit, terminal
+    failure flush) with the texts _emit_status accepted.  Queued pairs whose
+    text was not accepted are dropped unrecorded, so the next occurrence of
+    that hop announces itself.
+    """
+    pending = getattr(agent, "_pending_fallback_notice_pairs", None)
+    if not pending:
+        return
+    agent._pending_fallback_notice_pairs = []
+    session = _fallback_notice_session(agent)
+    delivered = {str(text) for text in delivered or ()}
+    pairs = [pair for pair, text in pending if text in delivered]
+    if not session or not pairs:
+        return
+    with _fallback_notices_lock:
+        sent = _fallback_notices_sent.pop(session, set())
+        sent.update(pairs)
+        _fallback_notices_sent[session] = sent
+        while len(_fallback_notices_sent) > _FALLBACK_NOTICE_MAX_SESSIONS:
+            _fallback_notices_sent.pop(next(iter(_fallback_notices_sent)))
+
+
+def forget_fallback_notices(agent) -> None:
+    """Forget this session's announced hops (the user was told the primary is back)."""
+    session = _fallback_notice_session(agent)
+    if session:
+        with _fallback_notices_lock:
+            _fallback_notices_sent.pop(session, None)
 
 
 def _is_anthropic_wire_url(url: str) -> bool:
@@ -2035,6 +2114,10 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
     construction goes through resolve_provider_client (no duplicated provider→key mappings)."""
+    if getattr(agent, "_interrupt_requested", False):
+        return False
+    if getattr(agent, "_pc_private_image_request", False):
+        return False  # Do not replay PC-local private images to a fallback provider.
     from agent.fallback_cooldown import _arm_rate_limit_cooldown, switch_deferred_by_reset
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
@@ -2057,10 +2140,20 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             from agent.route_binding import bind_route_entry
             bound = bind_route_entry(agent, fb, fb_provider, fb_model)
             if bound is None:
+                # A Stop that raced client resolution is not a broken entry:
+                # stop walking and leave it available for the next turn.
+                if getattr(agent, "_interrupt_requested", False):
+                    return False
                 logger.warning("Fallback to %s failed: provider not configured", fb_provider)
                 unavailable.add(fb_key)
                 continue
             old_model, old_provider = bound
+            # Per-provider reasoning_content echo opt-in (see _reasoning_echo_opt_in).
+            # The fallback route's custom_providers entry wins, else the fallback
+            # entry's own ``reasoning_echo`` — so the flag (and its replay window)
+            # travels with the active provider; restore_primary_runtime reverts it.
+            from agent.agent_runtime_helpers import apply_route_reasoning_echo
+            apply_route_reasoning_echo(agent, default=bool(fb.get("reasoning_echo", False)))
             fb_model = agent.model  # normalized by the binder
             rewrite_prompt_model_identity(agent, fb_model, fb_provider)
 
@@ -2070,7 +2163,21 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             if cooldown_seconds is not None:
                 remaining = max(0, math.ceil(agent._rate_limited_until - time.monotonic()))
                 notice += f" Primary retry eligible in ~{remaining} s; recovery is not guaranteed."
-            _buffer_fallback_notice(agent, notice)
+            # Keyed on the hop, not the text: the cooldown suffix varies per occurrence.
+            notice_pair = (str(old_provider), str(old_model), str(fb_provider), str(fb_model))
+            if _fallback_notice_already_sent(agent, notice_pair):
+                # Same hop this session was already told about (see
+                # _fallback_notices_sent): log it, send nothing.
+                logger.debug(
+                    "fallback notice suppressed (already sent for %s/%s→%s/%s)",
+                    old_provider, old_model, fb_provider, fb_model,
+                )
+            else:
+                _buffer_fallback_notice(agent, notice)
+                if _fallback_notice_session(agent):
+                    pending_pairs = getattr(agent, "_pending_fallback_notice_pairs", None) or []
+                    pending_pairs.append((notice_pair, notice))
+                    agent._pending_fallback_notice_pairs = pending_pairs
             # ``_fallback_activated`` is also reused by `/model --once` restoration; separate
             # provenance so the restore path only emits a recovery notice after a real fallback.
             agent._provider_fallback_active = True
@@ -2137,6 +2244,10 @@ def _iteration_summary_api_messages(agent, messages: list) -> list:
         if needs_sanitize:
             agent._sanitize_tool_calls_for_strict_api(api_msg, model=sanitize_model)
         api_messages.append(api_msg)
+
+    # Same opt-in replay window as the main loop's api_messages build.
+    from agent.agent_runtime_helpers import apply_reasoning_echo_window
+    apply_reasoning_echo_window(agent, api_messages)
 
     effective_system = agent._cached_system_prompt or ""
     if agent.ephemeral_system_prompt:
