@@ -893,6 +893,11 @@ class GatewayTurnPrepareMixin:
         # Keep human text separate from skills, sender metadata, and other model context.
         # With no text (e.g. voice-only), retain the existing enriched-message title fallback.
         title_user_message = event.text or None
+        # Media-only Discord messages (voice, images, files) carry a synthetic "no text content"
+        # placeholder in event.text; titling it names the thread "Empty message". Treat it as no
+        # text so the title falls back to the enriched content (transcript / image description).
+        if title_user_message and title_user_message.strip() == self._EMPTY_TEXT_PLACEHOLDER:
+            title_user_message = None
 
         # Auto-load bound skill(s) only on NEW sessions; ongoing ones carry the content in history.
         _auto = getattr(event, "auto_skill", None)

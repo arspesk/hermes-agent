@@ -557,6 +557,9 @@ def build_native_content_parts(
     attached += [(u, f"[Image attached: {u}]") for u in ((u or "").strip() for u in image_urls or []) if u]
 
     text = (user_text or "").strip()
+    # Discord's media-only placeholder (possibly behind a "[Sender] " prefix) is not a caption.
+    if re.sub(r"^\[[^\]\n]{1,80}\]\s*", "", text) == "(The user sent a message with no text content)":
+        text = ""
     if not attached:
         return ([{"type": "text", "text": text}] if text else []), skipped
     combined_text = f"{text or 'What do you see in this image?'}\n\n" + "\n".join(h for _, h in attached)

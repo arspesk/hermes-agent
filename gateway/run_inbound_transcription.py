@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import threading
 from collections import OrderedDict
 from typing import Optional
@@ -325,8 +326,10 @@ class GatewayInboundTranscriptionMixin:
 
     @classmethod
     def _prepend_media_prefix(cls, prefix: str, user_text: str) -> str:
-        """``prefix`` + the user's text; the Discord empty-content placeholder is dropped as redundant."""
-        if user_text and user_text.strip() != cls._EMPTY_TEXT_PLACEHOLDER:
+        """``prefix`` + the user's text; the Discord empty-content placeholder is dropped as redundant,
+        including behind a multi-user ``[Sender] `` prefix (else the model trusts it over the media)."""
+        bare = re.sub(r"^\[[^\]\n]{1,80}\]\s*", "", user_text.strip()) if user_text else ""
+        if user_text and bare != cls._EMPTY_TEXT_PLACEHOLDER and user_text.strip() != cls._EMPTY_TEXT_PLACEHOLDER:
             return f"{prefix}\n\n{user_text}"
         return prefix
 

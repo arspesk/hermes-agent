@@ -316,6 +316,33 @@ def _attachment_only_opener(message: str) -> bool:
     return not residual.strip()
 
 
+# Discord's synthetic text for media-only messages (gateway.run_inbound._EMPTY_TEXT_PLACEHOLDER), possibly
+# behind a "[Sender] " prefix in multi-user threads, plus the gateway's image-description scaffolding.
+# Neither says anything about the topic; the transcript / description inside is what deserves the title.
+_MEDIA_PLACEHOLDER_RE = re.compile(
+    r"^[ \t]*(?:\[[^\]\n]{1,80}\][ \t]*)?\(The user sent a message with no text content\)[ \t]*$", re.MULTILINE)
+_IMAGE_NOTE_HEAD_RE = re.compile(r"\[The user sent an image~ Here's what I can see:\s*")
+_IMAGE_NOTE_TAIL_RE = re.compile(r"\]\s*\[If you need a closer look, use vision_analyze with image_url:[^\n]*", re.DOTALL)
+
+
+# Gateway path-pointing note for an audio-file / video attachment (run_inbound._prepend_inbound_media_file_notes).
+_FILE_ATTACHMENT_NOTE_RE = re.compile(r"\[The user sent (?:an audio file|a video) attachment: .*?genuinely unclear\.\]", re.DOTALL)
+_NATIVE_IMAGE_DEFAULT_RE = re.compile(
+    r"^[ \t]*(?:What do you see in this image\?|\[Image attached(?: at)?: [^\n]*\])[ \t]*$", re.MULTILINE)
+
+
+def _strip_media_scaffolding(text: str) -> str:
+    """Drop the media-only placeholder and image-note wrappers; text without them is returned unchanged."""
+    if "no text content" not in text and "The user sent an image~" not in text and "Image attached" not in text and "attachment:" not in text:
+        return text
+    text = _MEDIA_PLACEHOLDER_RE.sub("", text)
+    text = _IMAGE_NOTE_TAIL_RE.sub("", _IMAGE_NOTE_HEAD_RE.sub("", text))
+    # Native-vision image with no caption: the gateway injects a default question + path hints (image_routing).
+    text = _NATIVE_IMAGE_DEFAULT_RE.sub("", text)
+    text = _FILE_ATTACHMENT_NOTE_RE.sub("", text)
+    return text.strip()
+
+
 def _summarize_user_message(user_message: str) -> str:
     """Text worth titling: describe a ``/skill`` invocation (it embeds the whole skill body), then strip wrappers."""
     if not user_message:
@@ -326,7 +353,7 @@ def _summarize_user_message(user_message: str) -> str:
         described = describe_skill_invocation(user_message)
     except Exception:
         logger.debug("Skill-scaffolding summary failed; titling raw", exc_info=True)
-    return strip_control_wrappers(user_message if described is None else described)
+    return _strip_media_scaffolding(strip_control_wrappers(user_message if described is None else described))
 
 
 def build_title_input(user_message: str, title_preview: str | None = None) -> str:
@@ -936,3 +963,33 @@ def maybe_auto_title(
         return upgrade
     start_title_upgrade(upgrade)
     return upgrade
+
+
+def title_media_opener_from_reply(agent, messages, final_response: str, *, interrupted: bool = False, failed: bool = False) -> bool:
+    """First turn opened with media only (an image with no caption has no titleable text, so turn start
+    declined to title it): name the session from the assistant's reply, which describes the media.
+    No-op unless the session is still untitled after its first real user turn. Never raises."""
+    try:
+        if interrupted or failed or not isinstance(final_response, str) or not final_response.strip():
+            return False
+        session_db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
+        if not session_db or not session_id or str(getattr(agent, "platform", "") or "").lower() == "cron":
+            return False
+        # The media-only opener is itself untitleable, so count raw user messages, not _is_real_user_turn ones.
+        if sum(1 for m in (messages or []) if isinstance(m, dict) and m.get("role") == "user") != 1 \
+                or not _session_is_untitled(session_db, session_id):
+            return False
+        text = " ".join(re.sub(r"[*_`#>]", "", final_response).split())[:MAX_TITLE_INPUT_CHARS]
+        if not is_titleable_user_message(text) or not _auto_title_enabled() or not _model_title_upgrade_enabled():
+            return False
+        from agent.memory_provider import spawn_context_thread
+        main_runtime = {k: getattr(agent, k, None) for k in ("model", "provider", "base_url", "api_key", "api_mode", "session_id")}
+        start_title_upgrade(spawn_context_thread(
+            auto_title_session, name="auto-title-media", args=(session_db, session_id, text),
+            kwargs=dict(failure_callback=getattr(agent, "_title_failure_callback", None) or getattr(agent, "_emit_auxiliary_failure", None),
+                        main_runtime=main_runtime, title_callback=getattr(agent, "_on_session_title", None)),
+        ))
+        return True
+    except Exception:
+        logger.debug("Media-opener title from reply failed", exc_info=True)
+        return False

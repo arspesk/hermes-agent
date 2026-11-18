@@ -730,7 +730,7 @@ class TestRunJobSessionPersistence:
             "prompt": "self-contained scheduled task",
         }
         with self._run_job_patches(tmp_path) as (fake_db, mock_agent_cls):
-            run_job(job)
+            _run_owned_job(job, tmp_path, fake_db)
 
         assert mock_agent_cls.call_args.kwargs["skip_memory"] is True
 

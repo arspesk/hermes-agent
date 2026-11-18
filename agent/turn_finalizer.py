@@ -726,6 +726,12 @@ def finalize_turn(
     # self-hosted endpoint with the main request (#117296) may go out now.
     from agent.turn_context import start_deferred_title_upgrade
     _guarded_cleanup("start_deferred_title_upgrade", lambda: start_deferred_title_upgrade(agent), _cleanup_errors, logger)
+    from agent.title_generator import title_media_opener_from_reply
+    _guarded_cleanup(
+        "title_media_opener_from_reply",
+        lambda: title_media_opener_from_reply(agent, messages, final_response, interrupted=interrupted, failed=failed),
+        _cleanup_errors, logger,
+    )
     # ``user_message`` may be a multimodal list of parts; the trajectory format wants a string.
     _guarded_cleanup(
         "save_trajectory",

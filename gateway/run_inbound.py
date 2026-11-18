@@ -1630,12 +1630,20 @@ class GatewayInboundMixin(
         return {p: n for p, n in zip(event.media_urls or [], names) if n}
 
     @classmethod
+    def _drop_empty_placeholder(cls, text: str) -> str:
+        """``""`` when ``text`` is only Discord's media-only placeholder (optionally behind a ``[Sender] `` prefix)."""
+        bare = re.sub(r"^\[[^\]\n]{1,80}\]\s*", "", (text or "").strip())
+        return "" if bare == cls._EMPTY_TEXT_PLACEHOLDER else text
+
+    @classmethod
     def _prepend_inbound_media_file_notes(
         cls, message_text: str, audio_file_paths: list[str], video_paths: list[str],
         original_names: Optional[dict[str, str]] = None,
     ) -> str:
         """Prepend a path-pointing note per audio-file / video attachment (content is not inlined)."""
         names = original_names or {}
+        if audio_file_paths or video_paths:
+            message_text = cls._drop_empty_placeholder(message_text)
         for kind, noun, verb, tool, paths in (
             ("an audio file attachment", "audio", "transcribe or process", "a transcription or media tool", audio_file_paths),
             ("a video attachment", "video", "inspect or process", "a video analysis or media tool", video_paths),
@@ -1650,7 +1658,7 @@ class GatewayInboundMixin(
                     f"example by passing the path to {tool} — "
                     f"instead of asking the user to describe it. Only ask what to do "
                     f"with it if their intent is genuinely unclear.]"
-                    f"\n\n{message_text}"
+                    + (f"\n\n{message_text}" if message_text else "")
                 )
         return message_text
 
@@ -1663,6 +1671,7 @@ class GatewayInboundMixin(
         )
         if not event.media_urls:
             return message_text
+        message_text = cls._drop_empty_placeholder(message_text)
         import mimetypes as _mimetypes
 
         _TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".log", ".json", ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg"}
@@ -1686,7 +1695,7 @@ class GatewayInboundMixin(
             context_note = _build_document_context_note(
                 display_name, agent_path, mtype, content_inlined=inline_flag is True,
             )
-            message_text = f"{context_note}\n\n{message_text}"
+            message_text = f"{context_note}\n\n{message_text}" if message_text else context_note
         return message_text
 
     @staticmethod
@@ -1983,4 +1992,4 @@ class GatewayInboundMixin(
         if not enriched_parts:
             return user_text
         prefix = "\n\n".join(enriched_parts)
-        return f"{prefix}\n\n{user_text}" if user_text else prefix
+        return self._prepend_media_prefix(prefix, user_text) if user_text else prefix
