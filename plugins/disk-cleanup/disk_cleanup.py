@@ -108,6 +108,8 @@ _EMPTY_DIR_PROTECTED_TOP_LEVEL = frozenset({
     "cache", "skills", "plugins", "disk-cleanup", "optional-skills",
     "hermes-agent", "backups", "profiles", ".worktrees",
     "patches", "projects", "skins", "themes", "contributors",
+    "scripts", "docs",  # LOCAL PATCH disk-cleanup-protect-scripts
+    "workspace", "workspaces",  # LOCAL PATCH disk-cleanup-protect-workspace
     # Per-profile user trees bootstrapped by ``profiles.py::_PROFILE_DIRS`` (#112859).
     "workspace", "plans", "home",
     # Kanban owns its own lifecycle (workspaces GC'd at terminal state, attachments live with the task).
@@ -128,6 +130,13 @@ _NEVER_TRACK_TOP_LEVEL = frozenset({
     # per-profile user trees bootstrapped by ``profiles.py::_PROFILE_DIRS`` (#112859).
     "patches", "projects", "skins", "themes", "contributors",
     "profiles", "backups", "optional-skills", "workspace", "plans", "home",
+    # LOCAL PATCH (2026-09-29, disk-cleanup-protect-scripts): user-authored
+    # test suites live in scripts/tests/ — a test_*.sh there is a real
+    # tracked file, not scratch. It was deleted 6 times on 09-29.
+    "scripts", "docs",
+    # LOCAL PATCH (2026-10-05, disk-cleanup-protect-workspace): agent project
+    # scratch lives in workspace(s)/; its fixtures were deleted 3x on 10-05.
+    "workspace", "workspaces",
     # Kanban task attachments/workspaces have their own lifecycle; test_* staging files there are
     # not disposable (#114552).
     "kanban"})
