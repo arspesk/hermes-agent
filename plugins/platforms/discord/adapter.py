@@ -5188,12 +5188,31 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
             pass  # Malformed cache entry — fall back to cold-start scan
         is_thread_channel = isinstance(channel, discord.Thread)
         has_unverified = False
+        starter_fetch_attempted = False
         try:
-            def _keep(msg) -> Optional[str]:
+            async def _keep(msg) -> Optional[str]:
                 """Format ``[name] content`` or None to skip; shared filter for both scans.
                 Does NOT enforce the self-message partition — callers decide where to stop."""
-                nonlocal has_unverified
-                if msg.type not in {discord.MessageType.default, discord.MessageType.reply}:
+                nonlocal has_unverified, starter_fetch_attempted
+                is_starter = is_thread_channel and msg.type == discord.MessageType.thread_starter_message
+                if is_starter:
+                    try:
+                        reference = msg.reference
+                        resolved = getattr(reference, "resolved", None)
+                        if not isinstance(resolved, discord.Message):
+                            if starter_fetch_attempted:
+                                return None
+                            starter_fetch_attempted = True
+                            resolved = await channel.parent.fetch_message(
+                                getattr(reference, "message_id", None) or channel.id,
+                            )
+                        if resolved.author != self._client.user:
+                            return None
+                        msg = resolved
+                    except Exception as exc:
+                        logger.debug("[%s] Failed to resolve thread starter: %s", self.name, exc)
+                        return None
+                elif msg.type not in {discord.MessageType.default, discord.MessageType.reply}:
                     return None
                 content = getattr(msg, "clean_content", msg.content) or ""
                 if (
@@ -5230,7 +5249,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
                     if is_authorized is False:
                         trust_tag = "[unverified] "
                         has_unverified = True
-                return f"{trust_tag}[{name}] {content}"
+                starter_tag = "[thread starter] " if is_starter else ""
+                return f"{starter_tag}{trust_tag}[{name}] {content}"
             # ── Primary window: recent channel activity since the last bot turn ──
             collected: list[tuple[str, str]] = []  # (message_id, line)
             seen_ids: set = set()
@@ -5248,9 +5268,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
                 ):
                     continue
                 # Partition point: our own conversational message (needed for cold start).
-                if msg.author == self._client.user:
+                if msg.author == self._client.user and not (
+                    is_thread_channel and msg.type == discord.MessageType.thread_starter_message
+                ):
                     break
-                line = _keep(msg)
+                line = await _keep(msg)
                 if line is None:
                     continue
                 mid = str(getattr(msg, "id", ""))
@@ -5272,7 +5294,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
                 async for msg in channel.history(
                     limit=reply_limit, before=_before_obj, oldest_first=False,
                 ):
-                    line = _keep(msg)
+                    line = await _keep(msg)
                     if line is None:
                         continue
                     mid = str(getattr(msg, "id", ""))
