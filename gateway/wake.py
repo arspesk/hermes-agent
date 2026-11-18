@@ -124,14 +124,29 @@ def _runner_draining(adapter: Any) -> bool:
     return getattr(getattr(adapter, "gateway_runner", None), "_draining", False) is True
 
 
+# Agent-only tail of a wake turn. The human-readable block leads; the fields and guidance the
+# woken agent acts on follow this separator. On push adapters the tail rides only the model-bound
+# message (``gateway.run_inbound_notes.strip_wake_agent_note`` keeps it out of the transcript
+# row, like the Discord triggering note); a self-posted api_server turn carries both parts.
+WAKE_AGENT_NOTE_SEPARATOR = "\n\n---\n\n"
+WAKE_AGENT_NOTE_KEY = "wake_agent_note"
+
+
+def wake_turn_text(text: str, agent_note: str = "") -> str:
+    """The model-bound wake text: the human block, then the agent-only note when there is one."""
+    return f"{text}{WAKE_AGENT_NOTE_SEPARATOR}{agent_note}" if agent_note else text
+
+
 async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source: Any = None,
-                       notification_category: str = "result", profile: Optional[str] = None) -> None:
+                       notification_category: str = "result", profile: Optional[str] = None,
+                       agent_note: str = "") -> None:
     """Deliver a wake turn to the session behind ``adapter``. ``session_id`` is the RAW session id
     (``X-Hermes-Session-Id`` / state.db key) — required for non-push adapters. ``source`` is the
     ``SessionSource`` for the synthetic event — required for push-capable adapters. ``profile``
     names the served profile that canonically owns a non-push destination; a non-default value is
     delivered in-process under the caller's profile scope (see ``_self_post_chat_completion``).
-    Raises on failure so the caller can rewind/retry."""
+    ``text`` is what a person reads; ``agent_note`` is for the woken agent only (see
+    ``WAKE_AGENT_NOTE_SEPARATOR``). Raises on failure so the caller can rewind/retry."""
     if adapter_supports_push(adapter):
         if source is None:
             raise ValueError("deliver_wake: push-capable adapter requires a SessionSource")
@@ -141,15 +156,22 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
             from gateway.session_automation import admit_route_wake
             from hermes_state_runtime import RuntimeStoreError
             category = {"notification_category": notification_category} if notification_category != "result" else {}
+            if agent_note:
+                category[WAKE_AGENT_NOTE_KEY] = agent_note
             try:
-                if await admit_route_wake(runner, adapter, source, text, "kanban-wake", category):
+                if await admit_route_wake(runner, adapter, source, wake_turn_text(text, agent_note),
+                                          "kanban-wake", category):
                     return  # committed to the session FIFO: never interrupts the admitted turn
             except RuntimeStoreError as exc:
                 raise WakeNotAccepted(str(exc), reason=exc.reason) from exc
-        synth_event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=True,
-                                   metadata={"notification_category": notification_category})
+        metadata = {"notification_category": notification_category}
+        if agent_note:
+            metadata[WAKE_AGENT_NOTE_KEY] = agent_note
+        synth_event = MessageEvent(text=wake_turn_text(text, agent_note), message_type=MessageType.TEXT,
+                                   source=source, internal=True, metadata=metadata)
         await admit_internal_event(adapter, synth_event)
         return
+    text = wake_turn_text(text, agent_note)
     if not session_id:
         raise ValueError("deliver_wake: non-push adapter (supports_async_delivery=False) "
                          "requires the raw session id to self-post the wake turn")

@@ -430,46 +430,11 @@ def _notif_abandon_loop_tick(sid: str, session: dict, mgr) -> None:
     _publish_session_control_snapshot(sid, session)  # back to the countdown, not "running now"
 
 
-def _kb_first_line(value: Any, limit: int) -> str:
-    lines = str(value).strip().splitlines()
-    return f"\n{lines[0][:limit]}" if lines else ""
-
-
-def _kb_completed(task, payload: dict, title: str) -> str:
-    handoff = (_kb_first_line(payload["summary"], 200) if payload.get("summary")
-               else _kb_first_line(task.result, 160) if getattr(task, "result", None) else "")
-    return f" done — {title}{handoff}"
-
-
-def _kb_timed_out(task, payload: dict, title: str) -> str:
-    with contextlib.suppress(TypeError, ValueError):
-        return f" timed out (max_runtime={int(payload.get('limit_seconds') or 0)}s); will retry"
-    return " timed out (max_runtime=0s); will retry"
-
-
-# kind -> (glyph, suffix after "Kanban <id>"); silent kinds (archived/unblocked) are absent → None.
-_KANBAN_EVENT_FORMATTERS = {
-    "completed": ("✔", _kb_completed),
-    "blocked": ("⏸", lambda t, p, title: " blocked" + (f": {str(p.get('reason'))[:160]}" if p.get("reason") else "")),
-    "gave_up": ("✖", lambda t, p, title: " gave up after repeated spawn failures"
-                + (f"\n{str(p.get('error'))[:200]}" if p.get("error") else "")),
-    "crashed": ("✖", lambda t, p, title: " worker crashed (pid gone); dispatcher will retry"),
-    "timed_out": ("⏱", _kb_timed_out),
-    "status": ("🔄", lambda t, p, title: f" → {p.get('status') or ''}"),
-}
-
-
 def _format_kanban_event_text(sub: dict, task, ev, board_slug: str) -> Optional[str]:
-    """Single-line notification text for one kanban event; wording mirrors gateway/kanban_watchers.py (reads the same
-    as on Telegram). None for silent kinds."""
-    if (entry := _KANBAN_EVENT_FORMATTERS.get(getattr(ev, "kind", ""))) is None:
-        return None
-    glyph, fmt = entry
-    task_id = sub.get("task_id", "")
-    title = (getattr(task, "title", None) or task_id)[:120]
-    who = getattr(task, "assignee", None) or ""
-    prefix = f"{glyph} " + (f"[{board_slug}] " if board_slug else "") + (f"@{who} " if who else "")
-    return f"{prefix}Kanban {task_id}{fmt(task, getattr(ev, 'payload', None) or {}, title)}"
+    """Notification text for one kanban event: the gateway notifier's human format (status + title,
+    `id` · @assignee · board, result), so it reads the same as on Discord. None for silent kinds."""
+    from gateway.kanban_watchers_notifier import format_human_event
+    return format_human_event(task, sub.get("task_id", ""), ev, board_slug)
 
 
 def _kb_board_key(_kb, board_meta) -> tuple[str, str]:
@@ -623,7 +588,7 @@ def _notif_poll_kanban_scoped(sid: str, session: dict) -> None:
         batch = [text for text in pending if not split or isinstance(text, DiagnosticText) == diagnostic]
         session["_kanban_pending"] = [text for text in pending if split and isinstance(text, DiagnosticText) != diagnostic]
     with contextlib.suppress(Exception):
-        _notif_submit(f"__notif__{int(time.time() * 1000)}", sid, session, "\n".join(batch),
+        _notif_submit(f"__notif__{int(time.time() * 1000)}", sid, session, "\n\n".join(batch),
                       "kanban notification dispatch failed",
                       **({"display_metadata": {"notification_category": "diagnostic"}} if diagnostic else {}))
 

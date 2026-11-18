@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 
 
 from gateway.config import Platform
@@ -166,7 +167,7 @@ def test_active_named_profile_subscription_is_delivered(tmp_path, monkeypatch):
     assert len(adapter.sent) == 1
     message = adapter.sent[0]["text"]
     assert tid in message
-    assert "blocked" in message
+    assert message.startswith("⏸ Blocked · ")
 
 
 def test_non_dispatch_gateway_claims_only_its_profile_subscriptions(
@@ -324,7 +325,7 @@ def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
 
     # First crash delivered.
     assert len(adapter.sent) == 1
-    assert "stopped unexpectedly" in adapter.sent[0]["text"].lower()
+    assert adapter.sent[0]["text"].startswith("💥 Worker crashed (retrying) · ")
 
     # Subscription survives — the cursor advanced past event #1, but the
     # row is still there.
@@ -352,7 +353,7 @@ def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
         f"Second crashed event should also notify; got {len(adapter.sent)} "
         f"deliveries (texts: {[d['text'] for d in adapter.sent]})"
     )
-    assert "stopped unexpectedly" in adapter.sent[1]["text"].lower()
+    assert adapter.sent[1]["text"].startswith("💥 Worker crashed (retrying) · ")
 
 
 def test_notifier_subscription_survives_done_reopen_until_archive(
@@ -637,14 +638,11 @@ class _StubEvent:
         self.payload = payload
 
 
-class _StubNotif:
-    head = "H123"
-
-
 def _fmt_block_loop(payload):
-    from gateway.kanban_watchers_notifier import _EVENT_FORMATTERS
+    from gateway.kanban_watchers_notifier import _EVENT_FORMATTERS, _Card
 
-    msg, _, _ = _EVENT_FORMATTERS["block_loop_detected"](_StubEvent(payload), _StubNotif())
+    card = _Card(SimpleNamespace(title="Stub card", assignee="default"), "t_stub", "default")
+    msg, _, _ = _EVENT_FORMATTERS["block_loop_detected"](_StubEvent(payload), card)
     return msg
 
 
@@ -654,10 +652,10 @@ def test_block_loop_technical_kind_uses_neutral_orchestration_wording():
     ping must not claim a human decision (#111125)."""
     payload = {"reason": "waiting on upstream", "kind": "transient", "recurrences": 2}
     msg = _fmt_block_loop(payload)
-    assert "for orchestration attention" in msg
+    assert "Blocked 2× for the same cause" in msg
     assert "human decision" not in msg
     # Circuit-breaker visibility is preserved.
-    assert "TRIAGE" in msg
+    assert msg.startswith("🧭 Needs triage · Stub card")
     assert "waiting on upstream" in msg
 
 
@@ -671,9 +669,8 @@ def test_block_loop_owner_input_keeps_decision_wording():
         "limit": kb.BLOCK_RECURRENCE_LIMIT,
     }
     msg = _fmt_block_loop(payload)
-    assert "needs a human decision" in msg
-    assert "for orchestration attention" not in msg
-    assert "Which API key should this use?" in msg
+    assert "Needs a human decision: Which API key should this use?" in msg
+    assert "for the same cause" not in msg
 
 
 # ---------------------------------------------------------------------------

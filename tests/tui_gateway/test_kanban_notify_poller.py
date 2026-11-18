@@ -247,7 +247,7 @@ class TestFormatKanbanEventText:
     def test_timed_out_with_bad_payload_does_not_raise(self):
         ev = SimpleNamespace(kind="timed_out", payload={"limit_seconds": "not-a-number"})
         text = _format_kanban_event_text(self.SUB, self.TASK, ev, "")
-        assert "timed out" in text
+        assert text.startswith("⏱ Timed out (retrying) · build the thing")
 
 
 class TestNotificationPollerLoopKanbanWiring:

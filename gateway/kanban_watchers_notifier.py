@@ -82,10 +82,7 @@ def _safe_review_reason(value: Any, limit: int = 160) -> str:
     from agent.redact import redact_sensitive_text
 
     reason = redact_sensitive_text("" if value is None else str(value), force=True, redact_url_credentials=True)
-    reason = " ".join(_LOCAL_PATH_RE.sub("[local path]", reason).split())
-    if len(reason) > limit:
-        reason = reason[: limit - 1].rstrip() + "…"
-    return reason
+    return _clip_words(_LOCAL_PATH_RE.sub("[local path]", reason), limit)
 
 
 def _wake_scope_id(adapter: Any, sub: dict) -> Optional[str]:
@@ -384,8 +381,16 @@ def _notifier_collect(runner: Any, kb: Any, *, notifier_profile: Optional[str], 
     ).collect()
 
 
-# --- Per-event message formatting: kind -> (msg, wake_handoff, wake_review_detail) ---
-# ``None`` for handoff / review_detail leaves the accumulated wake value untouched.
+# --- Per-event message formatting: kind -> (human_text, wake_handoff, wake_review_detail) ---
+# The human text is three lines: status + title, then `id` · people · board, then the result or
+# feedback (omitted when empty). It carries no agent instructions; those ride the wake's agent
+# note (``build_wake_text``). ``None`` for handoff / review_detail leaves the accumulated wake
+# value untouched.
+
+_DETAIL_LIMIT = 280
+# The woken agent gets the handoff and review feedback in full, up to this bound.
+_AGENT_DETAIL_LIMIT = 1000
+_META_SEP = " · "
 
 
 def _payload(ev: Any, key: str) -> Any:
@@ -393,115 +398,160 @@ def _payload(ev: Any, key: str) -> Any:
     return ev.payload.get(key) if ev.payload and ev.payload.get(key) else None
 
 
-def _clip(ev: Any, key: str, msg_key: str, limit: int) -> str:
-    """Catalog message ``msg_key`` (``{value}`` placeholder) rendered with the truncated payload
-    value, or ``""`` when absent."""
-    value = _payload(ev, key)
-    return t(msg_key, value=str(value)[:limit]) if value else ""
+def _clip_words(text: Any, limit: int = _DETAIL_LIMIT) -> str:
+    """``text`` on one line, at most ``limit`` chars, cut at a word boundary and marked with ``…``."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1]
+    if text[limit - 1] != " ":
+        boundary = cut.rpartition(" ")[0]
+        # One unbroken token (a URL, a hash) has no boundary worth keeping: hard-cut it instead.
+        if len(boundary) >= limit // 2:
+            cut = boundary
+    return cut.rstrip(" ,;:.-—") + "…"
 
 
-_NL = "\n{}"
+def _first_line(text: str) -> str:
+    lines = str(text).strip().splitlines()
+    return lines[0] if lines else ""
 
 
-def _first_line(text: str, limit: int) -> str:
-    lines = text.strip().splitlines()
-    return lines[0][:limit] if lines else text[:limit]
+class _Card:
+    """What the human lines need about a task, shared by the gateway and TUI delivery paths."""
+
+    def __init__(self, task: Any, task_id: str, board: Optional[str]) -> None:
+        self.task = task
+        self.task_id = task_id
+        self.title = _clip_words(getattr(task, "title", None) or task_id, 120)
+        self.board = board or "default"
+        self.assignee = getattr(task, "assignee", None) or ""
 
 
-def _fmt_completed(ev, n) -> tuple:
+def _human(status_line: str, card: _Card, detail: Any = "", people: Optional[str] = None) -> str:
+    if people is None:
+        people = t("gateway.kanban.ping.assignee", assignee=card.assignee) if card.assignee else ""
+    meta = _META_SEP.join(part for part in (
+        f"`{card.task_id}`", people, t("gateway.kanban.ping.board", board=card.board)) if part)
+    return "\n".join(part for part in (status_line, meta, _clip_words(detail)) if part)
+
+
+def _agent_handoff(summary: Any) -> Optional[str]:
+    return _clip_words(_first_line(summary), _AGENT_DETAIL_LIMIT) if summary else None
+
+
+def _fmt_completed(ev, card) -> tuple:
     # Prefer the run summary from the event payload; fall back to task.result for legacy rows.
-    wake_handoff = None
-    payload_summary = _payload(ev, "summary")
-    if payload_summary:
-        wake_handoff = _first_line(str(payload_summary), 200)
-    elif n.task and n.task.result:
-        wake_handoff = _first_line(n.task.result, 160)
-    handoff = f"\n{wake_handoff}" if wake_handoff is not None else ""
-    return t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
+    summary = _payload(ev, "summary") or getattr(card.task, "result", None)
+    msg = _human(t("gateway.kanban.ping.completed", title=card.title), card, summary)
+    return msg, _agent_handoff(summary), None
 
 
-def _fmt_review_requested(ev, n) -> tuple:
+def _fmt_review_requested(ev, card) -> tuple:
     # Implementation done; task moved to the review lane. Carry the handoff
     # into the wake turn like ``completed`` so the reviewer needn't re-read the board.
-    handoff = ""
-    wake_handoff = None
     summary = _payload(ev, "summary")
-    if summary:
-        summary = str(summary)
-        handoff = f"\n{summary[:200]}"
-        wake_handoff = _first_line(summary, 200)
-    return t("gateway.kanban.ping.review_requested", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
+    msg = _human(t("gateway.kanban.ping.review_requested", title=card.title), card, summary)
+    return msg, _agent_handoff(summary), None
 
 
-def _fmt_changes_requested(ev, n) -> tuple:
+def _review_people(reviewer: str, implementer: str) -> Optional[str]:
+    if reviewer and implementer:
+        return t("gateway.kanban.ping.review_route", reviewer=reviewer, implementer=implementer)
+    if reviewer:
+        return t("gateway.kanban.ping.reviewer", reviewer=reviewer)
+    if implementer:
+        return t("gateway.kanban.ping.back_to", implementer=implementer)
+    return None
+
+
+def _fmt_changes_requested(ev, card) -> tuple:
     payload = ev.payload or {}
-    reason = _safe_review_reason(payload.get("reason"))
+    reason = _safe_review_reason(payload.get("reason"), _AGENT_DETAIL_LIMIT)
     reviewer = _safe_review_reason(payload.get("reviewer"), 48)
     implementer = _safe_review_reason(payload.get("implementer"), 48)
     reason_text = reason or t("gateway.kanban.ping.changes_default_reason")
-    provenance = t("gateway.kanban.ping.reviewer_suffix", reviewer=reviewer) if reviewer else ""
-    if implementer:
-        provenance += t("gateway.kanban.ping.implementer_suffix", implementer=implementer)
-    msg = t("gateway.kanban.ping.changes_requested",
-            board_tag=n.board_tag, task_id=n.task_id, reason=reason_text, provenance=provenance)
+    msg = _human(t("gateway.kanban.ping.changes_requested", title=card.title), card, reason_text,
+                 people=_review_people(reviewer, implementer))
     return msg, None, reason_text
 
 
-def _fmt_block_loop_detected(ev, n) -> tuple:
+def _fmt_block_loop_detected(ev, card) -> tuple:
     """Re-blocked for the same cause past the limit and routed to `triage`.
 
     It emits no blocked/status event, so ping loudly here. A repeated-block
     circuit breaker establishes that orchestration attention is needed; it
     does NOT establish that a human decision or owner input exists. Use
-    neutral orchestration wording unless the block was typed as a genuine
-    owner-input request (`needs_input`, the only kind that carries a concrete
-    question for the owner).
+    neutral wording unless the block was typed as a genuine owner-input
+    request (`needs_input`, the only kind that carries a concrete question
+    for the owner).
     """
-    kind = _payload(ev, "kind")
-    decision = kind == "needs_input"
-    msg = t(
-        "gateway.kanban.ping.triage", head=n.head,
-        why=t("gateway.kanban.ping.triage_decision" if decision else "gateway.kanban.ping.triage_attention"),
-        recurrences=_clip(ev, "recurrences", "gateway.kanban.ping.triage_recurrences", 200),
-        reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160),
-    )
-    return msg, None, None
+    reason = _payload(ev, "reason") or ""
+    recurrences = _payload(ev, "recurrences")
+    if _payload(ev, "kind") == "needs_input":
+        lead = t("gateway.kanban.ping.triage_decision")
+    elif recurrences:
+        lead = t("gateway.kanban.ping.triage_repeats", count=recurrences)
+    else:
+        lead = ""
+    detail = t("gateway.kanban.ping.detail_lead", lead=lead, detail=reason) if lead and reason else lead or reason
+    return _human(t("gateway.kanban.ping.triage", title=card.title), card, detail), None, None
 
 
-def _fmt_gave_up(ev, n) -> tuple:
+def _fmt_gave_up(ev, card) -> tuple:
     # The dispatcher auto-blocked the task after ``failures`` consecutive non-success attempts
     # (spawn failure, crash, or timeout alike): it is now Blocked and waiting for a human.
     failures = _payload(ev, "failures")
-    count = (t("gateway.kanban.ping.failed_n_times", count=int(failures)) if failures
-             else t("gateway.kanban.ping.kept_failing"))
-    last = _clip(ev, "error", "gateway.kanban.ping.last_error", 160)
-    return t("gateway.kanban.ping.gave_up", head=n.head, count=count, last=last, task_id=n.task_id), None, None
+    status = (t("gateway.kanban.ping.gave_up", count=int(failures), title=card.title) if failures
+              else t("gateway.kanban.ping.gave_up_generic", title=card.title))
+    error = _payload(ev, "error")
+    return _human(status, card, t("gateway.kanban.ping.last_error", error=error) if error else ""), None, None
 
 
-def _fmt_timed_out(ev, n) -> tuple:
-    limit = int(_payload(ev, "limit_seconds") or 0)
+def _fmt_timed_out(ev, card) -> tuple:
+    try:
+        limit = int(_payload(ev, "limit_seconds") or 0)
+    except (TypeError, ValueError):
+        limit = 0
     minutes = max(1, round(limit / 60)) if limit else 0
-    span = t("gateway.kanban.ping.limit_minutes", minutes=minutes) if minutes else t("gateway.kanban.ping.limit_generic")
-    return t("gateway.kanban.ping.timed_out", head=n.head, span=span), None, None
+    detail = (t("gateway.kanban.ping.timed_out_minutes", minutes=minutes) if minutes
+              else t("gateway.kanban.ping.timed_out_generic"))
+    return _human(t("gateway.kanban.ping.timed_out", title=card.title), card, detail), None, None
+
+
+def _fmt_status(ev, card) -> tuple:
+    # Dashboard drag-drop / direct status writes: blocked and triage read like their own events.
+    status = _payload(ev, "status") or ""
+    if status in ("blocked", "triage"):
+        line = t(f"gateway.kanban.ping.{status}", title=card.title)
+    else:
+        line = t("gateway.kanban.ping.status", status=status, title=card.title)
+    return _human(line, card), None, None
 
 
 # archived / unblocked are claimed (so the cursor advances past them) but
 # intentionally silent (no formatter), and excluded from _WAKE_KINDS so they
 # never wake the creator.
-_EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
+_EVENT_FORMATTERS: dict[str, Callable[[Any, _Card], tuple]] = {
     "completed": _fmt_completed,
-    "blocked": lambda ev, n: (
-        t("gateway.kanban.ping.blocked", head=n.head, reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160)),
-        None, None,
+    "blocked": lambda ev, card: (
+        _human(t("gateway.kanban.ping.blocked", title=card.title), card, _payload(ev, "reason")), None, None,
     ),
     "gave_up": _fmt_gave_up,
-    "crashed": lambda ev, n: (t("gateway.kanban.ping.crashed", head=n.head), None, None),
+    "crashed": lambda ev, card: (_human(t("gateway.kanban.ping.crashed", title=card.title), card), None, None),
     "timed_out": _fmt_timed_out,
-    "status": lambda ev, n: (t("gateway.kanban.ping.status", head=n.head, status=_payload(ev, "status") or ""), None, None),
+    "status": _fmt_status,
     "review_requested": _fmt_review_requested,
     "changes_requested": _fmt_changes_requested,
     "block_loop_detected": _fmt_block_loop_detected,
 }
+
+
+def format_human_event(task: Any, task_id: str, ev: Any, board: Optional[str]) -> Optional[str]:
+    """The person-facing text for one event (``None`` for silent kinds), for delivery paths
+    outside the gateway notifier (the TUI/Desktop session poller)."""
+    formatter = _EVENT_FORMATTERS.get(getattr(ev, "kind", ""))
+    return formatter(ev, _Card(task, task_id, board))[0] if formatter else None
 
 
 # --- Delivery of one claimed batch (one subscription, N events) ---
@@ -526,11 +576,7 @@ class _KanbanNotification:
         self.platform_str = (sub["platform"] or "").lower()
         self.task_id = sub["task_id"]
         self.sub_profile = sub.get("notifier_profile") or ""
-        self.title = (task.title if task else sub["task_id"])[:120]
-        self.board_tag = t("gateway.kanban.ping.board_tag", board=self.board_slug) if self.board_slug else ""
-        # Attribute the ping to the worker that did the work.
-        tag = t("gateway.kanban.ping.assignee_tag", assignee=task.assignee) if task and task.assignee else ""
-        self.head = t("gateway.kanban.ping.head", board_tag=self.board_tag, assignee_tag=tag, task_id=self.task_id)
+        self.card = _Card(task, self.task_id, self.board_slug)
         # The wake self-post path needs the key even when every event was skipped.
         self.sub_key = (sub["task_id"], sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
         mode = sub.get("delivery_mode") or "notify"
@@ -538,7 +584,8 @@ class _KanbanNotification:
         self.send_passive = mode != "wake"
         # Worker handoff carried into the synthetic wake turn so the woken
         # creator doesn't re-decompose work already on the board.
-        self.wake_handoff = self.wake_review_detail = self.session_key = self.synth = ""
+        self.wake_handoff = self.wake_review_detail = self.session_key = self.synth = self.agent_note = ""
+        self.wake_human: list[str] = []
         self.plat: Any = None
         self.adapter: Any = None
         self.is_push_adapter = True
@@ -579,11 +626,13 @@ class _KanbanNotification:
     # -- formatting --
 
     def format_event(self, ev: Any) -> Optional[str]:
-        """Render one event; accumulates wake handoff/review detail. None → silent kind."""
+        """Render one event; accumulates the wake's human block and handoff/review detail. None → silent kind."""
         formatter = _EVENT_FORMATTERS.get(ev.kind)
         if formatter is None:
             return None
-        msg, handoff, review_detail = formatter(ev, self)
+        msg, handoff, review_detail = formatter(ev, self.card)
+        if ev.kind in _WAKE_KINDS:
+            self.wake_human.append(msg)
         if handoff is not None:
             self.wake_handoff = handoff
         if review_detail is not None:
@@ -607,18 +656,20 @@ class _KanbanNotification:
         # i18n keys: gateway.kanban.wake.<kind> for each _WAKE_KINDS entry.
         _parts = [t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in self.wake_kinds]
         _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
-        synth = t(
+        note = t(
             "gateway.kanban.wake.message",
-            task_id=sub["task_id"], status=_status, title=self.title,
+            task_id=sub["task_id"], status=_status, title=self.card.title,
             assignee=task.assignee if task else "", board=self.board_slug,
         )
         # Label as an automatic notification and carry the handoff so the
         # creator inspects the board instead of re-decomposing.
         if self.wake_handoff:
-            synth += "\n" + t("gateway.kanban.wake.handoff", summary=self.wake_handoff)
+            note += "\n" + t("gateway.kanban.wake.handoff", summary=self.wake_handoff)
         if self.wake_review_detail:
-            synth += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
-        self.synth = synth + "\n\n" + t("gateway.kanban.wake.guidance")
+            note += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
+        # The human block is what a person sees of this turn; the note reaches only the agent.
+        self.synth = "\n\n".join(self.wake_human)
+        self.agent_note = note + "\n\n" + t("gateway.kanban.wake.guidance")
 
     def _log_woke(self) -> None:
         logger.info("kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
@@ -657,8 +708,8 @@ class _KanbanNotification:
             # API_SERVER_KEY, which a route-only profile legitimately does not have, and an
             # unprefixed self-post would resume the session in the DEFAULT profile's store.
             async with self._owner_scope():
-                await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key,
-                                   profile=self._served_wake_profile(),
+                await deliver_wake(self.adapter, text=self.synth, agent_note=self.agent_note,
+                                   session_id=self.session_key, profile=self._served_wake_profile(),
                                    notification_category="diagnostic" if self.wake_diagnostic else "result")
             self._log_woke()
             return
@@ -687,7 +738,8 @@ class _KanbanNotification:
             if not profile_exists(self.sub_profile):
                 raise RuntimeError(f"Kanban wake profile {self.sub_profile!r} no longer exists")
         async with _async_profile_runtime_scope(self.runner._resolve_profile_home_for_source(_source)):
-            await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key, source=_source,
+            await deliver_wake(self.adapter, text=self.synth, agent_note=self.agent_note,
+                               session_id=self.session_key, source=_source,
                                notification_category="diagnostic" if self.wake_diagnostic else "result")
         self._log_woke()
 
@@ -818,11 +870,12 @@ class _KanbanNotification:
                     continue
                 self.d = {**self.d, "events": events}
                 self.wake_handoff = self.wake_review_detail = ""
+                self.wake_human = []
                 for ev in events:
                     self.format_event(ev)
                 self.build_wake_text()
                 if self.wake_kinds:
-                    wake_payloads.append((self.synth, self.wake_diagnostic, self.wake_kinds))
+                    wake_payloads.append((self.synth, self.agent_note, self.wake_diagnostic, self.wake_kinds))
             self.d = {**self.d, "events": original_events}
         is_push = self.is_push_adapter
         from gateway.wake import WakeNotAccepted
@@ -830,7 +883,7 @@ class _KanbanNotification:
         # A requested wake is required even when its passive ping already landed.
         if wake_payloads:
             try:
-                for self.synth, self.wake_diagnostic, self.wake_kinds in wake_payloads:
+                for self.synth, self.agent_note, self.wake_diagnostic, self.wake_kinds in wake_payloads:
                     await self.wake()
                 self.clear_failures()
             except WakeNotAccepted:
