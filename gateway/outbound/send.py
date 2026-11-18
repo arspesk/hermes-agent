@@ -2,6 +2,7 @@
 gateway contexts."""
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -35,6 +36,16 @@ def prepare_send_message_platforms() -> None:
     """Load enabled standalone plugins before tool schemas/cache keys are built."""
     from hermes_cli.plugins import discover_plugins
     discover_plugins()
+
+
+def _apply_media_policy_env_once() -> None:
+    """Apply the config.yaml -> env media-policy bridge (never raises)."""
+    try:
+        from gateway.media_policy import apply_media_policy_env
+
+        apply_media_policy_env()
+    except Exception:  # pragma: no cover - policy bridge must never break send
+        logger.debug("media policy bridge failed in send_message_tool", exc_info=True)
 
 
 def send_message_tool(args, **kw):
@@ -176,6 +187,17 @@ def _handle_send(args):
     from gateway.platforms.base import BasePlatformAdapter
     # Capture [[as_document]] before extract_media strips it (images keep original bytes via send_document).
     force_document_attachments = "[[as_document]]" in message
+
+    # Bridge gateway.media_delivery_allow_dirs / strict / trust_recent_files
+    # from config.yaml into the env that validate_media_delivery_path reads.
+    # gateway/run.py and cron/scheduler.py already do this at startup, but the
+    # standalone CLI path (`hermes send`) never booted either — so an
+    # operator-allowlisted MEDIA path silently filtered out here while the
+    # identical path delivered fine from the gateway (verified live
+    # 2026-08-27 with ~/.config/browser-harness/tmp/shot.png). Idempotent and
+    # env-wins, so the in-gateway call sites are unaffected.
+    _apply_media_policy_env_once()
+
     media_files, cleaned_message = BasePlatformAdapter.extract_media(message)
     media_dropped: list = []
     media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files, dropped=media_dropped)
@@ -621,11 +643,31 @@ async def _send_plugin_standalone(platform_name, pconfig, chat_id, message, chun
         if as_file is not None:
             return as_file
 
-    def send_one(chunk, is_last):
-        kwargs = {**extra, **first_only}
+    # LOCAL PATCH (2026-06-22): only the first chunk fires a push
+    # notification; chunks 2..N are silent (SUPPRESS_NOTIFICATIONS).
+    # A multi-chunk brief otherwise pushes once per chunk and buries
+    # the summary-first lead (chunk 1) under later chunks. This is
+    # the cron/standalone path; the live channel.send path is
+    # patched the same way in plugins/platforms/discord/adapter.py.
+    #
+    # 2026-07-28: probe the sender's signature instead of passing `silent`
+    # unconditionally — senders that predate the flag (test doubles,
+    # third-party adapters) raise TypeError on an unexpected kwarg.
+    _sender_accepts_silent = False
+    if platform_name == "discord":
+        try:
+            _sender_accepts_silent = "silent" in inspect.signature(sender).parameters
+        except (TypeError, ValueError):
+            _sender_accepts_silent = False
+    chunk_no = iter(range(len(chunks)))
+
+    async def send_one(chunk, is_last):
+        i = next(chunk_no)
+        _silent_kw = {"silent": i != 0} if _sender_accepts_silent else {}
+        kwargs = {**extra, **first_only, **_silent_kw}
         first_only.clear()
-        return sender(pconfig, chat_id, chunk, thread_id=thread_id,
-                      media_files=media_files if is_last else empty_media, **kwargs)
+        return await sender(pconfig, chat_id, chunk, thread_id=thread_id,
+                              media_files=media_files if is_last else empty_media, **kwargs)
     return await _send_chunks(chunks, send_one)
 
 

@@ -62,7 +62,8 @@ class TestSendDeliversEveryChunk:
         adapter = _make_adapter()
         sends = []
 
-        async def fake_send(*, content, reference=None):
+        # clawbro-local: the live send passes silent= (only chunk 1 notifies).
+        async def fake_send(*, content, reference=None, silent=False):
             sends.append(content)
             return SimpleNamespace(id=9000 + len(sends))
 

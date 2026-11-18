@@ -6,7 +6,7 @@ import json
 from typing import Callable, Dict, List, Optional
 
 MAX_CHOICES = 4  # the UI always appends an "Other (type your answer)" row
-MAX_QUESTIONS = 5  # independent questions per call
+MAX_QUESTIONS = 20  # questions per call (was 5; grilling asks a whole design-tree frontier per round)
 # Per-choice cap. Surfaces wrap long choice text (newlines kept), so anything longer is rejected here, at the
 # source, instead of a surface silently dropping a choice that ``choices_offered`` still reports as shown.
 MAX_CHOICE_CHARS = 8000
@@ -113,7 +113,7 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
 
 
 def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
-    """Ask 1-5 questions in one call. ``callback(questions) -> {"answers", "outcome", "notice"?}``
+    """Ask 1-20 questions in one call. ``callback(questions) -> {"answers", "outcome", "notice"?}``
     is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list."""
     normalized, error = _normalize_questions(questions)
     if error:

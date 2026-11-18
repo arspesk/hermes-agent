@@ -213,6 +213,10 @@ _DISCORD_SELECT_MAX_ROWS = 5
 # Model-select capacity: keep 2 rows for Back/Cancel, fill the rest with selects.
 _DISCORD_MODEL_SELECT_CAPACITY = (_DISCORD_SELECT_MAX_ROWS - 2) * _DISCORD_SELECT_MAX_OPTIONS
 _DISCORD_BUTTON_LABEL_LIMIT = 80
+# LOCAL PATCH (2026-10-26, upstream PR #111093 port): mobile clips button labels well before the
+# 80-char API cap with no tooltip, so past this width the full clarify choices go in the body.
+_DISCORD_CLARIFY_MOBILE_LABEL_COLS = 40
+_DISCORD_EMBED_FOOTER_LIMIT = 2048
 # Embed titles cap at 256 chars.
 _DISCORD_EMBED_TITLE_LIMIT = 256
 _DISCORD_ELLIPSIS = "\u2026"
@@ -1167,6 +1171,17 @@ def _env_bool(name: str, default: bool = False) -> bool:
     if not raw:
         return default
     return raw in {"true", "1", "yes", "on"}
+
+
+def _clarify_entry_is_multi(clarify_id: str) -> bool:
+    """LOCAL PATCH (2026-10-26): the multi-select flag lives on the pending gateway entry (the
+    ``send_clarify`` signature stays adapter-compatible), same lookup as the base text fallback."""
+    try:
+        from tools import clarify_gateway as _cg
+        with _cg._lock:
+            return bool(getattr(_cg._entries.get(clarify_id), "multi_select", False))
+    except Exception:
+        return False
 
 
 from plugins.platforms.discord.adapter_media import DiscordMediaMixin
@@ -3182,8 +3197,18 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
                     chunk_reference = reference
                 else:  # "first" (default) or "off"
                     chunk_reference = reference if i == 0 else None
+                # Only the first chunk fires a push notification; chunks 2..N
+                # are sent silent (SUPPRESS_NOTIFICATIONS). When a long message
+                # (e.g. a cron brief) splits into several messages posted
+                # back-to-back, Discord coalesces the push to the LAST chunk —
+                # burying the summary-first lead the output filter puts in chunk
+                # 1 (verified 2026-06-22: digest brief split 1914+1278 chars,
+                # user only got a push for chunk 2). Silencing 2..N guarantees
+                # the surfaced notification is always the summary. Single-chunk
+                # messages keep i==0 → silent=False, so normal notify is unchanged.
+                chunk_silent = i != 0
                 try:
-                    msg = await channel.send(content=chunk, reference=chunk_reference)
+                    msg = await channel.send(content=chunk, reference=chunk_reference, silent=chunk_silent)
                 except Exception as e:
                     if chunk_reference is not None and self._is_reply_reference_rejected(e):
                         logger.warning(
@@ -3191,7 +3216,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
                             self.name, reply_to,
                         )
                         reference = None
-                        msg = await channel.send(content=chunk, reference=None)
+                        msg = await channel.send(content=chunk, reference=None, silent=chunk_silent)
                     else:
                         raise
                 message_ids.append(str(msg.id))
@@ -4473,6 +4498,34 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
             tree.command(name=name, description=description)(
                 self._slash_proxy(name, args, template, followup, strip=name != "insights")
             )
+        # ── Alias for /queue ──
+        # NOTE 2026-08-31: the /bg and /btw aliases that used to live here were
+        # DROPPED — upstream now registers both natively a few lines above
+        # (slash_background / slash_btw), and re-registering
+        # them raised ``discord.app_commands.errors.CommandAlreadyRegistered:
+        # Command 'bg' already registered`` inside ``connect()``, which failed
+        # the WHOLE Discord connection (gateway booted with no Discord at all
+        # after the v2026.8.31 sync). Upstream's /btw is also the better
+        # binding: it dispatches /btw (a real side-question turn) rather than
+        # aliasing to /background. Only /q and /h remain local.
+        @tree.command(name="q", description="Alias for /queue — queue a prompt for the next turn (no interrupt)")
+        @discord.app_commands.describe(prompt="The prompt to queue")
+        async def slash_q(interaction: discord.Interaction, prompt: str):
+            await self._run_simple_slash(interaction, f"/queue {prompt}", "Queued for the next turn.")
+
+        # ── Universal /h wildcard — run ANY Hermes CLI command via Discord ──
+        # Useful for commands that didn't get auto-registered (e.g. snapshot/snap,
+        # agents/tasks, cron list, skills install, etc.) or when Discord's 100-cmd
+        # limit drops some registrations.
+        @tree.command(
+            name="h",
+            description="Run any Hermes CLI command. Example: /h cron list, /h skill view notion, /h agents",
+        )
+        @discord.app_commands.describe(command="Full command + args (no leading slash). E.g. 'cron list' or 'snap create'")
+        async def slash_h(interaction: discord.Interaction, command: str):
+            cmd = command.strip().lstrip("/")
+            await self._run_simple_slash(interaction, f"/{cmd}", "Running Hermes command...")
+
         # Auto-register COMMAND_REGISTRY + plugin commands not yet on the tree. Native
         # commands above always survive the 100-command cap; reserve one slot for /skill.
         already_registered: set[str] = set()
@@ -5464,31 +5517,70 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
             return None
         thread_name = (name or "handoff").strip()[:80] or "handoff"
         reason = "Hermes session handoff"
+        thread = None
         try:
             create = getattr(parent, "create_thread", None)
             if create is not None:
                 thread = await create(name=thread_name, auto_archive_duration=1440, reason=reason)
-                return str(thread.id)
         except Exception as direct_error:
             logger.debug(
                 "[%s] Handoff thread: direct create failed (%s); trying seed-message fallback",
                 self.name, direct_error,
             )
-        try:
-            send = getattr(parent, "send", None)
-            if send is None:
+        if thread is None:
+            try:
+                send = getattr(parent, "send", None)
+                if send is None:
+                    return None
+                seed_msg = await send(t("platform.discord.thread.handoff_seed", name=thread_name))
+                thread = await seed_msg.create_thread(
+                    name=thread_name, auto_archive_duration=1440, reason=reason,
+                )
+            except Exception as fallback_error:
+                logger.warning(
+                    "[%s] Handoff thread: both create paths failed for parent %s: %s",
+                    self.name, parent_chat_id, fallback_error,
+                )
                 return None
-            seed_msg = await send(t("platform.discord.thread.handoff_seed", name=thread_name))
-            thread = await seed_msg.create_thread(
-                name=thread_name, auto_archive_duration=1440, reason=reason,
-            )
-            return str(thread.id)
-        except Exception as fallback_error:
-            logger.warning(
-                "[%s] Handoff thread: both create paths failed for parent %s: %s",
-                self.name, parent_chat_id, fallback_error,
-            )
-            return None
+        # Make the thread actually visible to the human who requested the
+        # handoff. Discord's server-level Threads browser only lists threads
+        # the user is a *member* of, so a bot-created thread whose only member
+        # is the bot never appears in "Joined Threads" — the handoff looks
+        # like it silently failed. Add every allowlisted user as a member.
+        await self._add_handoff_thread_members(thread)
+
+        return str(thread.id)
+
+    async def _add_handoff_thread_members(self, thread) -> None:
+        """Add the bot's allowlisted users to a freshly created handoff thread.
+
+        A bot-created thread has only the bot as a member, and Discord hides
+        threads from a user's Threads browser until they are a member — so the
+        human who ran ``/handoff`` never sees the destination thread. Adding
+        the allowlisted users fixes that. Best-effort: any per-user failure is
+        logged at debug and never fails the handoff itself.
+        """
+        add_user = getattr(thread, "add_user", None)
+        if add_user is None:
+            return
+        seen = set()
+        for entry in (getattr(self, "_allowed_user_ids", None) or set()):
+            uid = str(entry).strip()
+            # Skip wildcards ("*") and unresolved usernames — only numeric
+            # Discord user ids can be added as thread members.
+            if not uid.isdigit():
+                continue
+            uid_int = int(uid)
+            if uid_int in seen:
+                continue
+            seen.add(uid_int)
+            try:
+                await add_user(discord.Object(id=uid_int))
+            except Exception as exc:
+                logger.debug(
+                    "[%s] Handoff thread: could not add user %s to thread %s: %s",
+                    self.name, uid_int, getattr(thread, "id", "?"), exc,
+                )
 
     def _self_contained_prompt_content(
         self, header: str, body: str, *, code_block: bool = False, tail: str = ""
@@ -5675,8 +5767,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
                 title=_truncate_discord_component_text(f"❓ {clarify_title}", _DISCORD_EMBED_TITLE_LIMIT), color=discord.Color.orange())
             # 5 buttons × 5 rows = 25; one slot is reserved for "Other".
             clean_choices = [s for s in (_flatten_choice(c) for c in (choices or [])) if s][:24]
+            body = str(question or "").strip()
             if clean_choices:
-                hint = t("platform.discord.prompt.clarify_hint_buttons")
+                multi = _clarify_entry_is_multi(clarify_id)
+                hint = t("platform.discord.prompt.clarify_hint_multi" if multi
+                         else "platform.discord.prompt.clarify_hint_buttons")
+                # LOCAL (G #33): multi_select entries get a multi-value select menu instead of buttons.
                 # Button labels clip past ~40 columns on mobile with no tooltip (#78115): when
                 # any option is that long, the numbered full text goes in the content too.
                 # Capped at half the 2000-char content so the question keeps the rest; every
@@ -5685,16 +5781,18 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
                                                     escape=lambda s: re.sub(r"([\\*_~`|<>\[\]])", r"\\\1", s))
                 if numbered:
                     hint = f"{numbered}\n\n{hint}"
-                view = ClarifyChoiceView(
+                view_cls = ClarifyMultiSelectView if multi else ClarifyChoiceView
+                view = view_cls(
                     choices=clean_choices, clarify_id=clarify_id,
                     allowed_user_ids=self._allowed_user_ids,
                     allowed_role_ids=self._allowed_role_ids,
+                    compact_labels=bool(numbered),
                 )
             else:
                 hint = t("platform.discord.prompt.clarify_hint_text")
                 view = None
             content = self._self_contained_prompt_content(
-                f"❓ **{clarify_title}**", str(question or "").strip(), tail=f"\n\n{hint}",
+                f"❓ **{clarify_title}**", body, tail=f"\n\n{hint}",
             )
             send_kwargs = {"content": content, "embed": embed}
             if view:
@@ -6237,6 +6335,7 @@ def _define_discord_view_classes() -> None:
     Called at module load and after a lazy install so the classes exist whenever DISCORD_AVAILABLE."""
     global ExecApprovalView, SlashConfirmView, UpdatePromptView, ModelPickerView, ClarifyChoiceView, ChoicePickerView
     global VaultCodeView
+    global ClarifyMultiSelectView
 
     class _HermesView(discord.ui.View):
         """Shared plumbing for Hermes component views: allowlist auth, single-use
@@ -6674,17 +6773,23 @@ def _define_discord_view_classes() -> None:
         gateway clarify entry immediately; ``Other`` flips to text-capture (next message answers).
         Single-use: after the first valid click all buttons disable."""
 
-        def __init__(self, choices: list[str], clarify_id: str, allowed_user_ids: set, allowed_role_ids: Optional[set] = None):
+        def __init__(self, choices: list[str], clarify_id: str, allowed_user_ids: set, allowed_role_ids: Optional[set] = None,
+                     compact_labels: bool = False):
             super().__init__(allowed_user_ids, allowed_role_ids, timeout=_read_discord_prompt_timeout())
             self.choices = list(choices)[:24]
             self.clarify_id = clarify_id
+            # compact_labels: the full text is already in the message body, so keep buttons short.
+            limit = _DISCORD_CLARIFY_MOBILE_LABEL_COLS if compact_labels else _DISCORD_BUTTON_LABEL_LIMIT
             for index, choice in enumerate(self.choices):
                 button = discord.ui.Button(
-                    label=self._button_label(index, choice), style=discord.ButtonStyle.primary,
+                    label=self._button_label(index, choice, limit), style=discord.ButtonStyle.primary,
                     custom_id=f"clarify:{clarify_id}:{index}",
                 )
                 button.callback = self._make_choice_callback(index, choice)
                 self.add_item(button)
+            self._add_other_button(clarify_id)
+
+        def _add_other_button(self, clarify_id: str) -> None:
             other_btn = discord.ui.Button(
                 label=_t_discord("platform.discord.prompt.other", _DISCORD_BUTTON_LABEL_LIMIT), style=discord.ButtonStyle.secondary,
                 custom_id=f"clarify:{clarify_id}:other",
@@ -6693,12 +6798,12 @@ def _define_discord_view_classes() -> None:
             self.add_item(other_btn)
 
         @staticmethod
-        def _button_label(index: int, choice: str) -> str:
-            """``"N. <choice>"`` within Discord's 80-char (UTF-16) label cap.
+        def _button_label(index: int, choice: str, limit: int = _DISCORD_BUTTON_LABEL_LIMIT) -> str:
+            """``"N. <choice>"`` within ``limit`` UTF-16 units (Discord's 80-char cap by default).
             Mobile wraps early, so long choices cut at a word boundary in the trailing half, else a
             soft boundary (``- , . )``, inclusive), else hard."""
             prefix = f"{index + 1}. "
-            budget = _DISCORD_BUTTON_LABEL_LIMIT - utf16_len(prefix)
+            budget = limit - utf16_len(prefix)
             if utf16_len(choice) <= budget:
                 return f"{prefix}{choice}"
             truncated = _prefix_within_utf16_limit(choice, max(0, budget - utf16_len(_DISCORD_ELLIPSIS))).rstrip()
@@ -6785,6 +6890,75 @@ def _define_discord_view_classes() -> None:
             await self._finish(
                 interaction, discord.Color.blue(),
                 t("platform.discord.prompt.awaiting_typed", user=display_name), log_edit_failure=False)
+
+    class ClarifyMultiSelectView(ClarifyChoiceView):
+        """LOCAL PATCH (2026-10-26): ``multi_select`` clarify → one multi-value select menu
+        (checkboxes on mobile) plus ``✏️ Other``. Closing the menu submits; the answer is a JSON
+        array of canonical choice texts, the same shape the gateway's typed ``1,3`` parser emits.
+        Single-use like the button view (inherits ``_finish`` / ``_on_other``)."""
+
+        def __init__(self, choices: list[str], clarify_id: str, allowed_user_ids: set, allowed_role_ids: Optional[set] = None,
+                     compact_labels: bool = False):
+            _HermesView.__init__(self, allowed_user_ids, allowed_role_ids, timeout=_read_discord_prompt_timeout())
+            self.choices = list(choices)[:24]
+            self.clarify_id = clarify_id
+            options = [
+                discord.SelectOption(label=self._button_label(index, choice, _DISCORD_SELECT_FIELD_LIMIT), value=str(index))
+                for index, choice in enumerate(self.choices)
+            ]
+            select = discord.ui.Select(
+                placeholder=_t_discord("platform.discord.prompt.clarify_multi_placeholder", _DISCORD_SELECT_PLACEHOLDER_LIMIT),
+                options=options, min_values=1, max_values=max(1, len(options)),
+                custom_id=f"clarify:{clarify_id}:select",
+            )
+            select.callback = self._on_select
+            self.add_item(select)
+            self._add_other_button(clarify_id)
+
+        def _selected_indices(self, interaction: discord.Interaction) -> list[int]:
+            raw = (getattr(interaction, "data", None) or {}).get("values") or []
+            picked = set()
+            for value in raw:
+                text = str(value)
+                if text.isdigit() and 0 <= int(text) < len(self.choices):
+                    picked.add(int(text))
+            return sorted(picked)
+
+        async def _on_select(self, interaction: discord.Interaction) -> None:
+            if not await self._gate(
+                interaction, resolved_msg=t("platform.discord.prompt.clarify_already_answered"),
+                unauth_msg=_unauthorized(),
+            ):
+                return
+            indices = self._selected_indices(interaction)
+            if not indices:
+                try:
+                    await interaction.response.defer()
+                except Exception:
+                    pass
+                return
+            # Round-trip canonical choice text from the entry, not the (possibly clipped) labels.
+            canonical: Optional[list] = None
+            try:
+                from tools.clarify_gateway import _entries as _clarify_entries  # type: ignore
+                entry = _clarify_entries.get(self.clarify_id)
+                if entry and entry.choices:
+                    canonical = list(entry.choices)
+            except Exception:
+                canonical = None
+            picked = [canonical[i] if canonical and i < len(canonical) else self.choices[i] for i in indices]
+            display_name = getattr(getattr(interaction, "user", None), "display_name", "user")
+            shown = ", ".join(self.choices[i] for i in indices)
+            footer = _truncate_discord_component_text(
+                t("platform.discord.prompt.answered_by", user=display_name, choice=shown), _DISCORD_EMBED_FOOTER_LIMIT)
+            await self._finish(interaction, discord.Color.green(), footer, log_edit_failure=True)
+            try:
+                from tools.clarify_gateway import resolve_gateway_clarify
+                resolved = resolve_gateway_clarify(self.clarify_id, json.dumps(picked, ensure_ascii=False))
+                logger.info("Discord clarify multi-select resolved (id=%s, picks=%s, ok=%s)",
+                            self.clarify_id, [i + 1 for i in indices], resolved)
+            except Exception as exc:
+                logger.error("Discord clarify resolve_gateway_clarify failed (id=%s): %s", self.clarify_id, exc)
 
 if DISCORD_AVAILABLE:
     _define_discord_view_classes()
@@ -6931,6 +7105,7 @@ async def _standalone_is_forum(aiohttp, chat_id: str, json_headers: dict, sess_k
 async def _standalone_send(
     pconfig, chat_id: str, message: str, *, thread_id: Optional[str] = None,
     media_files: Optional[list] = None, force_document: bool = False, caption: Optional[str] = None,
+    silent: bool = False,
 ) -> dict[str, Any]:
     """Send via Discord REST without a live gateway adapter (token: ``pconfig.token`` then env var). Forum
     channels (type 15) reject ``POST /messages``: a thread post is created via ``POST /channels/{id}/threads``
@@ -6954,6 +7129,15 @@ async def _standalone_send(
         json_headers = {**auth_headers, "Content-Type": "application/json"}
         media_files = media_files or []
         warnings = []
+        # LOCAL PATCH (2026-06-22): SUPPRESS_NOTIFICATIONS (1<<12 = 4096) when
+        # silent=True. The cron delivery path (separate worker process, no live
+        # gateway client) sends each chunk through this standalone sender; a
+        # multi-chunk brief posted back-to-back makes Discord fire a push per
+        # chunk, so the summary-first lead in chunk 1 gets buried under later
+        # chunks' notifications. tools/send_message_tool._send_plugin_standalone
+        # passes silent=True for every chunk after the first, so only the
+        # summary chunk pushes.
+        _notify_flags = {"flags": 4096} if silent else {}
         if thread_id:
             url = _rest_url(f"channels/{thread_id}/messages")
         else:
@@ -6975,7 +7159,7 @@ async def _standalone_send(
                             {"id": str(idx), "filename": os.path.basename(path)}
                             for idx, path in enumerate(valid_media)
                         ]
-                        starter_message = {"content": (caption or message), "attachments": attachments_meta}
+                        starter_message = {"content": (caption or message), "attachments": attachments_meta, **_notify_flags}
                         payload_json = json.dumps({"name": thread_name, "message": starter_message})
                         form = aiohttp.FormData()
                         form.add_field("payload_json", payload_json, content_type="application/json")
@@ -6995,7 +7179,7 @@ async def _standalone_send(
                         # No media: JSON POST creates the thread with the text starter.
                         async with session.post(
                             thread_url, headers=json_headers,
-                            json={"name": thread_name, "message": {"content": message}}, **_req_kw,
+                            json={"name": thread_name, "message": {"content": message, **_notify_flags}}, **_req_kw,
                         ) as resp:
                             data, err = await _standalone_response_json_or_error(resp, "Discord forum thread creation error")
                             if err:
@@ -7013,7 +7197,7 @@ async def _standalone_send(
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), **_sess_kw) as session:
             if message.strip() or not media_files:
                 last_data, err = await _post_paced(session, url, _standalone_response_json_or_error, "Discord API error",
-                                                   headers=json_headers, json={"content": message}, **_req_kw)
+                                                   headers=json_headers, json={"content": message, **_notify_flags}, **_req_kw)
                 if err:  # paced: a 429 waits retry_after and retries, so a long split never floods (#152012)
                     return err
             # One multipart upload per file; a MEDIA:<path> caption rides as the attachment message's
