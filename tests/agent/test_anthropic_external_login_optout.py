@@ -72,10 +72,22 @@ def test_opt_out_never_reads_or_refreshes_claude_code_login(tmp_path, monkeypatc
         auth_list_command(SimpleNamespace(provider=None))
     assert credential_sources.EXTERNAL_LOGINS_NOT_ADOPTED_NOTICE in out.getvalue()
 
-    # Arm A again: flipping back adopts (and refreshes) exactly as before.
+    # Arm A again: flipping back adopts the login again, READ-ONLY.
+    # clawbro-local: upstream's arm here refreshes the expired borrowed login (one POST to the token
+    # endpoint) and returns the fresh token. Claude Code's refresh token is single-use, so that
+    # refresh logs Claude Code out. Here an expired borrowed login is unavailable and never
+    # refreshed or written; a valid one is used as-is.
     _write_config(hermes_home, adopt=True)
-    assert ac.resolve_anthropic_token() == "sk-ant-oat01-fresh"
-    assert len(posts) == 1
+    assert ac.resolve_anthropic_token() is None
+    assert posts == []
+    assert cred_file.read_bytes() == original_bytes
+    cred_file.write_text(json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-ant-oat01-valid", "refreshToken": "sk-ant-ort01-cc",
+        "expiresAt": int(time.time() * 1000) + 3_600_000, "scopes": ["user:inference"]}}))
+    valid_bytes = cred_file.read_bytes()
+    assert ac.resolve_anthropic_token() == "sk-ant-oat01-valid"
+    assert posts == []
+    assert cred_file.read_bytes() == valid_bytes
     out = io.StringIO()
     with redirect_stdout(out):
         auth_list_command(SimpleNamespace(provider=None))

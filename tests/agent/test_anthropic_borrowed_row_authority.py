@@ -13,12 +13,16 @@ Two failure modes follow from forgetting that, and both are covered here:
 1. ``_sync_anthropic_entry_from_pool_store()`` re-reads the persisted row
    during refresh.  For a borrowed source that row has *no* tokens, so it
    "differs" from the live entry and was adopted as though another process had
-   rotated the pair -- blanking a usable credential and returning before
-   ``_claude_code_credentials_lock()`` and the authoritative re-read were ever
-   entered.
+   rotated the pair -- blanking a usable credential and returning before the
+   authoritative re-read of Claude Code's store was ever entered.
 2. ``_available_entries()`` only refused to lease empty *API-key* rows, so the
    blanked OAuth entry stayed selectable and would have been sent as an empty
    bearer.
+
+Hermes no longer refreshes ``claude_code`` rows at all (Claude Code owns that
+single-use family; a Hermes-side rotation logged Claude Code out), so the
+refresh-path tests here assert "adopts Claude Code's own rotation, never
+blanks, never POSTs" instead of "POSTs once, commits once".
 
 The existing race/write-through suites build ``CredentialPool`` objects
 directly or back the store with unsanitized in-memory rows, so neither crosses
@@ -96,19 +100,6 @@ def _persisted_rows(home):
     return store.get("credential_pool", {}).get("anthropic", [])
 
 
-def _claude_pair(cred_path):
-    data = json.loads(cred_path.read_text(encoding="utf-8"))["claudeAiOauth"]
-    return data["accessToken"], data["refreshToken"]
-
-
-def _rotating_refresh(refresh_token, **_kw):
-    return {
-        "access_token": _ROTATED_ACCESS,
-        "refresh_token": _ROTATED_REFRESH,
-        "expires_at_ms": int(time.time() * 1000) + 3_600_000,
-    }
-
-
 def test_persisted_claude_code_row_carries_no_token_material(
     hermes_home, claude_credentials
 ):
@@ -145,68 +136,71 @@ def test_pool_store_sync_never_adopts_a_borrowed_row(hermes_home, claude_credent
     assert synced.refresh_token == _STALE_REFRESH
 
 
+def _refresh_must_not_run(*_a, **_kw):
+    raise AssertionError("Hermes POSTed Claude Code's single-use refresh token")
+
+
+def _claude_code_refreshes(cred_path):
+    """Claude Code itself rotates its login (out-of-band, as it does)."""
+    cred_path.write_text(
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": _ROTATED_ACCESS,
+                    "refreshToken": _ROTATED_REFRESH,
+                    "expiresAt": int(time.time() * 1000) + 3_600_000,
+                    "scopes": ["user:inference", "user:profile"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
 def test_refresh_from_persisted_sanitized_row_keeps_the_full_pair(
     hermes_home, claude_credentials, monkeypatch
 ):
-    """The production ``load -> sanitize -> refresh`` path refreshes, not blanks.
+    """The production ``load -> sanitize -> refresh`` path never blanks.
 
-    Exactly one POST and one authoritative write, the returned entry carries
-    the complete rotated pair, and the shared credentials file is the copy that
-    was updated.
+    Expired borrowed pair: no POST, no write, the in-memory row keeps its full
+    (stale) pair instead of adopting the token-less disk row, and the refresh
+    reports the login unavailable.
     """
-    posts = []
-    writes = []
-
-    def _counting_refresh(refresh_token, **kwargs):
-        posts.append(refresh_token)
-        return _rotating_refresh(refresh_token, **kwargs)
-
-    real_write = AA._write_claude_code_credentials
-
-    def _counting_write(access_token, refresh_token, expires_at_ms, **kwargs):
-        writes.append(refresh_token)
-        return real_write(access_token, refresh_token, expires_at_ms, **kwargs)
-
-    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _counting_refresh)
-    monkeypatch.setattr(AA, "_write_claude_code_credentials", _counting_write)
+    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _refresh_must_not_run)
+    before = claude_credentials.read_bytes()
 
     pool = load_pool("anthropic")
     entry = next(e for e in pool._entries if e.source == "claude_code")
+
+    assert pool._refresh_entry(entry, force=True) is None
+    kept = next(e for e in pool._entries if e.source == "claude_code")
+    assert kept.access_token == _STALE_ACCESS
+    assert kept.refresh_token == _STALE_REFRESH
+    assert claude_credentials.read_bytes() == before
+
+
+def test_refresh_rereads_claude_codes_store_before_deciding(
+    hermes_home, claude_credentials, monkeypatch
+):
+    """``claude_code`` decisions come from Claude Code's own store.
+
+    The sanitized pool-store row must not short-circuit the decision: once
+    Claude Code has rotated its login, the refresh adopts that complete pair
+    (read-only) without a POST.
+    """
+    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _refresh_must_not_run)
+
+    pool = load_pool("anthropic")
+    entry = next(e for e in pool._entries if e.source == "claude_code")
+    _claude_code_refreshes(claude_credentials)
+    before = claude_credentials.read_bytes()
 
     refreshed = pool._refresh_entry(entry, force=True)
 
-    assert refreshed is not None, "the refresh must not be abandoned"
+    assert refreshed is not None
     assert refreshed.access_token == _ROTATED_ACCESS
     assert refreshed.refresh_token == _ROTATED_REFRESH
-    assert posts == [_STALE_REFRESH], f"expected exactly one POST, got {posts}"
-    assert writes == [_ROTATED_REFRESH], f"expected exactly one commit, got {writes}"
-    assert _claude_pair(claude_credentials) == (_ROTATED_ACCESS, _ROTATED_REFRESH)
-
-
-def test_refresh_reaches_the_shared_credentials_lock(
-    hermes_home, claude_credentials, monkeypatch
-):
-    """``claude_code`` must always take the path-keyed lock before deciding.
-
-    That lock is what serializes profiles sharing one
-    ``~/.claude/.credentials.json``; an adopt-and-return shortcut firing first
-    would leave the cross-profile race exactly where it was.
-    """
-    taken = []
-    real_lock = CredentialPool._claude_code_credentials_lock
-
-    def _tracking_lock(self):
-        taken.append(True)
-        return real_lock(self)
-
-    monkeypatch.setattr(CredentialPool, "_claude_code_credentials_lock", _tracking_lock)
-    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _rotating_refresh)
-
-    pool = load_pool("anthropic")
-    entry = next(e for e in pool._entries if e.source == "claude_code")
-    pool._refresh_entry(entry, force=True)
-
-    assert taken, "the authoritative re-read must happen under the shared-file lock"
+    assert claude_credentials.read_bytes() == before
 
 
 def test_empty_oauth_entry_is_never_leased(hermes_home, claude_credentials):
@@ -231,13 +225,21 @@ def test_empty_oauth_entry_is_never_leased(hermes_home, claude_credentials):
 def test_selection_after_refresh_leases_only_hydrated_entries(
     hermes_home, claude_credentials, monkeypatch
 ):
-    """End-to-end: refresh through selection leaves a usable, non-empty lease."""
-    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _rotating_refresh)
+    """End-to-end: selection leases only hydrated entries, never POSTs.
+
+    Expired borrowed login: nothing is leased. After Claude Code rotates its
+    own login, the next selection leases the full, non-empty pair.
+    """
+    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _refresh_must_not_run)
 
     pool = load_pool("anthropic")
     available, _pending = pool._available_entries(clear_expired=True, refresh=True)
+    assert available == []
 
-    assert available, "the credential must survive the refresh, not be dropped"
+    _claude_code_refreshes(claude_credentials)
+    available, _pending = pool._available_entries(clear_expired=True, refresh=True)
+
+    assert available, "the credential must come back once Claude Code refreshes"
     assert all(e.access_token for e in available)
     assert any(e.access_token == _ROTATED_ACCESS for e in available)
 

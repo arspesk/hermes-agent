@@ -36,10 +36,11 @@ def test_dead_grant_is_classified_and_not_replayed_at_other_endpoints(monkeypatc
     assert calls == ["https://a.example/oauth/token"]  # a dead grant is not replayed at the fallback endpoint
     assert not ac.is_terminal_anthropic_refresh_error(TimeoutError("timed out"))
 
-def test_claude_code_refresher_reports_dead_grant_once_per_process(monkeypatch, caplog):
-    """Later attempts with the same dead refresh token neither replay it at the endpoint nor re-warn; a rotated
-    (re-login) token is tried again."""
-    monkeypatch.setattr(ac, "_DEAD_REFRESH_TOKEN_FINGERPRINTS", set())
+def test_claude_code_refresher_never_posts_a_dead_or_rotated_grant(monkeypatch, caplog):
+    """clawbro-local: Hermes never refreshes Claude Code's login (a Hermes-side POST of that
+    single-use token logged Claude Code out), so neither a dead nor a re-login refresh token is ever
+    sent to the endpoint, and no external-CLI login hint is emitted. Upstream's version of this test
+    asserted one POST plus a once-per-process WARNING for the dead grant (#113023)."""
     monkeypatch.setattr(ac, "read_claude_code_credentials", lambda: {"accessToken": "old", "refreshToken": "rt-dead", "expiresAt": 1})
     posts = []
 
@@ -52,12 +53,12 @@ def test_claude_code_refresher_reports_dead_grant_once_per_process(monkeypatch, 
     with caplog.at_level(logging.DEBUG, logger=ac.logger.name):
         for _ in range(3):
             assert ac._refresh_oauth_token(creds) is None
-    assert posts == ["rt-dead"]
-    assert sum(1 for r in caplog.records if r.levelno == logging.WARNING) == 1
+    assert posts == []
+    assert not any(r.levelno >= logging.WARNING for r in caplog.records)
     assert not any("claude setup-token" in r.getMessage() for r in caplog.records)
     monkeypatch.setattr(ac, "read_claude_code_credentials", lambda: {"accessToken": "old", "refreshToken": "rt-new", "expiresAt": 1})
     assert ac._refresh_oauth_token({"accessToken": "old", "refreshToken": "rt-new"}) is None
-    assert posts == ["rt-dead", "rt-new"]
+    assert posts == []
 
 def test_claude_code_credentials_path_honours_claude_config_dir(monkeypatch, tmp_path):
     """The documented opt-out: CLAUDE_CONFIG_DIR relocates the borrowed file exactly as the Claude CLI does."""

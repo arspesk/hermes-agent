@@ -2,7 +2,6 @@
 
 import json
 import platform
-import subprocess
 import threading
 import time
 from unittest.mock import patch, MagicMock
@@ -13,10 +12,6 @@ from agent.anthropic_credentials import (
     _read_claude_code_credentials_from_keychain,
     read_claude_code_credentials,
     _refresh_oauth_token,
-    _find_claude_code_keychain_item,
-    _keychain_mirror_command,
-    _merge_keychain_credential_payload,
-    _mirror_claude_code_credentials_to_keychain,
 )
 
 
@@ -205,9 +200,9 @@ class TestReadClaudeCodeCredentialsDesync:
 
 
 class TestRefreshOAuthTokenAdoptsFreshCredential:
-    """``_refresh_oauth_token`` should adopt a credential Claude Code has
-    already refreshed rather than POSTing a (possibly already-rotated)
-    single-use refresh token and racing Claude Code into ``invalid_grant``.
+    """``_refresh_oauth_token`` adopts a credential Claude Code has already
+    refreshed and otherwise returns None. It never POSTs Claude Code's
+    single-use refresh token (that logged Claude Code out).
     """
 
     _FRESH = 9_999_999_999_999
@@ -243,9 +238,12 @@ class TestRefreshOAuthTokenAdoptsFreshCredential:
         result = _refresh_oauth_token({"refreshToken": "stale", "expiresAt": 1})
         assert result == "already-refreshed-token"
 
-    def test_falls_back_to_network_refresh_when_no_fresh_credential(self, tmp_path, monkeypatch):
-        """When no live source has a valid token, fall back to refreshing
-        ourselves using the freshest available refresh token.
+    def test_returns_none_without_posting_when_no_fresh_credential(self, tmp_path, monkeypatch):
+        """When no live source has a valid token, Hermes does NOT refresh it.
+
+        Claude Code owns this single-use refresh-token family; a Hermes-side
+        refresh spends the token Claude Code still holds (Keychain) and logs
+        Claude Code out. The expired login is reported unavailable instead.
         """
         monkeypatch.setattr(
             "agent.anthropic_credentials.claude_code_credentials_path",
@@ -256,31 +254,20 @@ class TestRefreshOAuthTokenAdoptsFreshCredential:
             "agent.anthropic_credentials.read_claude_code_credentials",
             lambda: {"accessToken": "expired", "refreshToken": "live-refresh", "expiresAt": 1},
         )
-        captured = {}
-
-        def _fake_refresh(refresh_token, **kwargs):
-            captured["refresh_token"] = refresh_token
-            return {
-                "access_token": "newly-minted",
-                "refresh_token": "rotated",
-                "expires_at_ms": self._FRESH,
-            }
-
+        posted = []
         monkeypatch.setattr(
-            "agent.anthropic_credentials.refresh_anthropic_oauth_pure", _fake_refresh
-        )
-        monkeypatch.setattr(
-            "agent.anthropic_credentials._write_claude_code_credentials",
-            lambda *a, **k: None,
+            "agent.anthropic_credentials.refresh_anthropic_oauth_pure",
+            lambda refresh_token, **kwargs: posted.append(refresh_token),
         )
 
         result = _refresh_oauth_token({"refreshToken": "caller-refresh", "expiresAt": 1})
-        assert result == "newly-minted"
-        # Prefers the live source's refresh token over the caller's stale copy.
-        assert captured["refresh_token"] == "live-refresh"
+        assert result is None
+        assert posted == []
+        assert not (tmp_path / ".claude").exists(), "nothing may be written for Claude Code"
 
-    def test_concurrent_refreshes_use_one_shared_credentials_lock(self, tmp_path, monkeypatch):
-        """Direct resolver refreshes must not spend one Claude token twice."""
+    def test_concurrent_callers_never_post_claude_codes_refresh_token(self, tmp_path, monkeypatch):
+        """Direct resolver callers must not spend Claude Code's token at all
+        (previously: "not twice"), however many race on an expired login."""
         shared_credentials_path = tmp_path / ".claude" / ".credentials.json"
         monkeypatch.setattr(
             "agent.anthropic_credentials.claude_code_credentials_path",
@@ -299,30 +286,11 @@ class TestRefreshOAuthTokenAdoptsFreshCredential:
             with state_lock:
                 return dict(state)
 
-        def write_credentials(access_token, refresh_token, expires_at_ms, **_kwargs):
-            with state_lock:
-                state.update(
-                    accessToken=access_token,
-                    refreshToken=refresh_token,
-                    expiresAt=expires_at_ms,
-                )
-
         def refresh(refresh_token, **_kwargs):
             calls.append(refresh_token)
-            # Without the production shared lock, both callers read the stale
-            # pair before either fake network request commits its rotation.
-            time.sleep(0.05)
-            with state_lock:
-                if state["refreshToken"] != refresh_token:
-                    raise ValueError("invalid_grant: refresh token already used")
-                return {
-                    "access_token": "fresh-access",
-                    "refresh_token": "fresh-refresh",
-                    "expires_at_ms": self._FRESH,
-                }
+            raise AssertionError("Hermes POSTed Claude Code's refresh token")
 
         monkeypatch.setattr("agent.anthropic_credentials.read_claude_code_credentials", read_credentials)
-        monkeypatch.setattr("agent.anthropic_credentials._write_claude_code_credentials", write_credentials)
         monkeypatch.setattr("agent.anthropic_credentials.refresh_anthropic_oauth_pure", refresh)
 
         results = {}
@@ -350,105 +318,7 @@ class TestRefreshOAuthTokenAdoptsFreshCredential:
 
         assert not [thread for thread in threads if thread.is_alive()]
         assert not errors, errors
-        assert results == {"a": "fresh-access", "b": "fresh-access"}
-        assert calls == ["stale-refresh"], calls
-
-
-class TestMergeKeychainCredentialPayload:
-    """``_merge_keychain_credential_payload`` — the pure merge a Keychain refresh write
-    performs over the existing entry (#98334): rotate the token triple, keep everything
-    Claude Code stores beside it."""
-
-    def test_rotates_triple_and_keeps_every_sibling(self):
-        existing = {
-            "claudeAiOauth": {
-                "accessToken": "old-access", "refreshToken": "old-refresh", "expiresAt": 1,
-                "scopes": ["user:inference", "user:profile"], "subscriptionType": "max",
-            },
-            "rateLimitTier": "tier-1",
-            # Claude Code keeps its MCP server OAuth tokens in the same item; a refresh that
-            # dropped them would log the user out of every MCP server at once.
-            "mcpOAuth": {f"srv{i}": {"accessToken": f"t{i}"} for i in range(24)},
-        }
-        merged = _merge_keychain_credential_payload(existing, "new-access", "new-refresh", 42)
-        oauth = merged["claudeAiOauth"]
-        assert (oauth["accessToken"], oauth["refreshToken"], oauth["expiresAt"]) == ("new-access", "new-refresh", 42)
-        # Everything except the rotated triple is byte-identical to the input.
-        assert {k: v for k, v in oauth.items() if k not in ("accessToken", "refreshToken", "expiresAt")} == {
-            "scopes": ["user:inference", "user:profile"], "subscriptionType": "max"}
-        assert {k: v for k, v in merged.items() if k != "claudeAiOauth"} == {
-            k: v for k, v in existing.items() if k != "claudeAiOauth"}
-        assert existing["claudeAiOauth"]["refreshToken"] == "old-refresh"  # input not mutated
-
-
-class TestKeychainMirrorCommand:
-    """``_keychain_mirror_command`` — host-agnostic: it builds the ``security`` invocation
-    without running it."""
-
-    def test_secret_travels_hex_encoded_on_stdin_under_the_items_own_account(self):
-        payload = {"claudeAiOauth": {"accessToken": "sk-ant-oat01-new", "refreshToken": 'r"q\\x'}, "mcpOAuth": {"a": 1}}
-        argv, line = _keychain_mirror_command("alice smith", payload)
-
-        # ``security -i`` reads the command from stdin: nothing secret on argv.
-        assert argv == ["security", "-i"]
-        assert "sk-ant-oat01-new" not in line and "-w" not in line.split()
-        # -U updates the item Claude Code reads (matched on account + service), never a second one.
-        assert line.startswith('add-generic-password -U -a "alice smith" -s "Claude Code-credentials" -X ')
-        hex_blob = line.split(" -X ", 1)[1].strip()
-        assert json.loads(bytes.fromhex(hex_blob)) == payload
-
-
-class TestFindClaudeCodeKeychainItem:
-    """``_find_claude_code_keychain_item`` parses one ``find-generic-password -g`` call. ``security``
-    prints plain-ASCII attributes quoted but UNescaped, anything else as ``0x<HEX>  "<echo>"``."""
-
-    @pytest.mark.platforms("macos")
-    @pytest.mark.parametrize(
-        "acct_line, expected_account",
-        [
-            ('    "acct"<blob>="bob"', "bob"),
-            ('    "acct"<blob>="my "user" name"', 'my "user" name'),  # embedded quote, printed raw
-            ('    "acct"<blob>=0x616C2269636520C3BC  "al\\"ice \\303\\274"', 'al"ice \u00fc'),  # non-ASCII → hex form
-        ],
-    )
-    def test_reads_account_and_payload_in_both_output_encodings(self, monkeypatch, acct_line, expected_account):
-        payload = {"claudeAiOauth": {"refreshToken": "r"}, "mcpOAuth": {"a": 1}}
-        fake = MagicMock(returncode=0, stdout=f'keychain: "/Users/x/Library/Keychains/login.keychain-db"\n{acct_line}\n',
-                         stderr=f"password: 0x{json.dumps(payload).encode().hex()}  \"...\"\n")
-        monkeypatch.setattr(subprocess, "run", lambda argv, **k: fake)
-
-        assert _find_claude_code_keychain_item() == (expected_account, payload)
-
-
-class TestMirrorClaudeCodeCredentialsToKeychain:
-    """The #98334 write mirror shells out to ``security``; ``subprocess.run`` is mocked so no
-    real Keychain is touched."""
-
-    @pytest.mark.platforms("macos")
-    def test_no_write_when_no_entry_exists(self, monkeypatch):
-        """Never create a Keychain item the user has not."""
-        monkeypatch.setattr("agent.anthropic_credentials._find_claude_code_keychain_item", lambda: None)
-        run = MagicMock(return_value=MagicMock(returncode=0))
-        monkeypatch.setattr(subprocess, "run", run)
-
-        _mirror_claude_code_credentials_to_keychain("a", "b", 1, spent_refresh_token="old")
-
-        run.assert_not_called()
-
-    @pytest.mark.platforms("macos")
-    def test_only_the_item_holding_the_spent_pair_is_updated(self, monkeypatch):
-        """A different pair in the Keychain is another login or a rotation Claude Code already made;
-        overwriting it would be the bug in the other direction."""
-        item = ("bob", {"claudeAiOauth": {"accessToken": "A0", "refreshToken": "R0"}})
-        monkeypatch.setattr("agent.anthropic_credentials._find_claude_code_keychain_item", lambda: item)
-        run = MagicMock(return_value=MagicMock(returncode=0))
-        monkeypatch.setattr(subprocess, "run", run)
-
-        _mirror_claude_code_credentials_to_keychain("A1", "R1", 1, spent_refresh_token="not-R0")
-        run.assert_not_called()
-
-        _mirror_claude_code_credentials_to_keychain("A1", "R1", 1, spent_refresh_token="R0")
-        (argv,), kwargs = run.call_args
-        assert argv == ["security", "-i"]
-        assert json.loads(bytes.fromhex(kwargs["input"].split(" -X ", 1)[1].strip()))["claudeAiOauth"] == {
-            "accessToken": "A1", "refreshToken": "R1", "expiresAt": 1}
+        assert results == {"a": None, "b": None}
+        assert calls == [], calls
+        assert state["refreshToken"] == "stale-refresh"
+        assert not shared_credentials_path.exists()

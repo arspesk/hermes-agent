@@ -3,10 +3,15 @@
 Anthropic OAuth refresh tokens are single-use: the POST that returns a new
 pair also invalidates the one that was sent.  The replacement therefore exists
 only in memory until it reaches its authoritative on-disk store —
-``~/.claude/.credentials.json`` for ``claude_code`` entries,
-``~/.hermes/.anthropic_oauth.json`` for ``hermes_pkce`` ones.  Those singletons
-are authoritative in the strict sense: ``_seed_from_singletons()`` re-reads
-them on every ``load_pool()`` and writes what it finds over the pool row.
+``~/.hermes/.anthropic_oauth.json`` for ``hermes_pkce`` entries.  That
+singleton is authoritative in the strict sense: ``_seed_from_singletons()``
+re-reads it on every ``load_pool()`` and writes what it finds over the pool
+row.
+
+``claude_code`` entries are no longer refreshed by Hermes at all (Claude Code
+owns that single-use family; a Hermes-side rotation logged Claude Code out),
+so the ``claude_code`` tests below now assert the stronger invariant at the
+same entry points: no POST, no write, Claude Code's file byte-identical.
 
 Before this coverage existed, both writers caught ``OSError``/``IOError``,
 logged at debug level, and returned nothing, so no caller could tell a durable
@@ -38,7 +43,9 @@ from agent.anthropic_credentials import CredentialPersistError
 from agent.credential_pool import (
     AUTH_TYPE_OAUTH,
     CREDENTIAL_PERSIST_FAILED_REASON,
+    EXTERNAL_LOGIN_UNAVAILABLE_REASON,
     STATUS_DEAD,
+    STATUS_EXHAUSTED,
     CredentialPool,
     PooledCredential,
     load_pool,
@@ -151,30 +158,14 @@ def _entry(source: str) -> PooledCredential:
     )
 
 
-def _read_claude_pair(cred_path):
-    data = json.loads(cred_path.read_text(encoding="utf-8"))["claudeAiOauth"]
-    return data["accessToken"], data["refreshToken"]
-
-
 # ---------------------------------------------------------------------------
 # The writers themselves
 # ---------------------------------------------------------------------------
 
 
-def test_claude_code_writer_raises_instead_of_swallowing(
-    claude_credentials, monkeypatch
-):
-    """A failed durable write must be reported, not logged and dropped."""
-    _break_durable_write(monkeypatch)
-
-    with pytest.raises(CredentialPersistError):
-        AA._write_claude_code_credentials(
-            _ROTATED_ACCESS, _ROTATED_REFRESH, _EXPIRED_MS + 3_600_000
-        )
-
-    assert _read_claude_pair(claude_credentials) == (_STALE_ACCESS, _STALE_REFRESH), (
-        "the failed commit must leave the previous file contents intact"
-    )
+def test_claude_code_writer_no_longer_exists():
+    """There is no Hermes code path left that can write Claude Code's file."""
+    assert not hasattr(AA, "_write_claude_code_credentials")
 
 
 def test_hermes_oauth_writer_raises_instead_of_swallowing(hermes_home, monkeypatch):
@@ -200,16 +191,14 @@ def test_hermes_oauth_writer_raises_instead_of_swallowing(hermes_home, monkeypat
     assert on_disk["refreshToken"] == _STALE_REFRESH
 
 
-def test_failed_write_leaves_no_temp_file_behind(claude_credentials, monkeypatch):
-    """The 0600 temp file must not survive a failed commit."""
+def test_failed_write_leaves_no_temp_file_behind(hermes_home, monkeypatch):
+    """The 0600 temp file must not survive a failed commit (Hermes writer)."""
     _break_durable_write(monkeypatch)
 
     with pytest.raises(CredentialPersistError):
-        AA._write_claude_code_credentials(_ROTATED_ACCESS, _ROTATED_REFRESH, 0)
+        AA._write_hermes_oauth_credentials(_ROTATED_ACCESS, _ROTATED_REFRESH, 0)
 
-    leftovers = [
-        p.name for p in claude_credentials.parent.iterdir() if ".tmp." in p.name
-    ]
+    leftovers = [p.name for p in hermes_home.iterdir() if ".tmp." in p.name]
     assert leftovers == [], f"temp credential files left on disk: {leftovers}"
 
 
@@ -218,28 +207,32 @@ def test_failed_write_leaves_no_temp_file_behind(claude_credentials, monkeypatch
 # ---------------------------------------------------------------------------
 
 
-def test_direct_resolver_fails_closed_when_rotation_cannot_commit(
-    claude_credentials, monkeypatch
-):
-    """``_refresh_oauth_token`` must not hand back a token it could not persist.
+def _refresh_must_not_run(*_a, **_kw):
+    raise AssertionError("Hermes POSTed Claude Code's single-use refresh token")
 
-    The refresh POST has already spent ``_STALE_REFRESH``; returning the new
-    access token here would report a rotation that no restart can reproduce,
-    because the refresh half of the pair was lost with the failed write.
-    """
-    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _rotating_refresh)
-    _break_durable_write(monkeypatch)
+
+def test_direct_resolver_never_refreshes_claude_code(claude_credentials, monkeypatch):
+    """``_refresh_oauth_token`` never POSTs and never writes; an expired
+    borrowed login is reported as unavailable."""
+    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _refresh_must_not_run)
+    before = claude_credentials.read_bytes()
 
     creds = AA.read_claude_code_credentials()
     assert creds is not None
 
-    assert AA._refresh_oauth_token(creds) is None, (
-        "a refresh whose authoritative write failed must be reported as a "
-        "failed refresh, not as a usable access token"
-    )
-    assert _read_claude_pair(claude_credentials) == (_STALE_ACCESS, _STALE_REFRESH)
+    assert AA._refresh_oauth_token(creds) is None
+    assert claude_credentials.read_bytes() == before
 
 
+def test_resolve_from_credentials_returns_none_for_expired_borrowed_login(
+    claude_credentials, monkeypatch
+):
+    """The resolver wrapper reports the expired borrowed login unavailable."""
+    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _refresh_must_not_run)
+    before = claude_credentials.read_bytes()
+
+    assert AA._resolve_claude_code_token_from_credentials() is None
+    assert claude_credentials.read_bytes() == before
 
 
 # ---------------------------------------------------------------------------
@@ -247,56 +240,55 @@ def test_direct_resolver_fails_closed_when_rotation_cannot_commit(
 # ---------------------------------------------------------------------------
 
 
-def test_pool_claude_code_fails_closed_and_reload_cannot_resurrect(
+def test_pool_claude_code_is_parked_without_posting_and_reload_keeps_it_parked(
     hermes_home, claude_credentials, monkeypatch
 ):
-    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _rotating_refresh)
-    _break_durable_write(monkeypatch)
+    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _refresh_must_not_run)
+    before = claude_credentials.read_bytes()
 
-    entry = _entry("claude_code")
-    pool = CredentialPool("anthropic", [entry])
+    pool = load_pool("anthropic")
+    entry = next(e for e in pool.entries() if e.source == "claude_code")
 
     assert pool._refresh_entry(entry, force=True) is None, (
-        "an uncommitted rotation must not be returned as a refreshed credential"
+        "an expired borrowed login must not come back as a refreshed credential"
     )
 
-    quarantined = pool.entries()[0]
-    assert quarantined.last_status == STATUS_DEAD
-    assert quarantined.last_error_reason == CREDENTIAL_PERSIST_FAILED_REASON
-    assert quarantined.access_token == _STALE_ACCESS, (
-        "the rotated pair must never be adopted onto the entry: it is not "
-        "backed by the authoritative store"
-    )
-    assert quarantined.refresh_token == _STALE_REFRESH
-    assert _read_claude_pair(claude_credentials) == (_STALE_ACCESS, _STALE_REFRESH)
+    parked = next(e for e in pool.entries() if e.source == "claude_code")
+    assert parked.last_status == STATUS_EXHAUSTED
+    assert parked.last_error_reason == EXTERNAL_LOGIN_UNAVAILABLE_REASON
+    assert parked.access_token == _STALE_ACCESS
+    assert parked.refresh_token == _STALE_REFRESH
+    assert claude_credentials.read_bytes() == before
 
-    reloaded = [
-        e for e in load_pool("anthropic").entries() if e.source == "claude_code"
-    ]
-    assert reloaded, "the entry should still exist after reload"
-    assert reloaded[0].refresh_token == _STALE_REFRESH
-    assert reloaded[0].last_status == STATUS_DEAD, (
-        "a reload must not resurrect the pre-refresh pair as a usable "
-        "credential — that token was already consumed by the refresh POST"
+    reloaded = load_pool("anthropic")
+    rows = [e for e in reloaded.entries() if e.source == "claude_code"]
+    assert rows, "the entry should still exist after reload"
+    assert rows[0].refresh_token == _STALE_REFRESH
+    assert rows[0].last_status == STATUS_EXHAUSTED, (
+        "a reload must not resurrect the same expired pair as usable"
     )
+    assert reloaded.select() is None
+    assert claude_credentials.read_bytes() == before
 
 
 def test_reauthentication_clears_the_persist_failure_quarantine(
     hermes_home, claude_credentials, monkeypatch
 ):
-    """The quarantine is terminal for the spent pair, not for the account.
+    """Parking is for the expired pair, not for the account.
 
-    Re-running ``claude setup-token`` rewrites the singleton with a genuinely
-    new access token; ``_upsert_entry`` sees the token change and clears the
-    terminal status, so the user recovers without hand-editing auth.json.
+    When Claude Code refreshes (or the user re-runs ``claude setup-token``) it
+    rewrites its file with a genuinely new access token; ``_upsert_entry``
+    sees the token change and clears the status, so Hermes picks the login up
+    again without hand-editing auth.json — and without ever refreshing it.
     """
-    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _rotating_refresh)
-    _break_durable_write(monkeypatch)
+    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _refresh_must_not_run)
 
-    entry = _entry("claude_code")
-    pool = CredentialPool("anthropic", [entry])
+    pool = load_pool("anthropic")
+    entry = next(e for e in pool.entries() if e.source == "claude_code")
     assert pool._refresh_entry(entry, force=True) is None
-    assert pool.entries()[0].last_status == STATUS_DEAD
+    assert next(
+        e for e in pool.entries() if e.source == "claude_code"
+    ).last_status == STATUS_EXHAUSTED
 
     # Restore a working filesystem, then simulate the re-login rewriting the
     # authoritative file with a genuinely new pair.
@@ -328,7 +320,7 @@ def test_reauthentication_clears_the_persist_failure_quarantine(
     ]
     assert reloaded
     assert reloaded[0].refresh_token == "sk-ant-ort01-relogin"
-    assert reloaded[0].last_status != STATUS_DEAD
+    assert reloaded[0].last_status not in {STATUS_DEAD, STATUS_EXHAUSTED}
 
 
 # ---------------------------------------------------------------------------
@@ -380,30 +372,21 @@ def test_pool_hermes_pkce_fails_closed_and_reload_cannot_resurrect(
 # ---------------------------------------------------------------------------
 
 
-def test_retry_path_fails_closed_when_rotation_cannot_commit(
+def test_refresh_impl_never_posts_claude_code_even_with_a_newer_file_pair(
     hermes_home, claude_credentials, monkeypatch
 ):
-    """The retry branch used to persist an "ok" row *before* committing.
-
-    That ordering meant a failed write left an entry marked healthy in
-    ``auth.json`` while the authoritative file still held the consumed pair —
-    exactly the state ``_seed_from_singletons()`` reverses on the next load.
-    The commit now runs first, and a failure quarantines instead.
-
-    ``_refresh_entry_impl`` is driven directly here: the pre-POST sync in
-    ``_refresh_entry`` would adopt the newer file pair and return before ever
-    reaching this branch.
+    """The old sync-and-retry branch re-POSTed the newer pair it found in
+    Claude Code's file. That branch is gone: ``_refresh_entry_impl`` driven
+    directly never POSTs a claude_code entry, and the file is never written.
+    An expired newer pair is still unavailable.
     """
     posts: list[str] = []
 
     def _refresh(refresh_token, use_json=False):
         posts.append(refresh_token)
-        if refresh_token == _STALE_REFRESH:
-            # The pair we hold was already spent by another process.
-            raise RuntimeError("invalid_grant")
-        return _rotating_refresh()
+        raise AssertionError("Hermes POSTed Claude Code's refresh token")
 
-    # The winner's rotated pair, as seen by our re-read of the shared file.
+    # A newer pair, rotated by Claude Code itself (still expired here).
     claude_credentials.write_text(
         json.dumps(
             {
@@ -416,24 +399,18 @@ def test_retry_path_fails_closed_when_rotation_cannot_commit(
         ),
         encoding="utf-8",
     )
+    before = claude_credentials.read_bytes()
     monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _refresh)
-    _break_durable_write(monkeypatch)
 
     entry = _entry("claude_code")
     pool = CredentialPool("anthropic", [entry])
 
     assert pool._refresh_entry_impl(entry, force=True) is None
-    assert posts == [_STALE_REFRESH, "sk-ant-ort01-winner"], (
-        "the retry branch should re-POST with the synced token exactly once"
-    )
+    assert posts == []
 
-    quarantined = pool.entries()[0]
-    assert quarantined.last_status == STATUS_DEAD
-    assert quarantined.last_error_reason == CREDENTIAL_PERSIST_FAILED_REASON
-    assert quarantined.access_token != _ROTATED_ACCESS, (
-        "the retry path must not mark the uncommitted rotation as healthy"
+    parked = pool.entries()[0]
+    assert parked.last_status == STATUS_EXHAUSTED
+    assert parked.access_token == "sk-ant-oat01-winner", (
+        "the row adopts Claude Code's own (newer) pair read-only"
     )
-    assert _read_claude_pair(claude_credentials) == (
-        "sk-ant-oat01-winner",
-        "sk-ant-ort01-winner",
-    )
+    assert claude_credentials.read_bytes() == before

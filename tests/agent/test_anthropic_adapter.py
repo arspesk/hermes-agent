@@ -10,7 +10,7 @@ import pytest
 
 from agent.prompt_caching import apply_anthropic_cache_control
 from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs
-from agent.anthropic_credentials import _is_oauth_token, _refresh_oauth_token, _write_claude_code_credentials, is_claude_code_token_valid, read_claude_code_credentials, resolve_anthropic_token, run_oauth_setup_token
+from agent.anthropic_credentials import _is_oauth_token, _refresh_oauth_token, _write_hermes_oauth_credentials, is_claude_code_token_valid, read_claude_code_credentials, resolve_anthropic_token, run_oauth_setup_token
 from agent.credential_pool import PooledCredential
 from agent.anthropic_message_convert import _to_plain_data, convert_messages_to_anthropic, convert_tools_to_anthropic, normalize_model_name
 from agent.transports import get_transport
@@ -412,7 +412,9 @@ class TestRefreshOauthToken:
         creds = {"accessToken": "expired", "refreshToken": "", "expiresAt": 0}
         assert _refresh_oauth_token(creds) is None
 
-    def test_successful_refresh(self, tmp_path, monkeypatch):
+    def test_expired_creds_are_never_refreshed(self, tmp_path, monkeypatch):
+        """Hermes never refreshes Claude Code's login (it would spend the
+        single-use refresh token Claude Code still holds and log it out)."""
         monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
         monkeypatch.setattr(
             "agent.anthropic_credentials.read_claude_code_credentials", lambda: None
@@ -424,29 +426,12 @@ class TestRefreshOauthToken:
             "expiresAt": int(time.time() * 1000) - 3600_000,
         }
 
-        mock_response = json.dumps({
-            "access_token": "new-token-abc",
-            "refresh_token": "new-refresh-456",
-            "expires_in": 7200,
-        }).encode()
-
         with patch("urllib.request.urlopen") as mock_urlopen:
-            mock_ctx = MagicMock()
-            mock_ctx.__enter__ = MagicMock(return_value=MagicMock(
-                read=MagicMock(return_value=mock_response)
-            ))
-            mock_ctx.__exit__ = MagicMock(return_value=False)
-            mock_urlopen.return_value = mock_ctx
-
             result = _refresh_oauth_token(creds)
 
-        assert result == "new-token-abc"
-        # Verify credentials were written back
-        cred_file = tmp_path / ".claude" / ".credentials.json"
-        assert cred_file.exists()
-        written = json.loads(cred_file.read_text())
-        assert written["claudeAiOauth"]["accessToken"] == "new-token-abc"
-        assert written["claudeAiOauth"]["refreshToken"] == "new-refresh-456"
+        assert result is None
+        mock_urlopen.assert_not_called()
+        assert not (tmp_path / ".claude").exists(), "nothing may be written for Claude Code"
 
     def test_failed_refresh_returns_none(self, tmp_path, monkeypatch):
         monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
@@ -463,31 +448,45 @@ class TestRefreshOauthToken:
             assert _refresh_oauth_token(creds) is None
 
 
-class TestWriteClaudeCodeCredentials:
-    def test_writes_new_file(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
-        _write_claude_code_credentials("tok", "ref", 12345)
-        cred_file = tmp_path / ".claude" / ".credentials.json"
-        assert cred_file.exists()
-        data = json.loads(cred_file.read_text())
-        assert data["claudeAiOauth"]["accessToken"] == "tok"
-        assert data["claudeAiOauth"]["refreshToken"] == "ref"
-        assert data["claudeAiOauth"]["expiresAt"] == 12345
+class TestClaudeCodeCredentialsAreNeverWritten:
+    """The Claude Code writer was removed; its file-safety guarantees now
+    apply to the one remaining Anthropic writer (Hermes's own PKCE file)."""
 
-    def test_preserves_existing_fields(self, tmp_path, monkeypatch):
+    def test_no_claude_code_writer_is_exported(self):
+        import agent.anthropic_adapter as adapter
+        import agent.anthropic_credentials as credentials
+
+        assert not hasattr(adapter, "_write_claude_code_credentials")
+        assert not hasattr(credentials, "_write_claude_code_credentials")
+
+    def test_hermes_writer_writes_new_file(self, tmp_path):
+        target = tmp_path / ".anthropic_oauth.json"
+        _write_hermes_oauth_credentials("tok", "ref", 12345, target=target)
+        data = json.loads(target.read_text())
+        assert data == {"accessToken": "tok", "refreshToken": "ref", "expiresAt": 12345}
+
+    def test_resolving_expired_claude_creds_leaves_their_file_byte_identical(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("ANTHROPIC_TOKEN", raising=False)
+        monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
         monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
         cred_dir = tmp_path / ".claude"
         cred_dir.mkdir()
         cred_file = cred_dir / ".credentials.json"
-        cred_file.write_text(json.dumps({"otherField": "keep-me"}))
-        _write_claude_code_credentials("new-tok", "new-ref", 99999)
-        data = json.loads(cred_file.read_text())
-        assert data["otherField"] == "keep-me"
-        assert data["claudeAiOauth"]["accessToken"] == "new-tok"
+        cred_file.write_text(json.dumps({
+            "otherField": "keep-me",
+            "claudeAiOauth": {"accessToken": "old", "refreshToken": "r", "expiresAt": 1},
+        }))
+        before = cred_file.read_bytes()
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            assert resolve_anthropic_token() is None
+        mock_urlopen.assert_not_called()
+        assert cred_file.read_bytes() == before
+        assert sorted(p.name for p in cred_dir.iterdir()) == [".credentials.json"]
 
     @pytest.mark.platforms("posix")  # POSIX mode bits not enforced on Windows
-    def test_credentials_file_created_with_0o600(self, tmp_path, monkeypatch):
-        """Refreshed Claude Code credentials must land on disk at 0o600.
+    def test_hermes_credentials_file_created_with_0o600(self, tmp_path):
+        """Rotated Hermes OAuth credentials must land on disk at 0o600.
 
         Regression for the TOCTOU race where ``write_text`` + ``replace``
         + post-write ``chmod`` left both the temp file and the destination
@@ -495,18 +494,17 @@ class TestWriteClaudeCodeCredentials:
         the fix shipped in #19673 (google_oauth) and #21148 (mcp_oauth).
         """
         import stat as _stat
-        monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
-        _write_claude_code_credentials("tok", "ref", 12345)
+        target = tmp_path / ".anthropic_oauth.json"
+        _write_hermes_oauth_credentials("tok", "ref", 12345, target=target)
 
-        cred_file = tmp_path / ".claude" / ".credentials.json"
-        assert cred_file.exists()
-        mode = _stat.S_IMODE(cred_file.stat().st_mode)
+        mode = _stat.S_IMODE(target.stat().st_mode)
         assert mode == 0o600, f"creds file mode {oct(mode)} != 0o600 — TOCTOU race regressed"
 
 
 class TestResolveWithRefresh:
-    def test_auto_refresh_on_expired_creds(self, monkeypatch, tmp_path):
-        """When cred file has expired token + refresh token, auto-refresh is attempted."""
+    def test_expired_claude_creds_are_unavailable_not_refreshed(self, monkeypatch, tmp_path):
+        """Expired Claude Code token + refresh token: Hermes does NOT refresh it
+        (previously it did, which logged Claude Code out); it is unavailable."""
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         monkeypatch.delenv("ANTHROPIC_TOKEN", raising=False)
         monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
@@ -523,13 +521,18 @@ class TestResolveWithRefresh:
         }))
         monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
 
-        # Mock refresh to succeed
-        with patch("agent.anthropic_credentials._refresh_oauth_token", return_value="refreshed-token"):
+        with patch(
+            "agent.anthropic_credentials._refresh_oauth_token",
+            side_effect=AssertionError("Claude Code's login must not be refreshed"),
+        ), patch("urllib.request.urlopen") as mock_urlopen:
             result = resolve_anthropic_token()
 
-        assert result == "refreshed-token"
+        assert result is None
+        mock_urlopen.assert_not_called()
 
-    def test_static_env_oauth_token_does_not_block_refreshable_claude_creds(self, monkeypatch, tmp_path):
+    def test_static_env_oauth_token_wins_over_expired_claude_creds(self, monkeypatch, tmp_path):
+        """An expired Claude Code login can no longer displace the env token
+        (it only did so in order to refresh it)."""
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         monkeypatch.setenv("ANTHROPIC_TOKEN", "sk-ant-oat01-expired-env-token")
         monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
@@ -545,10 +548,13 @@ class TestResolveWithRefresh:
         }))
         monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
 
-        with patch("agent.anthropic_credentials._refresh_oauth_token", return_value="refreshed-token"):
+        with patch(
+            "agent.anthropic_credentials._refresh_oauth_token",
+            side_effect=AssertionError("Claude Code's login must not be refreshed"),
+        ):
             result = resolve_anthropic_token()
 
-        assert result == "refreshed-token"
+        assert result == "sk-ant-oat01-expired-env-token"
 
 
 class TestRunOauthSetupToken:

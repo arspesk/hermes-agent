@@ -3672,7 +3672,21 @@ def _refresh_anthropic_credentials(failed_api_key: str = "") -> bool:
     from agent.anthropic_credentials import read_claude_code_credentials, _refresh_oauth_token
     token = failed_api_key
     if not token:
-        return False
+        # clawbro-local (no failed key known, e.g. ``_refresh_provider_credentials("anthropic")``):
+        # refresh through the pool API only, which refreshes Hermes-owned logins and hands a
+        # borrowed ``claude_code`` row to ``_adopt_claude_code_login`` instead of POSTing its
+        # single-use refresh token (that would log Claude Code out). Never refresh here directly.
+        from agent.anthropic_credentials import resolve_anthropic_token
+        fresh = None
+        pool = load_pool("anthropic")
+        if pool and pool.has_credentials():
+            pool.select()
+            refreshed = pool.try_refresh_current()
+            if refreshed is not None:
+                fresh = getattr(refreshed, "access_token", None)
+        if not str(fresh or "").strip():
+            fresh = resolve_anthropic_token()
+        return bool(str(fresh or "").strip())
     pool = load_pool("anthropic")
     if pool.entry_id_for_api_key(token):
         return pool.try_refresh_matching(api_key_hint=token) is not None

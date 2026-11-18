@@ -201,12 +201,13 @@ def test_concurrent_hermes_pkce_refresh_loses_credential_despite_valid_token_on_
     )
 
 
-def test_concurrent_claude_code_refresh_recovers_via_credentials_file(monkeypatch):
-    """Contrast case: entry.source == 'claude_code' DOES recover from a lost
-    race, because ``_sync_anthropic_entry_from_credentials_file`` re-reads
-    ``~/.claude/.credentials.json`` on failure. This asymmetry is itself
-    evidence that hermes_pkce/dashboard-sourced credentials were simply
-    never given the same treatment, not that recovery is impossible.
+def test_concurrent_claude_code_refresh_never_posts_and_adopts_claude_codes_rotation(monkeypatch):
+    """Contrast case: ``entry.source == 'claude_code'`` is never refreshed by
+    Hermes at all, so there is no race to lose. Claude Code owns that
+    single-use refresh-token family; a Hermes-side POST spent the token Claude
+    Code still held in the macOS Keychain and logged Claude Code out. Both
+    racing pools instead re-read Claude Code's store and adopt the pair Claude
+    Code rotated itself (``_sync_anthropic_entry_from_credentials_file``).
     """
     server = _SingleUseTokenServer()
     monkeypatch.setattr(
@@ -214,28 +215,15 @@ def test_concurrent_claude_code_refresh_recovers_via_credentials_file(monkeypatc
         lambda refresh_token, use_json=False: server.refresh(refresh_token, use_json=use_json),
     )
 
-    winner_creds: dict = {}
-    write_lock = threading.Lock()
-
-    def _fake_read_claude_code_credentials():
-        with write_lock:
-            return dict(winner_creds) if winner_creds else None
-
-    def _fake_write_claude_code_credentials(access_token, refresh_token, expires_at_ms, **_kw):
-        with write_lock:
-            winner_creds.update(
-                accessToken=access_token,
-                refreshToken=refresh_token,
-                expiresAt=expires_at_ms,
-            )
-
+    # Claude Code has already refreshed its own login out-of-band.
+    claude_code_store = {
+        "accessToken": "sk-ant-oat-claude-refreshed",
+        "refreshToken": "sk-ant-ort-claude-refreshed",
+        "expiresAt": int(time.time() * 1000) + 3_600_000,
+    }
     monkeypatch.setattr(
         "agent.anthropic_credentials.read_claude_code_credentials",
-        _fake_read_claude_code_credentials,
-    )
-    monkeypatch.setattr(
-        "agent.anthropic_credentials._write_claude_code_credentials",
-        _fake_write_claude_code_credentials,
+        lambda: dict(claude_code_store),
     )
 
     shared_stale_entry = _entry(
@@ -260,7 +248,28 @@ def test_concurrent_claude_code_refresh_recovers_via_credentials_file(monkeypatc
     t_a.join(timeout=5)
     t_b.join(timeout=5)
 
-    # Both processes should end up with a usable credential: the winner via
-    # its own refresh, the loser via the credentials-file sync-and-retry.
-    assert results["a"] is not None, "claude_code process A should recover"
-    assert results["b"] is not None, "claude_code process B should recover"
+    assert server.calls == [], "Hermes must never POST Claude Code's refresh token"
+    for key in ("a", "b"):
+        assert results[key] is not None, f"claude_code process {key} should adopt"
+        assert results[key].access_token == "sk-ant-oat-claude-refreshed"
+        assert results[key].refresh_token == "sk-ant-ort-claude-refreshed"
+
+
+def test_concurrent_claude_code_refresh_with_expired_store_marks_unavailable(monkeypatch):
+    """Claude Code has not refreshed yet: no POST, the row is parked."""
+    server = _SingleUseTokenServer()
+    monkeypatch.setattr(
+        "agent.anthropic_credentials.refresh_anthropic_oauth_pure",
+        lambda refresh_token, use_json=False: server.refresh(refresh_token, use_json=use_json),
+    )
+    monkeypatch.setattr(
+        "agent.anthropic_credentials.read_claude_code_credentials",
+        lambda: {"accessToken": "stale-at", "refreshToken": "stale-rt", "expiresAt": 1},
+    )
+    entry = _entry(id="pool-entry", access_token="stale-at", refresh_token="stale-rt",
+                   source="claude_code")
+    pool = CredentialPool("anthropic", [entry])
+
+    assert pool._refresh_entry(pool.entries()[0], force=True) is None
+    assert server.calls == []
+    assert pool.entries()[0].last_status == STATUS_EXHAUSTED

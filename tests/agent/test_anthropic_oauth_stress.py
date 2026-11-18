@@ -42,7 +42,7 @@ def _process_claude_code_refresh_worker(
     start_event,
     result_queue,
 ) -> None:
-    """Refresh one shared Claude Code credential from an independent process."""
+    """Try to refresh one shared Claude Code credential from an independent process."""
     os.environ["HERMES_HOME"] = profile_home
 
     from agent import anthropic_credentials as anthropic_mod
@@ -62,20 +62,10 @@ def _process_claude_code_refresh_worker(
             "source": "claude_code_credentials_file",
         }
 
-    def write_shared_credentials(access_token, refresh_token, expires_at_ms, **_kwargs):
-        data = json.loads(shared_path.read_text(encoding="utf-8"))
-        data["claudeAiOauth"] = {
-            "accessToken": access_token,
-            "refreshToken": refresh_token,
-            "expiresAt": expires_at_ms,
-        }
-        shared_path.write_text(json.dumps(data), encoding="utf-8")
-
     def fake_refresh(refresh_token, *, use_json=False):
-        # The state file models a single-use token endpoint. The lock here
-        # protects only the fake server's accounting; the production lock is
-        # what must ensure that the second Hermes process never calls this
-        # function after the first one has rotated the shared credential.
+        # The state file models a single-use token endpoint. Hermes must
+        # never call it for a borrowed Claude Code login (Claude Code owns
+        # that refresh-token family); any call recorded here is a failure.
         with auth_mod._auth_store_lock(timeout_seconds=10, target_path=server_path):
             state = json.loads(server_path.read_text(encoding="utf-8"))
             state["calls"].append(refresh_token)
@@ -86,9 +76,6 @@ def _process_claude_code_refresh_worker(
             state["rotation"] += 1
             rotation = state["rotation"]
             server_path.write_text(json.dumps(state), encoding="utf-8")
-        # Keep the simulated network operation inside the production shared
-        # lock long enough for the second profile to prove it waits, then
-        # re-reads the newly-written shared credentials file.
         time.sleep(0.1)
         return {
             "access_token": f"process-access-{rotation}",
@@ -101,7 +88,6 @@ def _process_claude_code_refresh_worker(
     auth_mod._global_auth_file_path = lambda: None
     anthropic_mod.claude_code_credentials_path = lambda: shared_path
     anthropic_mod.read_claude_code_credentials = read_shared_credentials
-    anthropic_mod._write_claude_code_credentials = write_shared_credentials
     anthropic_mod.refresh_anthropic_oauth_pure = fake_refresh
 
     result_queue.put({"kind": "ready", "pid": os.getpid()})
@@ -115,9 +101,10 @@ def _process_claude_code_refresh_worker(
         refreshed = pool._refresh_entry(pool.entries()[0], force=True)
         result_queue.put({
             "kind": "result",
-            "ok": refreshed is not None,
-            "refresh_token": refreshed.refresh_token if refreshed else None,
+            "ok": True,
+            "refreshed": refreshed is not None,
             "pool_refresh_token": pool.entries()[0].refresh_token,
+            "pool_status": pool.entries()[0].last_status,
         })
     except BaseException as exc:  # pragma: no cover - failure diagnostics
         result_queue.put({"kind": "result", "ok": False, "error": repr(exc)})
@@ -251,14 +238,16 @@ def test_high_concurrency_anthropic_refresh_no_lost_updates_no_deadlock(
 
 @pytest.mark.live_system_guard_bypass
 @pytest.mark.platforms("windows")
-def test_distinct_profiles_share_one_claude_refresh_without_duplicate_post(
+def test_distinct_profiles_never_post_a_shared_claude_refresh(
     hermes_home,
 ):
-    """Independent profiles must serialize a shared Claude Code refresh.
+    """Independent profiles must never refresh a shared Claude Code login.
 
-    The profile auth locks intentionally have different paths here; only the
-    dedicated lock keyed to the shared Claude credentials file can prevent the
-    second process from POSTing the already-spent refresh token.
+    Previously the two profiles serialized one POST of the shared token under
+    a lock keyed to Claude Code's credentials file. Any Hermes POST of that
+    single-use token, even exactly one, spends the copy Claude Code holds in
+    the macOS Keychain and logs Claude Code out. Now neither process POSTs,
+    neither writes the shared file, and both park the row as unavailable.
     """
     shared_credentials_path = hermes_home / "shared-claude-credentials.json"
     shared_credentials_path.write_text(
@@ -271,6 +260,7 @@ def test_distinct_profiles_share_one_claude_refresh_without_duplicate_post(
         }),
         encoding="utf-8",
     )
+    shared_before = shared_credentials_path.read_bytes()
     server_state_path = hermes_home / "fake-token-server.json"
     server_state_path.write_text(
         json.dumps({"calls": [], "spent": [], "rotation": 0}),
@@ -357,20 +347,17 @@ def test_distinct_profiles_share_one_claude_refresh_without_duplicate_post(
 
     assert len(results) == len(processes), f"missing process results: {messages!r}"
     assert all(result.get("ok") for result in results), results
-    assert {result.get("refresh_token") for result in results} == {"process-refresh-1"}
-    assert all((profile_home / "auth.lock").exists() for profile_home in profile_homes)
-    assert shared_credentials_path.with_suffix(".lock").exists()
+    assert not any(result.get("refreshed") for result in results), results
+    assert {result.get("pool_status") for result in results} == {STATUS_EXHAUSTED}
 
     server_state = json.loads(server_state_path.read_text(encoding="utf-8"))
-    assert server_state["calls"] == ["stale-rt"], (
-        "the shared stale refresh token must be POSTed exactly once across "
-        f"distinct profiles, got {server_state['calls']!r}"
+    assert server_state["calls"] == [], (
+        "Hermes must never POST Claude Code's refresh token, "
+        f"got {server_state['calls']!r}"
     )
-    assert server_state["spent"] == ["stale-rt"]
 
-    shared_credentials = json.loads(shared_credentials_path.read_text(encoding="utf-8"))
-    assert shared_credentials["claudeAiOauth"]["refreshToken"] == "process-refresh-1"
+    assert shared_credentials_path.read_bytes() == shared_before
+    assert not shared_credentials_path.with_suffix(".lock").exists()
     for profile_home in profile_homes:
         profile_text = (profile_home / "auth.json").read_text(encoding="utf-8")
         assert "stale-rt" not in profile_text
-        assert "process-refresh-1" not in profile_text
