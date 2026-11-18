@@ -33,9 +33,25 @@ import pytest
 from agent.auxiliary_client import (
     call_llm,
     async_call_llm,
+    _clear_structured_output_rejections,
     _is_structured_output_rejection,
     _without_structured_output_format,
 )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rejection_memory():
+    """Isolate the per-route rejection memory between tests.
+
+    A confirmed rejection is remembered process-wide so the doomed request
+    is not re-sent on every call (see
+    ``tests/agent/test_aux_structured_output_negative_cache.py``). These
+    tests exercise the *first* call on a route repeatedly, so each one needs
+    to start from an empty memory.
+    """
+    _clear_structured_output_rejections()
+    yield
+    _clear_structured_output_rejections()
 
 
 _TITLE_RESPONSE_FORMAT = {

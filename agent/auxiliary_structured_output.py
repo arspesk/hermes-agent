@@ -23,6 +23,8 @@ must be false"), which the ladder still retries once but which say nothing about
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
@@ -30,6 +32,37 @@ logger = logging.getLogger(__name__)
 
 # (route key, model, response_format type) triples a provider rejected in this process.
 _REJECTED_ROUTES: set[tuple[str, str, str]] = set()
+
+# clawbro-local (2026-09-24 negative cache, ported onto this module in the v0.22.0 merge):
+# a remembered rejection EXPIRES, so a provider that later enables structured output recovers
+# without a process restart. ``_REJECTION_EXPIRES_AT`` holds each triple's monotonic expiry
+# deadline, fixed when it is recorded (so the TTL in force at record time applies); a triple
+# present in ``_REJECTED_ROUTES`` without a deadline never expires. The memo stays an
+# optimization only: an expired entry just costs the original rejection + retry once more.
+_REJECTION_TTL_SECONDS = 3600.0
+_REJECTION_EXPIRES_AT: dict[tuple[str, str, str], float] = {}
+# Aux calls run from several threads (gateway workers, cron, title/compression side tasks).
+_REJECTION_LOCK = threading.Lock()
+
+
+def _is_remembered_rejection(triple: tuple[str, str, str]) -> bool:
+    """Whether *triple* is a live (unexpired) remembered rejection; drops it once expired."""
+    with _REJECTION_LOCK:
+        if triple not in _REJECTED_ROUTES:
+            return False
+        expires_at = _REJECTION_EXPIRES_AT.get(triple)
+        if expires_at is not None and time.monotonic() >= expires_at:
+            _REJECTED_ROUTES.discard(triple)
+            _REJECTION_EXPIRES_AT.pop(triple, None)
+            return False
+        return True
+
+
+def clear_remembered_rejections() -> None:
+    """Forget every remembered rejection (test isolation / manual reset)."""
+    with _REJECTION_LOCK:
+        _REJECTED_ROUTES.clear()
+        _REJECTION_EXPIRES_AT.clear()
 
 # Rejections that describe the route/model's capability rather than this request's schema.
 _CAPABILITY_REJECTION_MARKERS = (
@@ -84,7 +117,10 @@ def remember_structured_output_rejection(
     by *rejected_kwargs* — only when *error* names the capability, never for a schema-validation 400."""
     format_type = _response_format_type(rejected_kwargs)
     if format_type and is_capability_rejection(error):
-        _REJECTED_ROUTES.add((_route_key(provider, base_url), str(rejected_kwargs.get("model") or ""), format_type))
+        triple = (_route_key(provider, base_url), str(rejected_kwargs.get("model") or ""), format_type)
+        with _REJECTION_LOCK:
+            _REJECTED_ROUTES.add(triple)
+            _REJECTION_EXPIRES_AT[triple] = time.monotonic() + _REJECTION_TTL_SECONDS
 
 
 def without_unsupported_response_format(
@@ -99,7 +135,7 @@ def without_unsupported_response_format(
         return extra_body
     known_unsupported = (
         format_type in _profile_unsupported_formats(provider, base_url)
-        or (_route_key(provider, base_url), str(model or ""), format_type) in _REJECTED_ROUTES
+        or _is_remembered_rejection((_route_key(provider, base_url), str(model or ""), format_type))
     )
     if not known_unsupported:
         return extra_body

@@ -3262,6 +3262,17 @@ def _is_structured_output_rejection(exc: Exception) -> bool:
     return _is_unsupported_parameter_error(exc, "response_format") or _is_unsupported_parameter_error(exc, "output_config")
 
 
+# Structured-output rejection negative cache (clawbro-local 2026-09-24): v0.22.0 absorbed it into
+# agent/auxiliary_structured_output.py (``remember_structured_output_rejection`` on a successful
+# strip retry, ``without_unsupported_response_format`` in ``_build_call_kwargs`` before the first
+# request). The local TTL rides along there (``_REJECTION_TTL_SECONDS``); this name stays for the
+# tests and callers that reset the memo through the client module.
+def _clear_structured_output_rejections() -> None:
+    """Forget every remembered structured-output rejection (test isolation / manual reset)."""
+    from agent.auxiliary_structured_output import clear_remembered_rejections
+    clear_remembered_rejections()
+
+
 def _is_reasoning_field_rejection(exc: Exception) -> bool:
     """Provider 400 rejecting a reasoning wire control by name (``reasoning_effort``, ``reasoning``,
     ``thinking``/``think``). Chat-only models behind OpenAI-compatible relays reject the top-level
