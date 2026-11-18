@@ -207,10 +207,11 @@ def _profile_author() -> str:
 
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
+    "link-ref", "unlink-ref",
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
-    "request-review", "request-changes", "reopen-review",
+    "request-review", "request-changes", "reopen-review", "reopen",
     "gc",
 })
 
@@ -248,6 +249,22 @@ def _ok_or_err(ok, fail: str, done: str) -> int:
         return _err(fail)
     print(done)
     return 0
+
+
+def _parse_ref_spec(raw: str) -> tuple[Optional[str], Optional[str], int]:
+    """``<board>:<task_id>`` -> ``(board, task_id, 0)``; ``(None, None, 2)`` +
+    stderr message for a spec with no colon or an empty half. Splits on the LAST
+    colon so task ids may never contain one but boards are easy to read."""
+    spec = (raw or "").strip()
+    if ":" not in spec:
+        return None, None, _err(
+            "kanban: reference must be <board>:<task_id> (e.g. dev:t_ab12cd34)", 2)
+    board, task_id = (part.strip() for part in spec.rsplit(":", 1))
+    if not board or not task_id:
+        return None, None, _err(
+            "kanban: reference must have a non-empty board and task id "
+            "(<board>:<task_id>)", 2)
+    return board, task_id, 0
 
 
 def _bulk_ids(args: argparse.Namespace) -> list[str]:
@@ -334,6 +351,11 @@ def _cmd_assignees(args: argparse.Namespace) -> int:
 
 def _cmd_create(args: argparse.Namespace) -> int:
     from agent.delegation_context import is_dispatcher_owned_worker_context
+
+    try:  # [clawbro-local 2026-10-22 explicit-board-create]
+        kb.require_explicit_board_for_create()
+    except ValueError as exc:
+        return _err(f"kanban: {exc}", 2)
 
     body = args.body
     body_file = getattr(args, "body_file", None)
@@ -488,12 +510,16 @@ def _cmd_show(args: argparse.Namespace) -> int:
         runs = kb.list_runs(conn, args.task_id, **rsk)
         # Workers hand off via task_runs.summary; tasks.result stays NULL unless set.
         latest_summary = kb.latest_summary(conn, args.task_id)
+        # Refs are informational only; each direction lists at most a handful
+        # of rows and a dangling target renders as (missing), never raises.
+        refs = kb.task_refs_bundle(conn, task.id, board=getattr(args, "board", None))
         if not want_json:
             graph = kb.task_graph_context(conn, task.id)
 
     if want_json:
         _print_json({
             "task": _task_to_dict(task), "latest_summary": latest_summary, "parents": parents, "children": children,
+            "refs": refs,
             "comments": [_obj_dict(c, ("author", "body", "created_at")) for c in comments],
             "events": [_obj_dict(e, ("kind", "payload", "created_at", "run_id")) for e in events],
             "runs": [_obj_dict(r, _SHOW_RUN_FIELDS) for r in runs],
@@ -541,6 +567,10 @@ def _cmd_show(args: argparse.Namespace) -> int:
         field("parents", ", ".join(parents))
     if children:
         field("children", ", ".join(children))
+    ref_lines = kb.render_task_refs(
+        refs["outgoing"], refs["incoming"], unavailable=refs["unavailable"])
+    if ref_lines:
+        _print_section(ref_lines[0], ref_lines[1:])
     if task.body:
         _print_section("Body:", [task.body])
     if task.result:
@@ -730,6 +760,46 @@ def _cmd_unlink(args: argparse.Namespace) -> int:
         ok = kb.unlink_tasks(conn, args.parent_id, args.child_id)
     return _ok_or_err(ok, f"No such link: {args.parent_id} -> {args.child_id}",
                       f"Unlinked {args.parent_id} -> {args.child_id}")
+
+
+def _cmd_link_ref(args: argparse.Namespace) -> int:
+    """Add an informational cross-board reference (never gates dispatch)."""
+    ref_board, ref_task_id, rc = _parse_ref_spec(args.ref)
+    if rc:
+        return rc
+    author = _profile_author()
+    try:
+        with kbc.connect_closing() as conn:
+            row = kb.create_task_ref(
+                conn, args.task_id, ref_board, ref_task_id,
+                note=getattr(args, "note", None), created_by=author)
+    except ValueError as exc:
+        return _err(f"kanban: {exc}", 2)
+    if getattr(args, "json", False):
+        _print_json(row)
+        return 0
+    target = f"{row['ref_board']}:{row['ref_task_id']}"
+    note = f'  "{row["note"]}"' if row["note"] else ""
+    print(f"Referenced {target} from {row['task_id']}{note} (informational only)")
+    return 0
+
+
+def _cmd_unlink_ref(args: argparse.Namespace) -> int:
+    """Remove an informational cross-board reference."""
+    ref_board, ref_task_id, rc = _parse_ref_spec(args.ref)
+    if rc:
+        return rc
+    try:
+        with kbc.connect_closing() as conn:
+            deleted = kb.delete_task_ref(conn, args.task_id, ref_board, ref_task_id)
+    except ValueError as exc:
+        return _err(f"kanban: {exc}", 2)
+    if getattr(args, "json", False):
+        _print_json({"deleted": deleted})
+        return 0 if deleted else 1
+    return _ok_or_err(deleted,
+                      f"No such ref: {args.task_id} -> {ref_board}:{ref_task_id}",
+                      f"Removed ref {args.task_id} -> {ref_board}:{ref_task_id}")
 
 
 def _cmd_claim(args: argparse.Namespace) -> int:
@@ -1119,6 +1189,37 @@ def _cmd_promote(args: argparse.Namespace) -> int:
     return 0 if not failed else 1
 
 
+def _cmd_reopen(args: argparse.Namespace) -> int:
+    """Recover task(s) stuck in ``done`` (#99577) — ``--reason`` is mandatory."""
+    reason = (getattr(args, "reason", "") or "").strip()
+    author = _profile_author()
+    # Dedupe while preserving order; positional task_id always first.
+    ids = list(dict.fromkeys(_bulk_ids(args)))
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    results: list[dict[str, object]] = []
+    with kbc.connect_closing() as conn:
+        for tid in ids:
+            ok, err = kb.reopen_task(conn, tid, actor=author, reason=reason, dry_run=dry_run)
+            results.append({"task_id": tid, "reopened": ok, "dry_run": dry_run,
+                            "reason": reason, "error": err})
+
+    failed = [r for r in results if not r["reopened"]]
+    if getattr(args, "json", False):
+        # Single-id stays a flat object for back-compat; bulk emits a list.
+        _print_json(results[0] if len(results) == 1 else results)
+        return 0 if not failed else 1
+
+    tag = " (dry)" if dry_run else ""
+    label = "Would reopen" if dry_run else "Reopened"
+    for r in results:
+        if r["reopened"]:
+            print(f"{label} {r['task_id']}{tag}: {reason}")
+        else:
+            print(f"cannot reopen {r['task_id']}: {r['error']}", file=sys.stderr)
+    return 0 if not failed else 1
+
+
 def _cmd_archive(args: argparse.Namespace) -> int:
     ids = list(args.task_ids or [])
     purge_ids = list(getattr(args, "purge_ids", None) or [])
@@ -1345,12 +1446,14 @@ _HANDLERS = {
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
+    "link-ref": _cmd_link_ref,
+    "unlink-ref": _cmd_unlink_ref,
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
-    "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
+    "reopen-review": _cmd_reopen_review, "promote": _cmd_promote, "reopen": _cmd_reopen,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,

@@ -703,6 +703,8 @@ def _handle_show(args: dict, **kw) -> str:
             "unsatisfied_parents": [
                 {"id": pid, "status": status} for pid, status in kb.unsatisfied_parents(conn, tid)],
             "children": kb.child_ids(conn, tid),
+            # Informational cross-board links (never gates dispatch).
+            "refs": kb.task_refs_bundle(conn, tid, board=args.get("board")),
             "comments": [_fields(c, _COMMENT_FIELDS) for c in kb.list_comments(conn, tid)],
             # Capped; full log via CLI.
             "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],
@@ -1131,6 +1133,11 @@ def _handle_create(args: dict, **kw) -> str:
     model_override, provider_override = args.get("model"), args.get("provider")
     _check(model_override or not provider_override, "'provider' requires 'model' to be set as well")
     parents = _coerce_str_list(args.get("parents") or [], "parents", "task ids")
+    from hermes_cli import kanban_db as _kbd  # [clawbro-local 2026-10-22 explicit-board-create]
+    try:
+        _kbd.require_explicit_board_for_create(args.get("board"))
+    except ValueError as exc:
+        raise _Reject(f"kanban_create: {exc}") from None
     with _board(args.get("board")) as (kb, conn):
         from gateway.session_context import get_session_env
         from tools.async_delegation import _current_origin_session_id

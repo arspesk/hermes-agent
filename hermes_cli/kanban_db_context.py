@@ -25,6 +25,7 @@ _CTX_MAX_COMMENTS       = 30      # most recent N comments shown in full
 _CTX_MAX_FIELD_BYTES    = 4 * 1024   # per summary/error/metadata/result
 _CTX_MAX_BODY_BYTES     = 8 * 1024   # per task.body (opening post)
 _CTX_MAX_COMMENT_BYTES  = 2 * 1024   # per comment
+_CTX_MAX_REFS           = 8          # cross-board reference rows in worker context
 
 
 def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
@@ -124,6 +125,22 @@ def _ctx_attachments(lines: list[str], attachments: list[Attachment]) -> None:
         size_str = f", {size_kb} KB" if size_kb else ""
         ctype = f", {att.content_type}" if att.content_type else ""
         lines.append(f"- `{att.filename}`{ctype}{size_str} → `{att.stored_path}`")
+    lines.append("")
+
+
+def _ctx_refs(lines: list[str], conn: sqlite3.Connection, task_id: str) -> None:
+    """Cross-board refs (informational only). Capped at ``_CTX_MAX_REFS`` rows
+    across both directions so pathological boards cannot bloat the prompt."""
+    refs = _kb.task_refs_bundle(conn, task_id)
+    rendered = _kb.render_task_refs(
+        refs["outgoing"], refs["incoming"], limit=_CTX_MAX_REFS,
+        unavailable=refs.get("unavailable", ()))
+    if not rendered:
+        return
+    lines.append("## Cross-board refs")
+    lines.append(
+        "Informational links only — they never gate, block or promote dispatch.")
+    lines.extend(rendered[1:])
     lines.append("")
 
 

@@ -490,6 +490,28 @@ def board_dir(board: Optional[str] = None) -> Path:
     return boards_root() / _slug_or_default(board)
 
 
+def require_explicit_board_for_create(board: Optional[str] = None) -> None:
+    """[clawbro-local 2026-10-22 explicit-board-create] With 2+ live boards, a create must name its board.
+
+    Upstream falls back to the ``current`` pointer (usually ``default``), so a project card created without
+    ``--board`` landed on ``default`` (t_f7b12e48, 2026-10-22). Explicit = the ``board`` arg, a ``--board``
+    scope, or a ``HERMES_KANBAN_BOARD`` / ``HERMES_KANBAN_DB`` pin (dispatcher workers carry one). The
+    ``current`` pointer alone is not explicit. ``default`` stays reachable as ``--board default``.
+    Raises ``ValueError`` listing the boards."""
+    if (board or "").strip() or (_CURRENT_BOARD_OVERRIDE.get() or "").strip():
+        return
+    if os.environ.get("HERMES_KANBAN_BOARD", "").strip() or os.environ.get("HERMES_KANBAN_DB", "").strip():
+        return
+    from hermes_cli.kanban_db_boards import list_boards
+    try:
+        slugs = sorted({b.get("slug") for b in list_boards(include_archived=False) if b.get("slug")} | {DEFAULT_BOARD})
+    except Exception:
+        return  # never block a create on an unreadable board list
+    if len(slugs) > 1:
+        raise ValueError("pick a board: creating a task needs an explicit board when there are several "
+                         f"({', '.join(slugs)}). CLI: --board <slug>; tool: board=<slug>.")
+
+
 def board_exists(board: Optional[str] = None) -> bool:
     """Board has a ``board.json`` on disk; ``default`` always exists."""
     slug = _slug_or_default(board)
@@ -564,6 +586,21 @@ def kanban_db_path(board: Optional[str] = None) -> Path:
     """``kanban.db`` path: ``HERMES_KANBAN_DB`` pins it (injected into workers);
     ``default`` -> ``<root>/kanban.db`` (back-compat), else the board dir."""
     return _board_path("HERMES_KANBAN_DB", board, ("kanban.db",), "kanban.db")
+
+
+def _board_db_path_unpinned(board: str) -> Path:
+    """``board``'s DB path resolved WITHOUT the ``HERMES_KANBAN_DB`` pin.
+
+    A dispatched worker carries ``HERMES_KANBAN_TASK`` + ``HERMES_KANBAN_DB``,
+    which makes :func:`kanban_db_path` answer with the worker's own file for
+    every slug. Reading a sibling board's trail needs that board's real path,
+    so this resolver consults neither ``HERMES_KANBAN_DB`` nor the per-board
+    workspace/attachment pins; ``HERMES_KANBAN_HOME`` is still honoured.
+    """
+    slug = _slug_or_default(board)
+    if slug == DEFAULT_BOARD:
+        return kanban_home() / "kanban.db"
+    return board_dir(slug) / "kanban.db"
 
 
 def workspaces_root(board: Optional[str] = None) -> Path:
@@ -950,6 +987,21 @@ CREATE TABLE IF NOT EXISTS task_attachments (
     created_at   INTEGER NOT NULL
 );
 
+-- Informational cross-board references. A row lives in the SOURCE board's DB
+-- (the board that owns ``task_id``) and points at a task on another board.
+-- REFERENCE ONLY: it never gates, blocks, orders, promotes or dispatches
+-- anything — ``task_links`` remains the sole dependency gate. Validation
+-- happens at link time; a target deleted later renders as ``(missing)``.
+CREATE TABLE IF NOT EXISTS task_refs (
+    task_id      TEXT NOT NULL,
+    ref_board    TEXT NOT NULL,
+    ref_task_id  TEXT NOT NULL,
+    note         TEXT,
+    created_at   INTEGER NOT NULL,
+    created_by   TEXT,
+    PRIMARY KEY (task_id, ref_board, ref_task_id)
+);
+
 -- Subscription from a gateway source (platform + chat + thread) to a
 -- task. The gateway's kanban-notifier watcher tails task_events and
 -- pushes ``completed`` / ``blocked`` / ``spawn_auto_blocked`` events to
@@ -979,6 +1031,7 @@ CREATE INDEX IF NOT EXISTS idx_events_task           ON task_events(task_id, cre
 CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_task_refs_target      ON task_refs(ref_board, ref_task_id);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
 """
 
@@ -1664,6 +1717,398 @@ def task_graph_contexts(conn: sqlite3.Connection, task_ids: Iterable[str]) -> di
 def task_graph_context(conn: sqlite3.Connection, task_id: str) -> dict:
     """Return compact direct parent/child state for one task."""
     return task_graph_contexts(conn, [task_id])[task_id]
+
+
+# --- Cross-board references (informational only) ---
+#
+# A ref is a pointer from a task on THIS board to a task on ANOTHER board, so a
+# human or agent can follow the trail of related work. It is REFERENCE ONLY:
+# dispatch, gating, promotion and ordering all keep using ``task_links``; a ref
+# never blocks a claim and never promotes a child. Other boards are only ever
+# opened READ-ONLY (``mode=ro``) and never created here.
+
+_REF_NOTE_DISPLAY_CHARS = 200
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    try:
+        return bool(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,),
+        ).fetchone())
+    except sqlite3.Error:
+        return False
+
+
+def _board_slug_for_conn(conn: sqlite3.Connection) -> str:
+    """Slug of the board ``conn`` was opened on, else the resolved current board.
+
+    Comparing the PRAGMA-reported main file against every known board's DB path
+    keeps this correct when the board came from ``--board``/an env pin rather
+    than the ``current`` pointer.
+    """
+    try:
+        files = [row[2] for row in conn.execute("PRAGMA database_list")
+                 if row[1] == "main" and row[2]]
+    except sqlite3.Error:
+        files = []
+    if files:
+        try:
+            target = Path(files[0]).resolve()
+            candidates = [entry.get("slug") for entry in list_boards(include_archived=True)]
+            # A worker pinned to board B resolves every slug to B's own file, so
+            # the pin name itself is a candidate the board list may agree with.
+            candidates.append((os.environ.get("HERMES_KANBAN_BOARD") or "").strip())
+            for slug in candidates:
+                if not slug:
+                    continue
+                try:
+                    if _board_db_path_unpinned(slug).resolve() == target:
+                        return slug
+                except (OSError, ValueError):
+                    continue
+        except (OSError, ValueError):
+            pass
+    return get_current_board()
+
+
+@contextlib.contextmanager
+def _open_board_db_readonly(board: str):
+    """Yield a read-only connection to ``board``'s DB, or ``None`` when it is
+    unavailable. ``mode=ro`` guarantees the scan can never write or create a DB;
+    the ``Path.exists`` guard runs before connect so a missing board leaves the
+    filesystem exactly as it was.
+
+    The path is resolved unpinned (:func:`_board_db_path_unpinned`): a dispatched
+    worker carries ``HERMES_KANBAN_DB``, and resolving a sibling through that pin
+    would open the worker's own DB instead. A path the delegation fence refuses
+    (a delegated child) is unavailable too — a child never reads outside its
+    lineage.
+
+    An idle WAL database still gets ``-wal``/``-shm`` sidecars created by a bare
+    ``mode=ro`` open (SQLite wants a shared-memory index), which would mutate
+    the other board's directory. ``immutable=1`` avoids that touch when no
+    sidecar/journal exists — the DB is checkpointed and nobody is writing it.
+    A live writer's ``-wal`` must be honoured, so there we stay on ``mode=ro``
+    (reading it is the only way to see the newest refs).
+
+    An unreadable board is "unavailable", never an error for the caller: a
+    missing file, a connect failure (permissions, a half-copied file) and a
+    fenced path all yield ``None`` so one broken sibling cannot break
+    ``kanban show`` for every task.
+
+    ``sqlite3.connect`` is lazy, so a file that is not a SQLite database (a
+    half-copied or overwritten DB) connects fine and only fails on the FIRST
+    query. The connection is therefore probed here, inside the same guard:
+    without it a corrupt sibling yields a live connection whose reads all
+    raise, and callers turn that into a false "task deleted" (``(missing)``)
+    or silently skip the board instead of reporting it as unavailable.
+    """
+    from agent.delegation_context import kanban_path_is_fenced
+
+    path = _board_db_path_unpinned(board)
+    if not path.is_file() or kanban_path_is_fenced(path):
+        yield None
+        return
+    uri = path.resolve().as_uri() + "?mode=ro"
+    sidecars = ("-wal", "-shm", "-journal")
+    if not any(Path(str(path) + suffix).exists() for suffix in sidecars):
+        uri += "&immutable=1"
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+        # ``sqlite3.DatabaseError`` (the "file is not a database" case) is a
+        # subclass of ``sqlite3.Error``; both mean the same thing here.
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    except (sqlite3.Error, OSError):
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        yield None
+        return
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.text_factory = _lossy_text
+        yield conn
+    finally:
+        conn.close()
+
+
+def _readonly_task_exists(conn: sqlite3.Connection, task_id: str) -> Optional[bool]:
+    """Whether ``task_id`` is on this (read-only) board; ``None`` if unreadable.
+
+    A board that is readable but has no ``tasks`` table simply has no such task
+    (``False``). A read that FAILS is ``None``, never ``False``: a corrupt file
+    must not be reported as a deleted task.
+    """
+    try:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'",
+        ).fetchone():
+            return False
+        return bool(conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone())
+    except sqlite3.Error:
+        return None
+
+
+def _ref_target_exists(conn: sqlite3.Connection, source_board: str, ref_board: str,
+                       ref_task_id: str) -> Optional[bool]:
+    """Whether ``ref_task_id`` currently resolves on ``ref_board``.
+
+    ``True``/``False`` when the target board was readable; ``None`` (unverified)
+    when it could not be read — missing DB, connect failure or a fenced path.
+    Same-board refs use ``conn`` (legacy rows must still render, not crash).
+    """
+    if ref_board == source_board:
+        return bool(conn.execute("SELECT 1 FROM tasks WHERE id = ?", (ref_task_id,)).fetchone())
+    with _open_board_db_readonly(ref_board) as other:
+        if other is None:
+            return None
+        return _readonly_task_exists(other, ref_task_id)
+
+
+def _ref_row(row: sqlite3.Row, *, board: Optional[str] = None) -> dict:
+    entry = {
+        "task_id": row["task_id"],
+        "note": row["note"],
+        "created_at": _to_epoch(row["created_at"]) or 0,
+        "created_by": row["created_by"],
+    }
+    if board is not None:
+        entry["board"] = board
+    else:
+        entry["ref_board"] = row["ref_board"]
+        entry["ref_task_id"] = row["ref_task_id"]
+    return entry
+
+
+def create_task_ref(
+    conn: sqlite3.Connection, task_id: str, ref_board: str, ref_task_id: str,
+    note: Optional[str] = None, created_by: Optional[str] = None,
+) -> dict:
+    """Insert an informational cross-board reference; return the stored row.
+
+    Validated at link time (unknown source task, unknown target board, unknown
+    target task, self-ref, duplicate). Raises ``ValueError`` otherwise — the
+    only surface that gates anything is the pair's existence at link time; the
+    ref itself never gates dispatch.
+    """
+    task_id = (task_id or "").strip()
+    ref_task_id = (ref_task_id or "").strip()
+    if not task_id:
+        raise ValueError("source task id is required")
+    if not ref_task_id:
+        raise ValueError("reference task id is required")
+    ref_board = _require_slug(ref_board)
+    _require_task(conn, task_id)
+    source_board = _board_slug_for_conn(conn)
+    if ref_board == source_board and ref_task_id == task_id:
+        raise ValueError(f"{task_id} cannot reference itself")
+    if not board_exists(ref_board):
+        raise ValueError(f"unknown board {ref_board!r}")
+    if ref_board == source_board:
+        raise ValueError(
+            f"references are cross-board: {ref_board}:{ref_task_id} is on this board; "
+            "use task links (parents/children) for same-board relations")
+    target_exists = _ref_target_exists(conn, source_board, ref_board, ref_task_id)
+    if target_exists is None:
+        raise ValueError(
+            f"board {ref_board!r} is unavailable: its database cannot be opened")
+    if not target_exists:
+        raise ValueError(f"unknown task {ref_task_id!r} on board {ref_board!r}")
+    if not _table_exists(conn, "task_refs"):
+        raise ValueError("this board has no task_refs table; run `hermes kanban init` first")
+    duplicate = conn.execute(
+        "SELECT 1 FROM task_refs WHERE task_id = ? AND ref_board = ? AND ref_task_id = ?",
+        (task_id, ref_board, ref_task_id),
+    ).fetchone()
+    if duplicate:
+        raise ValueError(f"{task_id} already references {ref_board}:{ref_task_id}")
+    note = (note or "").strip() or None
+    created_by = (created_by or "").strip() or None
+    now = int(time.time())
+    with write_txn(conn, allow_nested=True):
+        conn.execute(
+            "INSERT INTO task_refs (task_id, ref_board, ref_task_id, note, created_at, created_by) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (task_id, ref_board, ref_task_id, note, now, created_by),
+        )
+        _append_event(conn, task_id, "ref_linked",
+                      {"ref_board": ref_board, "ref_task_id": ref_task_id})
+    return {
+        "task_id": task_id, "ref_board": ref_board, "ref_task_id": ref_task_id,
+        "note": note, "created_at": now, "created_by": created_by,
+    }
+
+
+def delete_task_ref(conn: sqlite3.Connection, task_id: str, ref_board: str,
+                    ref_task_id: str) -> bool:
+    """Remove one outgoing ref; True iff a row was deleted."""
+    if not _table_exists(conn, "task_refs"):
+        return False
+    with write_txn(conn, allow_nested=True):
+        cur = conn.execute(
+            "DELETE FROM task_refs WHERE task_id = ? AND ref_board = ? AND ref_task_id = ?",
+            (task_id, _require_slug(ref_board), ref_task_id),
+        )
+        deleted = cur.rowcount == 1
+        if deleted:
+            _append_event(conn, task_id, "ref_unlinked",
+                          {"ref_board": ref_board, "ref_task_id": ref_task_id})
+    return deleted
+
+
+def list_task_refs(conn: sqlite3.Connection, task_id: str) -> list[dict]:
+    """Outgoing refs from this board, each with ``exists`` for its target."""
+    if not _table_exists(conn, "task_refs"):
+        return []
+    rows = conn.execute(
+        "SELECT task_id, ref_board, ref_task_id, note, created_at, created_by "
+        "FROM task_refs WHERE task_id = ? ORDER BY created_at ASC, ref_board ASC, ref_task_id ASC",
+        (task_id,),
+    ).fetchall()
+    source_board = _board_slug_for_conn(conn)
+    result = []
+    for row in rows:
+        entry = _ref_row(row)
+        entry["exists"] = _ref_target_exists(
+            conn, source_board, entry["ref_board"], entry["ref_task_id"])
+        result.append(entry)
+    return result
+
+
+def _find_incoming_task_refs(conn: sqlite3.Connection, task_id: str,
+                             board: Optional[str] = None) -> tuple[list[dict], list[str]]:
+    """``(rows, unavailable_slugs)`` for refs on OTHER boards pointing here.
+
+    Scans every active board's DB read-only and skips a board without a
+    ``task_refs`` table (older schema). A board that cannot be opened (missing
+    DB, connect failure) or that this process's delegation fence refuses is
+    recorded in ``unavailable_slugs`` so the caller can say so instead of
+    silently showing an incomplete trail; never creates a DB file and never
+    holds a writer connection to another board.
+    """
+    this_board = _slug_or_default(board or _board_slug_for_conn(conn))
+    try:
+        boards = list_boards(include_archived=False)
+    except (OSError, ValueError):
+        boards = []
+    result: list[dict] = []
+    unavailable: list[str] = []
+    for entry in boards:
+        slug = entry.get("slug")
+        if not slug or slug == this_board:
+            continue
+        with _open_board_db_readonly(slug) as other:
+            if other is None:
+                unavailable.append(slug)
+                continue
+            try:
+                has_refs_table = bool(other.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_refs'",
+                ).fetchone())
+            except sqlite3.Error:
+                # A board we opened but cannot query is unavailable, never a
+                # silently skipped board (that would under-report the trail).
+                unavailable.append(slug)
+                continue
+            if not has_refs_table:
+                continue
+            try:
+                rows = other.execute(
+                    "SELECT task_id, note, created_at, created_by FROM task_refs "
+                    "WHERE ref_board = ? AND ref_task_id = ? "
+                    "ORDER BY created_at ASC, task_id ASC",
+                    (this_board, task_id),
+                ).fetchall()
+            except sqlite3.Error:
+                unavailable.append(slug)
+                continue
+            for row in rows:
+                item = _ref_row(row, board=slug)
+                item["exists"] = _readonly_task_exists(other, item["task_id"])
+                result.append(item)
+    return result, unavailable
+
+
+def find_incoming_task_refs(conn: sqlite3.Connection, task_id: str,
+                            board: Optional[str] = None) -> list[dict]:
+    """Refs on OTHER boards that point at ``task_id`` on this board."""
+    return _find_incoming_task_refs(conn, task_id, board=board)[0]
+
+
+def task_refs_bundle(conn: sqlite3.Connection, task_id: str,
+                     board: Optional[str] = None) -> dict:
+    """``{"outgoing": [...], "incoming": [...], "unavailable": [...]}``.
+
+    ``unavailable`` names the sibling boards the incoming scan could not read,
+    so a surface can disclose the gap instead of showing a silently short list.
+    """
+    incoming, unavailable = _find_incoming_task_refs(conn, task_id, board=board)
+    return {
+        "outgoing": list_task_refs(conn, task_id),
+        "incoming": incoming,
+        "unavailable": unavailable,
+    }
+
+
+def _ref_note(note: Optional[str]) -> str:
+    note = (note or "").strip()
+    if not note:
+        return ""
+    if len(note) > _REF_NOTE_DISPLAY_CHARS:
+        note = note[:_REF_NOTE_DISPLAY_CHARS] + "…"
+    return f'   "{note}"'
+
+
+def _ref_marker(exists: Optional[bool]) -> str:
+    """Render-time existence marker: ``None`` means the target could not be read."""
+    if exists is False:
+        return " (missing)"
+    if exists is None:
+        return " (not checked)"
+    return ""
+
+
+def render_task_refs(outgoing: Iterable[dict], incoming: Iterable[dict],
+                     *, limit: int = 20, unavailable: Iterable[str] = ()) -> list[str]:
+    """Render both ref directions as identical text for the CLI and worker prompt.
+
+    Three-state ``exists``: a readable board that no longer holds the task is
+    ``(missing)``; an unreadable one is ``(not checked)`` — never a false
+    ``(missing)``. Returns ``[]`` when there is nothing to show, so callers can
+    suppress the header entirely. Rows beyond ``limit`` collapse into
+    ``(+N more)``; the ``unavailable`` disclosure is not a row and is never
+    truncated away.
+    """
+    rows: list[str] = []
+    for ref in outgoing:
+        target = f"{ref.get('ref_board')}:{ref.get('ref_task_id')}"
+        marker = _ref_marker(ref.get("exists", True))
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(ref.get("created_at") or 0))
+        rows.append(
+            f"  -> {target}{marker}{_ref_note(ref.get('note'))}"
+            f"   ({ref.get('created_by') or '-'}, {stamp})"
+        )
+    for ref in incoming:
+        source = f"{ref.get('board')}:{ref.get('task_id')}"
+        marker = _ref_marker(ref.get("exists", True))
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(ref.get("created_at") or 0))
+        rows.append(
+            f"  <- {source}{marker}  from {ref.get('board')} board"
+            f"{_ref_note(ref.get('note'))}   ({ref.get('created_by') or '-'}, {stamp})"
+        )
+    unavailable = list(unavailable)
+    if not rows and not unavailable:
+        return []
+    if len(rows) > limit:
+        rows = rows[:limit] + [f"  (+{len(rows) - limit} more)"]
+    if unavailable:
+        rows.append(
+            f"  ! cannot read board(s) {', '.join(unavailable)}"
+            " - incoming refs there are not shown")
+    return ["Cross-board refs:", *rows]
 
 
 # --- Comments & events ---
@@ -3729,6 +4174,104 @@ def invalidate_descendants_for_parent_reopen(
     return {"invalidated": invalidated, "terminations": terminations}
 
 
+def reopen_task(
+    conn: sqlite3.Connection, task_id: str, *, actor: str, reason: str,
+    dry_run: bool = False,
+) -> tuple[bool, Optional[str]]:
+    """Reopen a ``done`` task back into the active queue with an audit trail.
+
+    The recovery verb for a task that reached ``done`` in error — a reviewer
+    rejection that never got recorded, or a forged ``UPDATE ... SET
+    status='done'`` — where ``reopen-review`` / ``unblock`` / ``promote`` all
+    refuse because the task is not in their source lane (#99577). Without it
+    the only way back was a raw ``sqlite3`` write, leaving the board carrying a
+    bogus ``done`` with no path out.
+
+    Semantics mirror the dashboard drag-drop reopen (``_set_status_direct``):
+
+    * lands the task at its parent-gated status (``ready`` when every parent is
+      ``done``/``archived``, else ``todo``) via
+      :func:`_landing_status_after_parents`;
+    * closes any run still open under the bogus completion — the stale
+      dead-PID ``running`` run — via :func:`_reclaim_dangling_run`, restoring
+      the runs invariant;
+    * clears ``completed_at`` and the claim fields (the task is no longer
+      complete) while preserving ``result`` as history;
+    * re-gates every descendant dispatched on the now-retracted result through
+      the single shared :func:`invalidate_descendants_for_parent_reopen`, so a
+      CLI reopen and a dashboard reopen can never drift.
+
+    ``assignee`` is deliberately left exactly as it is: reopen must not restore
+    a previous assignee. An external assigner (gh-sync) assigns explicitly
+    after reopening, so an implicit restore here would silently overwrite it.
+
+    The mandatory ``reason`` (recorded on a ``reopened`` event with ``actor``)
+    is the guard the issue asks for: a completed task cannot be reopened
+    silently or by accident.
+
+    Returns ``(True, None)`` on success, ``(False, message)`` when the task is
+    missing, not ``done``, or the reason is empty. ``dry_run=True`` validates
+    without mutating.
+    """
+    reason = (reason or "").strip()
+    if not reason:
+        return False, "a reason is required to reopen a completed task"
+    row = conn.execute(
+        "SELECT status FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if row is None:
+        return False, f"task {task_id} not found"
+    if row["status"] != "done":
+        return False, (
+            f"task {task_id} is {row['status']!r}; reopen only applies to "
+            "'done' tasks (use unblock / reopen-review / promote for other lanes)"
+        )
+    if dry_run:
+        return True, None
+
+    now = int(time.time())
+    terminations: list[tuple[Optional[int], Optional[str], Optional[int]]] = []
+    with write_txn(conn):
+        # Close a run still open under the bogus completion before the status
+        # flip, restoring the ``current_run_id IS NULL`` <=> run-terminal
+        # invariant (mirrors reopen_review_task / unblock_task).
+        _reclaim_dangling_run(
+            conn, task_id, statuses=("done",), now=now,
+            note="invariant recovery on done reopen",
+        )
+        new_status = _landing_status_after_parents(conn, task_id)
+        cur = conn.execute(
+            "UPDATE tasks SET status = ?, completed_at = NULL, "
+            "current_run_id = NULL, claim_lock = NULL, claim_expires = NULL, "
+            "worker_pid = NULL, worker_started_at = NULL "
+            "WHERE id = ? AND status = 'done'",
+            (new_status, task_id),
+        )
+        if cur.rowcount != 1:
+            return False, f"task {task_id} is no longer 'done'"
+        _append_event(
+            conn, task_id, "reopened",
+            {
+                "actor": actor,
+                "reason": reason,
+                "from_status": "done",
+                "status": new_status,
+            },
+        )
+        # Descendants dispatched on the retracted result must be re-gated —
+        # identical semantics to the dashboard reopen surface. Composes under
+        # this txn (allow_nested) and defers worker kills to us post-commit.
+        invalidation = invalidate_descendants_for_parent_reopen(
+            conn, task_id, author=actor,
+        )
+        terminations.extend(invalidation.get("terminations", []))
+    # Events are durable now — safe to kill the reclaimed/retracted workers.
+    for pid, claim_lock, started_at in terminations:
+        _terminate_reclaimed_worker(pid, claim_lock, started_at=started_at)
+    recompute_ready(conn)
+    return True, None
+
+
 def specify_triage_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, assignee: Optional[str] = None, author: Optional[str] = None,
@@ -3836,6 +4379,10 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
 def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
     """Delete every row referencing ``task_id`` (schema has no ON DELETE CASCADE)."""
     conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
+    # Outgoing refs belong to the deleted task; refs POINTING at it stay so the
+    # target renders ``(missing)`` instead of silently vanishing from other cards.
+    if _table_exists(conn, "task_refs"):
+        conn.execute("DELETE FROM task_refs WHERE task_id = ?", (task_id,))
     for table in ("task_comments", "task_events", "task_runs", "kanban_notify_subs"):
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
 
@@ -3903,13 +4450,14 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
         raise ValueError(f"unknown task {task_id}")
     from hermes_cli.kanban_db_context import (
         _ctx_attachments, _ctx_comments, _ctx_header, _ctx_parent_results, _ctx_prior_attempts,
-        _ctx_role_history,
+        _ctx_refs, _ctx_role_history,
     )
     # One clock reading so every relative age in this rendering agrees.
     now = int(time.time())
     lines: list[str] = []
     _ctx_header(lines, task)
     _ctx_attachments(lines, list_attachments(conn, task_id))
+    _ctx_refs(lines, conn, task_id)
     _ctx_prior_attempts(lines, conn, task_id, now)
     _ctx_parent_results(lines, conn, task_id, now)
     _ctx_role_history(lines, conn, task, now)
