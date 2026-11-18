@@ -571,6 +571,27 @@ class SessionGatewayMixin:
             " AND ended_at IS NULL" if active_only else "") + " ORDER BY last_active DESC"
         return [self._session_row_dict(r) for r in self._read_all(query, params)]
 
+    def list_gateway_session_origins(self, *, platform: Optional[str] = None) -> list[dict[str, Any]]:
+        """Routing columns of ``list_gateway_sessions(active_only=False)``: same rows, same order.
+
+        LOCAL PATCH 2026-10-15 (channel-directory-narrow-read): the channel-directory refresh
+        (every 5 min) reads only these. The full-row form drags every resolved system prompt
+        (~37 MB for ~730 Discord keys) through the ORDER BY sorter, which spilled ~80 MB of
+        SQLite temp-file writes per refresh (~78% of the gateway's disk writes)."""
+        query = f"""
+            SELECT origin_json, chat_id, thread_id, display_name, chat_type,
+                   {_sql_session_last_active("sessions")} AS last_active
+            FROM sessions
+            WHERE session_key IS NOT NULL
+              AND started_at = (
+                  SELECT MAX(s2.started_at) FROM sessions s2
+                  WHERE s2.session_key = sessions.session_key
+              )
+        """
+        params: list = [platform] if platform else []
+        query += (" AND LOWER(source) = LOWER(?)" if platform else "") + " ORDER BY last_active DESC"
+        return [dict(r) for r in self._read_all(query, params)]
+
     def find_latest_gateway_session_for_peer(
         self, *, source: str, user_id: Optional[str] = None, session_key: Optional[str] = None,
         chat_id: Optional[str] = None, chat_type: Optional[str] = None, thread_id: Optional[str] = None,

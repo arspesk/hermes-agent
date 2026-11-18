@@ -6160,6 +6160,66 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                     inline_item_text(event, f"[Content of {display_name}]:\n{text_content}")
                 except UnicodeDecodeError:
                     pass  # binary — agent has the cached path
+            # LOCAL PATCH (2026-06-12): extract PDF text and inject it. Locked-down
+            # profiles (e.g. the "mom" Telegram helper) disable file/code_execution,
+            # so without this the agent cannot read a PDF and asks the user to paste
+            # text in chunks (NEW-A). Page-aware, capped; scanned/image-only PDFs
+            # yield no text and fall through to cached-document-only. Needs pypdf.
+            # v0.22.0 merge: moved here from the inline document branch; reads
+            # ``cached.path`` (the pre-merge copy read an unbound ``cached_path`` and
+            # failed with UnboundLocalError on every PDF).
+            elif ext == ".pdf":
+                MAX_PDF_INJECT_CHARS = 60_000
+                try:
+                    from pypdf import PdfReader
+
+                    reader = PdfReader(cached.path)
+                    total_pages = len(reader.pages)
+                    parts: list[str] = []
+                    chars = 0
+                    pages_shown = 0
+                    for page_index, page in enumerate(reader.pages):
+                        try:
+                            page_text = (page.extract_text() or "").strip()
+                        except Exception:
+                            page_text = ""
+                        if not page_text:
+                            continue
+                        chunk = f"\n--- Page {page_index + 1} ---\n{page_text}"
+                        if chars + len(chunk) > MAX_PDF_INJECT_CHARS:
+                            break
+                        parts.append(chunk)
+                        chars += len(chunk)
+                        pages_shown = page_index + 1
+                    body = "".join(parts).strip()
+                    if body:
+                        display_name = original_filename or f"document{ext}"
+                        display_name = re.sub(r'[^\w.\- ]', '_', display_name)
+                        header = f"[Extracted text from {display_name} ({total_pages} page(s)"
+                        if pages_shown < total_pages:
+                            header += (
+                                f"; truncated — first {pages_shown} page(s)/"
+                                f"{MAX_PDF_INJECT_CHARS} chars shown, ask the user for "
+                                "specific later pages if more is needed"
+                            )
+                        header += ")]:"
+                        injection = f"{header}{body}"
+                        if event.text:
+                            event.text = f"{injection}\n\n{event.text}"
+                        else:
+                            event.text = injection
+                        event.media_text_inlined = [True]
+                    else:
+                        logger.info(
+                            "[Telegram] PDF '%s' had no extractable text (likely "
+                            "scanned/image-only); cached only",
+                            original_filename or "document.pdf",
+                        )
+                except Exception:
+                    logger.warning(
+                        "[Telegram] PDF text extraction failed; leaving document cached only",
+                        exc_info=True,
+                    )
         except Exception as e:
             logger.warning("[Telegram] Failed to cache document: %s", _redact_telegram_error_text(e), exc_info=True)
             await self._surface_media_cache_failure(msg, event, "attachment", e, display_name=getattr(doc, "file_name", None) or None)

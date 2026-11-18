@@ -2890,6 +2890,43 @@ def _get_channel_override(
     return None
 
 
+# local patch 2026-09-24 nsfw-v2: context-aware plugin slash commands.
+_PLUGIN_COMMAND_CONTEXT_PARAMS = ("event", "runner", "session_key")
+
+
+def _plugin_command_context_kwargs(handler: Any, **context: Any) -> dict[str, Any]:
+    """Return the subset of *context* a plugin command handler accepts.
+
+    Plugin command handlers are ``fn(raw_args)``. A handler that also names
+    ``event`` / ``runner`` / ``session_key`` (or takes ``**kwargs``) receives
+    the gateway context of the invoking session; an old-style handler gets
+    nothing extra, so its call stays exactly ``handler(raw_args)``. The first
+    positional parameter is the raw-args slot and is never matched by name.
+    """
+    import inspect as _inspect
+
+    try:
+        params = list(_inspect.signature(handler).parameters.values())
+    except (TypeError, ValueError):
+        return {}
+    if params and params[0].kind in (
+        _inspect.Parameter.POSITIONAL_ONLY,
+        _inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        params = params[1:]
+    if any(p.kind is _inspect.Parameter.VAR_KEYWORD for p in params):
+        return dict(context)
+    named = {
+        p.name
+        for p in params
+        if p.kind in (
+            _inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            _inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    return {k: v for k, v in context.items() if k in named}
+
+
 def _resolve_hermes_bin() -> Optional[list[str]]:
     """Hermes update/restart argv: the running interpreter's ``python -m hermes_cli.main``
     (exactly this install), else ``hermes`` on PATH, else None. The module argv must win: a

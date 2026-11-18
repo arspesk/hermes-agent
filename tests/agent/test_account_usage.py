@@ -363,6 +363,131 @@ def test_redeem_missing_credentials_reports_unavailable(monkeypatch):
     assert "hermes auth" in result.message
 
 
+# ── Anthropic OAuth usage (`utilization` is already a percent) ──────────────
+
+
+def _patch_anthropic_usage(monkeypatch, payload):
+    calls = []
+    monkeypatch.setattr(
+        account_usage.httpx,
+        "Client",
+        lambda timeout: _FakeClient(calls, payload),
+    )
+    monkeypatch.setattr(account_usage, "resolve_anthropic_token", lambda: "sk-ant-oat01-test")
+    monkeypatch.setattr(account_usage, "_is_oauth_token", lambda token: True)
+    return calls
+
+
+@pytest.mark.parametrize("util", [0.0, 0.5, 1.0, 2.0, 24.0, 100.0])
+def test_anthropic_usage_utilization_is_taken_as_percent(monkeypatch, util):
+    # Regression: the old `<= 1 → ×100` heuristic read 1.0% as 100% (false
+    # "exhausted" P0) and 0.5% as 50%.
+    _patch_anthropic_usage(
+        monkeypatch,
+        {
+            "five_hour": {"utilization": util, "resets_at": "2026-09-28T18:00:00.401879+00:00"},
+            "seven_day": None,
+            "seven_day_opus": None,
+            "seven_day_sonnet": None,
+        },
+    )
+
+    snapshot = account_usage._fetch_anthropic_account_usage()
+
+    assert snapshot is not None
+    assert [w.label for w in snapshot.windows] == ["Current session"]
+    assert snapshot.windows[0].used_percent == util
+
+
+def test_anthropic_usage_live_payload_skips_null_windows(monkeypatch):
+    # Trimmed live payload captured 2026-09-28 06:49 PDT.
+    calls = _patch_anthropic_usage(
+        monkeypatch,
+        {
+            "five_hour": {"utilization": 2.0, "resets_at": "2026-09-28T18:00:00.401879+00:00"},
+            "seven_day": {"utilization": 24.0, "resets_at": "2026-10-04T02:00:00.401903+00:00"},
+            "seven_day_opus": None,
+            "seven_day_sonnet": None,
+        },
+    )
+
+    snapshot = account_usage._fetch_anthropic_account_usage()
+
+    assert snapshot is not None
+    assert snapshot.provider == "anthropic"
+    assert [w.label for w in snapshot.windows] == ["Current session", "Current week"]
+    assert [w.used_percent for w in snapshot.windows] == [2.0, 24.0]
+    assert snapshot.windows[0].reset_at is not None
+    assert snapshot.windows[1].reset_at is not None
+    assert calls[0]["url"] == "https://api.anthropic.com/api/oauth/usage"
+    assert calls[0]["headers"]["Authorization"].startswith("Bearer ")
+
+
+# ── Anthropic usage probe must ignore credential-pool cooldown (clawbro-local) ──
+
+
+def _patch_anthropic_usage_headers(monkeypatch, payload, *, resolve, fallback):
+    calls = []
+    monkeypatch.setattr(
+        account_usage.httpx,
+        "Client",
+        lambda timeout: _FakeClient(calls, payload),
+    )
+    monkeypatch.setattr(account_usage, "resolve_anthropic_token", lambda: resolve)
+    monkeypatch.setattr(account_usage, "_readonly_anthropic_usage_token", lambda: fallback)
+    monkeypatch.setattr(account_usage, "_is_oauth_token", lambda token: True)
+    return calls
+
+
+def test_anthropic_usage_uses_cooldown_ignoring_fallback(monkeypatch):
+    # Regression (clawbro-local 2026-10-08): a credential that is merely
+    # rate-limited / quota-exhausted is filtered out of the pool's *available*
+    # entries, so resolve_anthropic_token() returns None. The read-only usage
+    # probe must still read usage instead of reporting "no credential
+    # configured" (the #32790 mislabel class).
+    calls = _patch_anthropic_usage_headers(
+        monkeypatch,
+        {
+            "five_hour": None,
+            "seven_day": {"utilization": 100.0, "resets_at": "2026-10-11T01:59:59.689676+00:00"},
+            "seven_day_opus": None,
+            "seven_day_sonnet": None,
+        },
+        resolve=None,
+        fallback="sk-ant-oat-fallback-token",
+    )
+
+    snapshot = account_usage._fetch_anthropic_account_usage()
+
+    assert snapshot is not None
+    assert [w.label for w in snapshot.windows] == ["Current week"]
+    assert snapshot.windows[0].used_percent == 100.0
+    # The cooldown-ignoring token — not a refreshed/available one — was used.
+    assert calls and calls[0]["headers"]["Authorization"] == "Bearer sk-ant-oat-fallback-token"
+
+
+def test_anthropic_usage_no_token_anywhere_still_returns_none(monkeypatch):
+    # Genuinely unconfigured account: no live token AND no pool row → None, so
+    # callers may still say "no credential configured" truthfully.
+    _patch_anthropic_usage_headers(
+        monkeypatch,
+        {"five_hour": None, "seven_day": None, "seven_day_opus": None, "seven_day_sonnet": None},
+        resolve=None,
+        fallback="",
+    )
+
+    assert account_usage._fetch_anthropic_account_usage() is None
+
+
+@pytest.mark.parametrize("util, expected", [(-3.0, 0.0), (150.0, 100.0)])
+def test_anthropic_usage_utilization_is_clamped(monkeypatch, util, expected):
+    _patch_anthropic_usage(monkeypatch, {"five_hour": {"utilization": util}})
+
+    snapshot = account_usage._fetch_anthropic_account_usage()
+
+    assert snapshot.windows[0].used_percent == expected
+
+
 def test_codex_usage_401_retry_refreshes_the_explicit_credential_not_another_account(monkeypatch, codex_usage_payload):
     """A live agent on pool entry B hands its own api_key in; after a 401 the retry must refresh B,
     not re-resolve and render the singleton/pool account A's usage."""
@@ -398,3 +523,26 @@ def test_codex_usage_401_retry_refreshes_the_explicit_credential_not_another_acc
     assert snapshot is not None
     assert refresh_hints == ["pool-B-revoked"]
     assert request_calls == ["Bearer pool-B-revoked", "Bearer pool-B-fresh"]
+
+
+# ── Network-level failure must not read as a missing credential (clawbro-local, 2026-10-20) ──
+
+
+@pytest.mark.parametrize("exc_cls", [httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ConnectError])
+def test_anthropic_usage_network_error_is_not_reported_as_missing_credential(monkeypatch, exc_cls):
+    class _Boom:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get(self, *a, **k):
+            raise exc_cls("handshake operation timed out")
+
+    monkeypatch.setattr(account_usage.httpx, "Client", lambda timeout: _Boom())
+    monkeypatch.setattr(account_usage, "resolve_anthropic_token", lambda: "***")
+    monkeypatch.setattr(account_usage, "_is_oauth_token", lambda token: True)
+
+    snapshot = account_usage._fetch_anthropic_account_usage()
+
+    assert snapshot is not None
+    assert "unreachable" in snapshot.unavailable_reason
+    assert "not a missing credential" in snapshot.unavailable_reason

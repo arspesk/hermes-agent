@@ -165,7 +165,10 @@ def test_anthropic_fetch_honors_explicit_api_key_and_marks_model_scoped_windows(
     assert scopes == {"Current session": "account", "Current week": "account",
                       "Opus week": "model", "Sonnet week": "model"}
     percents = {w.label: w.used_percent for w in snapshot.windows}
-    assert percents["Opus week"] == 100.0 and percents["Current session"] == 30.0
+    # clawbro-local: Anthropic ``utilization`` is already a percent (0-100), so 1.0
+    # is 1% (not 100%) and 0.3 is 0.3% — see test_account_usage.py
+    # ::test_anthropic_usage_utilization_is_taken_as_percent.
+    assert percents["Opus week"] == 1.0 and percents["Current session"] == 0.3
 
 
 def test_read_only_fetch_remembered_under_identity_slot(monkeypatch, tmp_path):

@@ -208,7 +208,16 @@ def _post_image_request(
         "x-codex-image-turn-id": str(uuid.uuid4()),
     })
     path, body = _build_image_request(prompt=prompt, size=size, quality=quality, input_images=input_images)
-    timeout = httpx.Timeout(300.0, connect=30.0, read=300.0, write=60.0, pool=30.0)
+    # LOCAL PATCH 2026-06-12 (kept through 2026-07-03 sync): bumped 300s → 600s
+    # (read + total). gpt-image-2-high renders on the mom profile occasionally take
+    # ~300-320s and were cut off at the 300s ceiling → empty_response/hang for Irina.
+    # A longer ceiling lets slow-but-valid high-quality generations finish; does NOT
+    # affect true content refusals (they return empty within the window). The
+    # image-to-image / editing part of the old 2026-06-21 patch is now ABSORBED
+    # upstream (capabilities + _normalize_input_images pipeline, multi-ref).
+    # v0.22 sync: re-applied on the native images/generations|edits POST that
+    # replaced the Responses SSE stream (upstream kept write=60).
+    timeout = httpx.Timeout(600.0, connect=30.0, read=600.0, write=60.0, pool=30.0)
     with httpx.Client(timeout=timeout, headers=headers) as http:
         response = http.post(f"{base_url}/{path}", json=body)
     if response.status_code >= 400:

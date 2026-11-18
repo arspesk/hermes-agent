@@ -240,8 +240,14 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         """Run ``command`` on the backend. cwd: explicit arg → live ``env.cwd`` →
         init-time ``self.cwd``. ``stdin_data`` is piped (bypasses ARG_MAX)."""
         kwargs = {}
-        if timeout:
-            kwargs['timeout'] = timeout
+        # local patch 2026-05-22: default 60s ceiling for file-op shell commands.
+        # ShellFileOperations runs `wc -c`, `head -c`, `sed -n`, `wc -l` etc.
+        # via the persistent terminal PTY. If the PTY stalls (overnight MCP
+        # reconnect churn, sleep/wake, etc.), an untimed _exec can wait
+        # indefinitely. 60s is well above any reasonable file-op duration but
+        # short enough that the agent loop recovers and the watchdog isn't
+        # the only safety net. See docs incident 2026-05-22.
+        kwargs['timeout'] = timeout if timeout else 60
         if stdin_data is not None:
             kwargs['stdin_data'] = stdin_data
         effective_cwd = cwd or getattr(self.env, 'cwd', None) or self.cwd

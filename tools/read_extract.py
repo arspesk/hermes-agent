@@ -134,6 +134,29 @@ def extract_document_bytes(data: bytes, path: str) -> str:
         return _STDLIB_EXTRACTORS[ext](temp_path)
 
 
+def _docling_hint(path: str) -> str:
+    """clawbro-local (2026-09-23): point recovery at the local Docling wrapper.
+
+    Returns "" when the wrapper is absent so upstream behavior is unchanged.
+    Without this hint a fresh agent ran raw `docling` (no --artifacts-path)
+    and re-downloaded models from HuggingFace instead of using the offline
+    wrapper + ocr-and-documents skill routing.
+    """
+    # v0.22 merge: resolved from the Hermes root (~/.hermes for the main home and
+    # every profile under it) instead of a hard-coded Path.home() — same path in
+    # production, and an isolated test home no longer probes the real one.
+    from hermes_constants import get_default_hermes_root
+
+    wrapper = get_default_hermes_root() / "scripts" / "docling_convert.sh"
+    if not wrapper.is_file():
+        return ""
+    return (
+        f" Local OCR is available: run `bash {wrapper} '{path}'` (Docling, "
+        "offline, Apple Vision OCR; last stdout line is the .md path to "
+        "read_file; read its stderr for HOMOGLYPH warnings)."
+    )
+
+
 def _anydoc_missing_error(path: str) -> str:
     """Teaching text for anydoc-gated formats (not in the schema: only sessions hitting one pay).
 
@@ -183,7 +206,8 @@ def _needs_ocr_warning(path: str, pages, hosted_error: str = "") -> str:
         "If the missing pages matter: render just those pages with "
         f"`pdftoppm -jpeg -r 150 -f <first> -l <last> {shlex.quote(path)} $TMPDIR/page` "
         "and inspect via vision_analyze, or check whether an OCR skill is "
-        "available (skills_list).]\n")
+        "available (skills_list)."
+        f"{_docling_hint(path)}]\n")
 
 
 def _finalize_anydoc_text(text: Any, path: str, pdf_note: Callable[[], str]) -> str:
@@ -236,6 +260,11 @@ def _extract_anydoc_bytes(data: bytes, path: str) -> str:
     try:
         text = mod.to_markdown_bytes(data)
     except Exception as exc:
+        _needs_ocr_cls = getattr(mod, "NeedsOcrError", None)
+        if _needs_ocr_cls is not None and isinstance(exc, _needs_ocr_cls):
+            raise ExtractionError(
+                f"{type(exc).__name__}: {exc}.{_docling_hint(path)}"
+            ) from exc
         raise ExtractionError(f"{type(exc).__name__}: {exc}") from exc
     return _finalize_anydoc_text(text, path, lambda: _pdf_coverage_note_from_bytes(data, path))
 
@@ -315,7 +344,7 @@ def _pdf_coverage_note(path: str, display_path: Optional[str] = None) -> str:
         f"`pdftoppm -jpeg -r 150 -f <first> -l <last> {shlex.quote(shown)} $TMPDIR/page` "
         "and inspect each image with the vision_analyze tool, or use the "
         "ocr-and-documents skill (marker-pdf) for bulk OCR of large "
-        "ranges.]\n")
+        f"ranges.{_docling_hint(shown)}]\n")
 
 
 def _pdf_coverage_note_from_bytes(data: bytes, display_path: str) -> str:

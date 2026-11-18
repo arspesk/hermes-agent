@@ -1020,6 +1020,89 @@ def test_review_fork_restricts_toolsets_to_skills_only(curator_env, monkeypatch)
     )
 
 
+def test_review_fork_seeds_read_marks_before_tool_workers_copy_context(
+    curator_env, monkeypatch, tmp_path, request
+):
+    """The curator fork must seed the read-before-write mark set in its own
+    context BEFORE run_conversation dispatches the first tool call.
+
+    Tool calls run in ``copy_context()`` worker threads
+    (``agent/tool_executor.py`` → ``propagate_context_to_thread``). A child
+    context can only mutate a mark set that already exists in the parent; a
+    set it creates itself dies with the child. So when nothing seeds the set
+    in the fork's thread, every ``skill_view`` mark is dropped on the floor
+    and ``_background_review_read_before_write_guard`` refuses every
+    patch/edit — even ones that followed a ``skill_view`` of the exact target.
+    Observed live 2026-08-26 (11 refusals for 'sur9e-dev' in one curator run,
+    each within seconds of a completed ``skill_view``).
+    ``_run_review_in_thread`` in agent/background_review.py already seeds it;
+    the curator path did not.
+    """
+    import contextvars
+    import pathlib
+
+    from tools.skill_manager_guards import (
+        _background_review_has_read,
+        _background_review_read_paths,
+        mark_background_review_skill_read,
+    )
+
+    curator = curator_env["curator"]
+    import importlib
+    importlib.reload(curator)
+
+    from tools.skill_provenance import (
+        reset_current_write_origin,
+        set_current_write_origin,
+    )
+
+    # Simulate the bare curator-review thread: nothing has seeded the marks.
+    # Restore both ContextVars afterwards so later tests don't run "as the
+    # curator" and get refused by the background-review guards.
+    marks_token = _background_review_read_paths.set(None)
+    origin_token = set_current_write_origin("assistant_tool")
+    request.addfinalizer(lambda: _background_review_read_paths.reset(marks_token))
+    request.addfinalizer(lambda: reset_current_write_origin(origin_token))
+    target = pathlib.Path(tmp_path) / "x" / "SKILL.md"
+    observed = {}
+
+    class _StubAgent:
+        def __init__(self, *args, **kwargs):
+            self._memory_write_origin = "assistant_tool"
+            self._memory_nudge_interval = 0
+            self._skill_nudge_interval = 0
+            self._session_messages = []
+
+        def run_conversation(self, user_message=None, **kwargs):
+            # The real loop binds the origin at turn start (turn_context.py).
+            set_current_write_origin(self._memory_write_origin)
+            observed["seeded"] = _background_review_read_paths.get() is not None
+            # skill_view in one tool worker ...
+            contextvars.copy_context().run(mark_background_review_skill_read, target)
+            # ... must authorize skill_manage(patch) in the next worker.
+            observed["visible"] = contextvars.copy_context().run(
+                _background_review_has_read, target
+            )
+            return {"final_response": "ok"}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("run_agent.AIAgent", _StubAgent)
+
+    meta = curator._run_llm_review("review prompt")
+
+    assert meta.get("error") is None, meta.get("error")
+    assert observed.get("seeded") is True, (
+        "curator fork did not seed the background-review read-mark set in its "
+        "own context before run_conversation"
+    )
+    assert observed.get("visible") is True, (
+        "a skill_view mark recorded in one copied tool context was not visible "
+        "to the next — the read-before-write guard would refuse every write"
+    )
+
+
 def test_review_fork_toolset_surface_excludes_execution_tools():
     """The fork's toolset kwarg must resolve to a surface with no shell access.
 
