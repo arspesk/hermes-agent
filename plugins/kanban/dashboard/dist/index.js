@@ -4071,6 +4071,7 @@
         onAddChild: props.onAddChild,
         onRemoveChild: props.onRemoveChild,
       }),
+      h(RefsSection, { refs: props.data.refs, i18n: i18n }),
       (function () {
         var finalResult = t.result || t.latest_summary || null;
         var isDone = t.status === "done";
@@ -4730,6 +4731,58 @@
           size: "sm",
         }, "+ child"),
       ),
+    );
+  }
+
+  function RefsSection(props) {
+    // Cross-board references are created with `hermes kanban link-ref` and are
+    // informational only: they never gate, block or promote dispatch.
+    var refs = props.refs;
+    var i18n = props.i18n;
+    if (!refs) return null;
+    var outgoing = refs.outgoing || [];
+    var incoming = refs.incoming || [];
+    var unavailable = refs.unavailable || [];
+    if (outgoing.length === 0 && incoming.length === 0 && unavailable.length === 0) return null;
+    var marker = function (exists) {
+      if (exists === false) return " " + tx(i18n, "refMissing", "(missing)");
+      if (exists === null) return " " + tx(i18n, "refNotChecked", "(not checked)");
+      return "";
+    };
+    var rows = [];
+    outgoing.forEach(function (ref) {
+      rows.push(h("div", {
+        key: "ref-out:" + ref.ref_board + ":" + ref.ref_task_id,
+        className: "hermes-kanban-ref-row",
+      },
+        h("span", { className: "hermes-kanban-ref-target" },
+          "-> " + ref.ref_board + ":" + ref.ref_task_id + marker(ref.exists)),
+        ref.note
+          ? h("span", { className: "text-xs text-muted-foreground" }, " " + ref.note)
+          : null,
+      ));
+    });
+    incoming.forEach(function (ref) {
+      rows.push(h("div", {
+        key: "ref-in:" + ref.board + ":" + ref.task_id,
+        className: "hermes-kanban-ref-row",
+      },
+        h("span", { className: "hermes-kanban-ref-target" },
+          "<- " + ref.board + ":" + ref.task_id + marker(ref.exists)),
+        ref.note
+          ? h("span", { className: "text-xs text-muted-foreground" }, " " + ref.note)
+          : null,
+      ));
+    });
+    return h("div", { className: "hermes-kanban-section" },
+      h("div", { className: "hermes-kanban-section-head" },
+        tx(i18n, "references", "References")),
+      rows,
+      unavailable.length > 0
+        ? h("div", { className: "text-xs text-muted-foreground" },
+            "! " + tx(i18n, "refsUnavailable", "cannot read board(s)")
+            + " " + unavailable.join(", "))
+        : null,
     );
   }
 

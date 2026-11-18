@@ -273,6 +273,29 @@ _SPECS = [
     ], aliases=["diag"], help="List active diagnostics on the current board"),
     _cmd("link", [_arg("parent_id"), _arg("child_id")], help="Add a parent->child dependency"),
     _cmd("unlink", [_arg("parent_id"), _arg("child_id")], help="Remove a parent->child dependency"),
+    _cmd("link-ref", [
+        _TASK_ID,
+        _arg("ref", metavar="<board>:<task_id>",
+             help="Target board + task id, e.g. dev:t_ab12cd34"),
+        _arg("--note", help="Optional free-text note shown next to the reference"),
+        _json_flag(),
+    ], description=(
+           "Add an informational cross-board reference from <task_id> to "
+           "<board>:<task_id>. References are informational only — they never gate, "
+           "block or promote dispatch; parent/child gating stays on `kanban link`. "
+           "The target is validated at link time (unknown board/task, self-ref, a "
+           "same-board target and duplicates are rejected) and renders as (missing) "
+           "if the target task is later deleted."),
+       help="Reference another board's task (informational; validated at link time)"),
+    _cmd("unlink-ref", [
+        _TASK_ID,
+        _arg("ref", metavar="<board>:<task_id>",
+             help="Target board + task id to stop referencing"),
+        _json_flag(),
+    ], description=(
+           "Remove an informational cross-board reference. References are "
+           "informational only — they never gate, block or promote dispatch."),
+       help="Remove a cross-board reference"),
     _cmd("claim", [
         _TASK_ID,
         _arg("--ttl", type=int, default=kb.DEFAULT_CLAIM_TTL_SECONDS, help="Claim TTL in seconds (default: 900)"),
@@ -354,6 +377,15 @@ _SPECS = [
         _arg("--dry-run", action="store_true", help="Validate the promotion without mutating state"),
         _arg("--json", dest="json", action="store_true", help="Emit machine-readable JSON result"),
     ], help="Manually move one or more todo/blocked tasks to ready (recovery path)"),
+    _cmd("reopen", [
+        _TASK_ID,
+        _bulk_ids("reopen"),
+        _arg("--reason", required=True,
+             help="Required audit reason — recorded on a 'reopened' event so the "
+                  "recovery is not silent. Quote multi-word reasons."),
+        _arg("--dry-run", action="store_true", help="Validate the reopen without mutating state"),
+        _arg("--json", dest="json", action="store_true", help="Emit machine-readable JSON result"),
+    ], help="Recover a task stuck in 'done' back to the active queue (done -> ready/todo); requires --reason"),
     _cmd("archive", [
         _arg("task_ids", nargs="*", help="Task ids to archive (default mode)"),
         _arg("--rm", dest="purge_ids", nargs="+",

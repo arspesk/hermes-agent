@@ -199,6 +199,62 @@ def test_task_detail_includes_links_and_events(client):
     # Events exist from creation.
     assert len(data["events"]) >= 1
 
+
+@pytest.fixture
+def refs_client(tmp_path, monkeypatch):
+    """Isolated home with its own kanban root, no dispatcher pins inherited."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    kanban_root = tmp_path / "kanban-root"
+    kanban_root.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(kanban_root))
+    for var in (
+        "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK",
+        "HERMES_DELEGATED_CHILD_CONTEXT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    app = FastAPI()
+    app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
+    return TestClient(app)
+
+
+def test_task_detail_includes_cross_board_refs(refs_client):
+    source = refs_client.post(
+        "/api/plugins/kanban/tasks", json={"title": "source"},
+    ).json()["task"]["id"]
+    kb.create_board("dev")
+    with kbc.connect_closing(board="dev") as conn:
+        target = kb.create_task(conn, title="dev target", assignee="alice")
+    with kbc.connect_closing() as conn:
+        kb.create_task_ref(conn, source, "dev", target, note="see dev", created_by="alice")
+
+    r = refs_client.get(f"/api/plugins/kanban/tasks/{source}")
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert "refs" in data
+    ref = data["refs"]["outgoing"][0]
+    assert ref["ref_board"] == "dev"
+    assert ref["ref_task_id"] == target
+    assert ref["exists"] is True
+    assert ref["note"] == "see dev"
+    assert data["refs"]["incoming"] == []
+    assert data["refs"]["unavailable"] == []
+
+
+def test_task_detail_without_refs_carries_empty_bundle(refs_client):
+    tid = refs_client.post(
+        "/api/plugins/kanban/tasks", json={"title": "no refs here"},
+    ).json()["task"]["id"]
+
+    r = refs_client.get(f"/api/plugins/kanban/tasks/{tid}")
+    assert r.status_code == 200, r.text
+    assert r.json()["refs"] == {"outgoing": [], "incoming": [], "unavailable": []}
+
+
 # ---------------------------------------------------------------------------
 # PATCH /tasks/:id — status transitions
 # ---------------------------------------------------------------------------
