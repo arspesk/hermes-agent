@@ -802,7 +802,10 @@ class TestBrowserExec:
         result = json.loads(bu_cli.browser_exec('print("hi")'))
         assert result["success"] is True
         assert result["exit_code"] == 0
-        assert 'got:print("hi")' in result["output"]
+        # Shared-browser calls carry the one-line tab-ledger preamble first
+        # (tests/tools/test_browser_owned_tabs.py); the model code follows intact.
+        assert result["output"].startswith("got:")
+        assert result["output"].rstrip().endswith('print("hi")')
         assert "session" not in result
 
     def test_session_sets_bu_name(self, tmp_path, monkeypatch):

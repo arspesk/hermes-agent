@@ -206,6 +206,10 @@ def cleanup_all_browsers() -> None:
     session is closed under its owning profile, as the janitor does: a cloud session belongs to that profile's
     provider and credentials."""
     bs = _bs()
+    # hermes-local: it is the gateway's process-exit path for Hermes-created tabs (cleanup_all_browsers, then
+    # os._exit): close them before any browser below is stopped (a killed Chrome would restore them on its next
+    # launch). Independent of ``_active_sessions``: a CDP-override session has none.
+    _best_effort("Hermes-created tab cleanup", _close_all_owned_tabs)
     with bs._cleanup_lock:
         keys = list(bs._active_sessions)
     for key in keys:
@@ -241,8 +245,14 @@ def emergency_cleanup_all_sessions() -> None:
     if bs._cleanup_done:
         return
     bs._cleanup_done = True
+    # hermes-local: Close the tabs Hermes opened in shared browsers first (cleanup_all_browsers does it, and
+    # runs even with no tracked session): per-turn cleanup keeps the tab ledger, so it outlives _active_sessions.
     if bs._active_sessions:
         logger.info("Emergency cleanup: closing %s active session(s)...", len(bs._active_sessions))
+    def _spare_shared():
+        from tools.browser_use_cli import spare_shared_daemons_at_exit
+        spare_shared_daemons_at_exit()
+    _best_effort("Shared harness daemon exit guard", _spare_shared)  # hermes-local: R1
     _best_effort("Browser cleanup on exit", cleanup_all_browsers)
     with bs._cleanup_lock:
         bs._active_sessions.clear()
@@ -331,6 +341,21 @@ def cleanup_inactive_sessions() -> None:
         _cleanup_one_inactive(key, elapsed)
 
 
+def _close_all_owned_tabs() -> None:
+    from tools.browser_tab_ledger import close_all_owned_tabs
+    close_all_owned_tabs()
+
+
+def _reap_idle_owned() -> None:
+    """hermes-local: Hermes-created tabs follow their own idle clock, and so do the harness daemons this
+    process drove (``browser_use_cli.reap_idle_harness_daemons``): a CDP-override call has no session."""
+    bs = _bs()
+    from tools.browser_tab_ledger import close_idle_owned_tabs
+    close_idle_owned_tabs(bs.BROWSER_SESSION_INACTIVITY_TIMEOUT)
+    from tools.browser_use_cli import reap_idle_harness_daemons
+    reap_idle_harness_daemons()
+
+
 def _janitor() -> None:
     """Every 30 s: close idle sessions; reap orphans at startup AND every BROWSER_ORPHAN_REAP_INTERVAL."""
     bs = _bs()
@@ -341,6 +366,7 @@ def _janitor() -> None:
             _best_effort("Orphan reap", reap_orphaned_browser_sessions)
         cycle += 1
         _best_effort("Inactive browser cleanup", cleanup_inactive_sessions)
+        _best_effort("Idle tab/daemon cleanup", _reap_idle_owned)
         for _ in range(30):  # 1 s granularity so stop is quick
             if not bs._cleanup_running:
                 break

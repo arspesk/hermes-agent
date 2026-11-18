@@ -93,6 +93,169 @@ _hermes_ensure_own_tab()
 del _hermes_ensure_own_tab
 """
 
+# Run (via _tab_ledger_preamble) ahead of every browser_exec call on a SHARED
+# browser: appends the targetId of each tab the call creates to a Hermes
+# ledger file that the idle reaper / exit path close from
+# (tools.browser_tab_ledger.close_owned_tabs). Wrapping the harness's IPC _send —
+# the one funnel for new_tab(), raw cdp("Target.createTarget") and the
+# own-tab pin — makes attribution deterministic: only ids this call's own
+# requests returned are recorded, so the user's tabs and concurrent sessions'
+# tabs never enter the ledger (a /json/list before/after diff would race).
+# A named daemon also creates a dedicated tab daemon-side and logs
+# "named daemon <name>: created dedicated tab (<id>)" to its per-name log;
+# that log is scanned now and again at interpreter exit (recovery can create
+# another mid-call). The shared default daemon logs its own creations as
+# "no real pages found, created about:blank (<id>)", and when it starts or
+# recovers a lost session it silently attaches to the FIRST real page — the
+# user's tab — so an unnamed call first moves onto a tab this session owns.
+# ``started`` is when the call began (parent clock): only log lines written
+# after it are ledgered. Runs in a private namespace — nothing leaks into the
+# model's globals.
+_TAB_LEDGER_SOURCE = r'''
+def _hermes_track_tabs(ledger, named, started):
+    import atexit, re
+    try:
+        with open(ledger, encoding="utf-8") as f:
+            owned = f.read().split()
+    except OSError:
+        owned = []
+    seen = set(owned)
+
+    def add(ids):
+        new = [i for i in dict.fromkeys(ids) if isinstance(i, str) and i and i not in seen]
+        if not new:
+            return
+        seen.update(new)
+        owned.extend(new)
+        try:
+            with open(ledger, "a", encoding="utf-8") as f:
+                f.write("".join(i + "\n" for i in new))
+        except OSError:
+            pass
+
+    try:
+        from browser_harness import helpers as bh
+        orig = bh._send
+    except Exception:
+        return
+
+    # Pass extra arguments through: browser-harness 0.1.13's cdp() calls
+    # _send(req, response_timeout=...), and a req-only wrapper broke every call.
+    def _send(req, *args, **kwargs):
+        resp = orig(req, *args, **kwargs)
+        try:
+            if req.get("method") == "Target.createTarget":
+                add([(resp.get("result") or {}).get("targetId")])
+        except Exception:
+            pass
+        return resp
+
+    bh._send = _send
+    if named:
+        def scan():
+            try:
+                from browser_harness import _ipc
+                text = _ipc.log_path(bh.NAME).read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                return
+            add(re.findall(
+                r"named daemon " + re.escape(bh.NAME) + r": created dedicated tab \(([^()\s]+)\)",
+                text,
+            ))
+        scan()
+        atexit.register(scan)
+    else:
+        # The default daemon's own about:blank tabs never pass through _send.
+        # Ledger the ones it logged during this call: from the log size now,
+        # or the whole log if the daemon started during this call (it
+        # truncates its log on start, before this preamble runs), so an old
+        # line from another process never ledgers someone else's tab.
+        try:
+            from browser_harness import _ipc
+            log, pid = _ipc.log_path(bh.NAME), _ipc.pid_path(bh.NAME)
+        except Exception:
+            log = pid = None
+        try:
+            offset = log.stat().st_size
+        except Exception:
+            offset = 0
+
+        def scan():
+            try:
+                fresh = pid.stat().st_mtime >= started
+            except Exception:
+                fresh = False
+            try:
+                with open(log, "rb") as f:
+                    f.seek(0 if fresh else offset)
+                    text = f.read().decode("utf-8", "replace")
+            except Exception:
+                return
+            add(re.findall(r"no real pages found, created about:blank \(([^()\s]+)\)", text))
+        scan()
+        atexit.register(scan)
+        # After a restart or a lost session (the reaper closed its tab) the
+        # daemon is already re-attached to the first real page — the user's
+        # tab — or to a blank it made, before this runs. Only ever drive a
+        # tab this session owns: stay if the attached tab is ledgered, else
+        # return to the newest owned tab still open, else pin a fresh one.
+        try:
+            cur = bh.current_tab()["targetId"]
+        except Exception:
+            cur = None
+        if cur not in seen:
+            try:
+                live = {t.get("targetId") for t in bh.cdp("Target.getTargets")["targetInfos"]
+                        if t.get("type") == "page"}
+            except Exception:
+                live = set()
+            for tid in [t for t in owned if t in live][-1:] + [None]:
+                try:
+                    bh.switch_tab(tid or bh.cdp("Target.createTarget", url="about:blank")["targetId"])
+                    break
+                except Exception:
+                    pass
+'''
+
+
+def _tab_ledger_preamble(ledger: str, named: bool) -> str:
+    """One-line stdin prefix installing the tab ledger for this call.
+
+    A single line keeps the model's traceback line numbers off by one, not
+    by the length of the ledger code.
+    """
+    source = (
+        _TAB_LEDGER_SOURCE
+        + f"\n_hermes_track_tabs({ledger!r}, {bool(named)!r}, {time.time()!r})\n"
+    )
+    return f"exec(compile({source!r}, '<hermes-tab-ledger>', 'exec'), {{}})\n"
+
+
+def _start_tab_tracking(lifecycle_key: str, cdp_endpoint: str, named: bool) -> Optional[str]:
+    """Open this call's tab ledger; return its stdin preamble, or None."""
+    try:
+        from tools.browser_session_lifecycle import start_cleanup_thread
+        from tools.browser_tab_ledger import register_owned_tab_ledger
+
+        # A CDP-override call never creates a session, so nothing else starts the janitor that closes idle
+        # ledgered tabs (start_cleanup_thread is idempotent).
+        start_cleanup_thread()
+        ledger = register_owned_tab_ledger(lifecycle_key, cdp_endpoint)
+    except Exception as e:
+        logger.debug("tab ledger unavailable for %s: %s", lifecycle_key, e)
+        return None
+    return _tab_ledger_preamble(ledger, named) if ledger else None
+
+
+def _finish_tab_tracking(lifecycle_key: str) -> None:
+    try:
+        from tools.browser_tab_ledger import release_owned_tab_ledger
+
+        release_owned_tab_ledger(lifecycle_key)
+    except Exception as e:
+        logger.debug("tab ledger release failed for %s: %s", lifecycle_key, e)
+
+
 _DEFAULT_TIMEOUT_S = 300
 _MIN_TIMEOUT_S = 5
 _MAX_TIMEOUT_S = 1800
@@ -461,9 +624,10 @@ def _resolve_backend_cdp(env: dict, task_id: Optional[str], session_name: str = 
     if err is None:
         from tools.browser_use_shot import ACTIVATE_ALWAYS
         env[_CLOUD_BROWSER_SENTINEL] = ACTIVATE_ALWAYS  # the provider's own session: the harness connects only there
-    # A provider browser keyed bu-named-<name> is exclusive to this session — the
-    # own-tab preamble would just leak a blank tab into it.
-    if err is None and session_name:
+    # A provider browser is exclusive to its cache key (bu-named-<name> or the task id) — the own-tab preamble is
+    # unnecessary there (it would just leak a blank tab into a browser nobody else touches), and so is tab
+    # tracking: closing the provider session takes its tabs with it.
+    if err is None:
         env[_PRIVATE_BROWSER_SENTINEL] = "1"
     return err
 
@@ -628,15 +792,81 @@ _real_profile_fallback: dict[str, str] = {}
 _real_profile_note_delivered: set = set()
 
 
+# hermes-local: R1 — the unnamed daemons every Hermes process of one profile (gateway, CLI, TUI) shares through
+# its harness runtime dir.
+_SHARED_DAEMON_NAMES = frozenset({"default", _sidecar_daemon_name("")})
+# hermes-local: R1 — set once stop_harness_daemons ran outside process exit: a /browser connect|disconnect swap
+# (gateway shutdown, the only other caller, os._exit()s right after).
+_daemons_reset = False
+# hermes-local: FIX-REAPER — daemon identity -> when its last call in this process ended, and how many calls are
+# running now. The harness daemon has no idle exit of its own (it stops only on a shutdown IPC or --reload), so
+# reap_idle_harness_daemons is its idle bound.
+_daemon_last_used: dict[tuple[str, ...], float] = {}
+_daemon_busy: dict[tuple[str, ...], int] = {}
+
+
+def _spared_at_exit(daemon: tuple[str, ...]) -> bool:
+    """A shared unnamed daemon this process did NOT start: another Hermes of the profile may be mid-call on it
+    (one this process started dies with it through the owner-death supervisor anyway)."""
+    with _owned_daemon_groups_lock:
+        return daemon[-1] in _SHARED_DAEMON_NAMES and daemon not in _owned_daemon_groups
+
+
 def stop_harness_daemons(home_key: Optional[str] = None) -> None:
     """Stop every harness daemon this process drove (only ``home_key``'s when given), through the
     harness's own identity-checked ``--reload``; the next browser_exec respawns one on the endpoint
     it resolves then."""
+    global _daemons_reset
     with _driven_daemons_lock:
+        _daemons_reset = True
         daemons = sorted(key for key, home in _driven_daemons.items() if home_key in (None, home))
         for key in daemons:
             _driven_daemons.pop(key, None)
+            _daemon_last_used.pop(key, None)
     _reload_daemons(daemons)
+
+
+def spare_shared_daemons_at_exit() -> None:
+    """hermes-local: R1 — keep process exit from ``--reload``ing the shared unnamed daemons another Hermes started.
+
+    atexit reaches cleanup_all_browsers() after any call, and that reloads every daemon this process drove:
+    quitting a CLI that ran one unnamed browser_exec stopped the ``bu-default`` daemon the gateway was mid-call
+    on. Exit now leaves those running (``reap_idle_harness_daemons`` bounds an idle one). A shared daemon this
+    process started dies with it through the owner-death supervisor, so it is still reloaded. After a /browser
+    connect|disconnect (or any stop_harness_daemons) in this process they are reloaded too: one respawned since
+    latched this process's endpoint, and the gateway's next unnamed call would drive that browser."""
+    with _driven_daemons_lock:
+        if _daemons_reset:
+            return
+        for key in [k for k in _driven_daemons if _spared_at_exit(k)]:
+            del _driven_daemons[key]
+            _daemon_last_used.pop(key, None)
+
+
+def _harness_orphan_idle_seconds() -> float:
+    """Idle age past which the janitor reloads a harness daemon: well beyond the session inactivity timeout (a
+    busy session is never touched), plus one reap interval."""
+    from tools import browser_session as bs
+    timeout = bs.BROWSER_SESSION_INACTIVITY_TIMEOUT
+    return max(timeout, max(3600, timeout * 4)) + bs.BROWSER_ORPHAN_REAP_INTERVAL
+
+
+def reap_idle_harness_daemons() -> int:
+    """Janitor pass: ``--reload`` every harness daemon this process drove that is idle past the threshold and not
+    mid-call. A shared unnamed daemon is reaped only when this process started it (another Hermes may be using
+    it). Returns how many were stopped."""
+    cutoff = time.time() - _harness_orphan_idle_seconds()
+    with _driven_daemons_lock:
+        idle = [key for key in _driven_daemons
+                if not _daemon_busy.get(key) and _daemon_last_used.get(key, time.time()) < cutoff
+                and not _spared_at_exit(key)]
+        for key in idle:
+            _driven_daemons.pop(key, None)
+            _daemon_last_used.pop(key, None)
+    if idle:
+        logger.info("Reaping %d idle browser harness daemon(s)", len(idle))
+        _reload_daemons(idle)
+    return len(idle)
 
 
 def _published_daemon_pid(env: dict) -> Optional[int]:
@@ -762,6 +992,7 @@ def _reload_if_republished(env: dict, generation: int) -> None:
     daemon = daemon_identity(env)
     with _driven_daemons_lock:
         _driven_daemons.pop(daemon, None)
+        _daemon_last_used.pop(daemon, None)
     _reload_daemons([daemon])
 
 
@@ -827,6 +1058,16 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     private_browser = env.pop(_PRIVATE_BROWSER_SENTINEL, None)  # always pop: never exported to the CLI
     if session and not private_browser:
         code = _OWN_TAB_PREAMBLE + code
+
+    # Record every tab this call opens in a shared browser (ahead of the own-tab pin, which creates one) so the
+    # janitor and the exit path can close exactly those, never a tab the user or another session made.
+    tab_ledger_key = None
+    if not private_browser:
+        tab_preamble = _start_tab_tracking(
+            route_key, env.get("BU_CDP_WS") or env.get("BU_CDP_URL") or "", named=bool(session))
+        if tab_preamble:
+            code = tab_preamble + code
+            tab_ledger_key = route_key
     # Every backend: capture_screenshot() falls back to jpeg instead of hanging on a png a hidden tab never
     # renders; only on a cloud browser does it (and new_tab) bring the tab to the front (tools/browser_use_shot.py).
     from tools.browser_use_shot import ACTIVATE_NEVER, harness_command
@@ -849,6 +1090,8 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
         with _driven_daemons_lock:
             daemon = daemon_identity(env)
             _driven_daemons[daemon] = hermes_home_key()
+            _daemon_busy[daemon] = _daemon_busy.get(daemon, 0) + 1
+            _daemon_last_used[daemon] = time.time()
         # The first call starts the daemon and may run long (navigation, user code): own it as soon as
         # it publishes its pid, so a Hermes killed mid-call takes it along (the call's end owns it too).
         from agent.periodic_scheduler import schedule
@@ -864,14 +1107,24 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
         except OSError as e:
             return {"error_result": tool_error(f"Failed to launch browser-use CLI: {e}")}
         finally:
+            with _driven_daemons_lock:
+                _daemon_busy[daemon] = max(0, _daemon_busy.get(daemon, 1) - 1)
+                if not _daemon_busy[daemon]:
+                    _daemon_busy.pop(daemon, None)
+                if daemon in _driven_daemons:
+                    _daemon_last_used[daemon] = time.time()
             owning.cancel(wait=5)  # an in-flight check finishes before the post-call one runs
             _record_driven_tab(env, task_id)  # only a call that ran: the supervisor is this call's browser's
 
-    if bot_desktop_browser:
-        from tools.browser_session import run_fenced
-        dispatched = run_fenced({"features": {"local": True}}, dispatch)
-    else:
-        dispatched = dispatch()
+    try:
+        if bot_desktop_browser:
+            from tools.browser_session import run_fenced
+            dispatched = run_fenced({"features": {"local": True}}, dispatch)
+        else:
+            dispatched = dispatch()
+    finally:
+        if tab_ledger_key:
+            _finish_tab_tracking(tab_ledger_key)
     _reload_if_republished(env, generation)
     _own_harness_daemon(env)
     if "proc" not in dispatched:
