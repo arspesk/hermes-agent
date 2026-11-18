@@ -408,6 +408,11 @@ def test_failed_legacy_snapshot_names_possible_residue_without_deleting_it(
     legacy.write_bytes(b"unfinished legacy snapshot")
     output = tmp_path / "backup.zip"
     monkeypatch.setattr(backup, "_collect_external_entries", lambda: ([], []))
+    # clawbro-local: the fail-open raw copy would "succeed" on this garbage file; make it fail too so
+    # the snapshot as a whole fails and the residue reporting is what is under test.
+    def _raw_copy_fails(*_a, **_k):
+        raise OSError("raw copy refused")
+    monkeypatch.setattr("hermes_cli.backup_sqlite.shutil.copy2", _raw_copy_fails)
     if automatic:
         assert backup._write_full_zip_backup(output, home) is None
     else:

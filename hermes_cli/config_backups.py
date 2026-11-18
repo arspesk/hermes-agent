@@ -3,7 +3,8 @@
 Every writer that wants a "before" copy of the user's config (setup wizard, corrupt-file
 snapshot, model migrations) goes through :func:`backup_config`. Copies live in
 ``<HERMES_HOME>/backups/config/`` — ``backups/`` is already excluded from full backups, so they
-never nest — as ``config.yaml.<reason>.<YYYYMMDD-HHMMSS>``. A copy identical to the newest one
+never nest — as ``config.yaml.<reason>.<YYYYMMDD-HHMMSS>``. When ``backups`` is a symlink they go to
+``<HERMES_HOME>/state/config-backups/`` instead (see :func:`backups_dir`). A copy identical to the newest one
 for the same reason is skipped, and only the newest ``keep`` per reason survive, so repeated
 ``hermes setup`` runs or a gateway restarting against broken YAML cannot litter the home dir.
 """
@@ -19,6 +20,11 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 BACKUPS_SUBDIR = Path("backups") / "config"
+# clawbro-local (F1, 2026-10-14): ~/.hermes/backups is a symlink to an external drive whose reads
+# can block forever (2026-09-29 hindsight-api outage). backup_config(..., "good") runs on every
+# config load, under the gateway's config lock, so a linked ``backups`` keeps config copies on
+# the home's own disk. Only the link itself is lstat'ed; its target is never touched.
+LINKED_BACKUPS_SUBDIR = Path("state") / "config-backups"
 DEFAULT_KEEP = 5
 
 # Names earlier code wrote next to config.yaml (setup wizard, corrupt snapshot, xai migration).
@@ -28,7 +34,10 @@ _LEGACY_SIBLING_GLOBS = ("config.yaml.bak.[0-9]*", "config.yaml.corrupt.*.bak", 
 
 
 def backups_dir(config_path: Path) -> Path:
-    return config_path.parent / BACKUPS_SUBDIR
+    home = config_path.parent
+    if (home / BACKUPS_SUBDIR.parts[0]).is_symlink():
+        return home / LINKED_BACKUPS_SUBDIR
+    return home / BACKUPS_SUBDIR
 
 
 def list_config_backups(config_path: Path, reason: Optional[str] = None) -> list[Path]:

@@ -1441,14 +1441,14 @@ class TestSafeCopyDb:
         conn.close()
         assert rows == [(42,)]
 
-    def test_aborts_when_source_remains_busy_past_deadline(
+    def test_raw_copy_fallback_when_source_remains_busy_past_deadline(
         self, tmp_path, monkeypatch
     ):
         from hermes_cli import backup as backup_mod
 
         src = tmp_path / "locked.db"
         dst = tmp_path / "copy.db"
-        src.touch()
+        src.write_bytes(b"last main-file snapshot")
         dst.write_bytes(b"partial")
 
         clock = iter((100.0, 100.5, 101.1))
@@ -1486,9 +1486,16 @@ class TestSafeCopyDb:
         monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(clock))
         monkeypatch.setattr(Path, "unlink", assert_closed_before_unlink)
 
-        assert backup_mod._safe_copy_db(src, dst, timeout_seconds=1.0) is False
+        # clawbro-local: the bounded SQLite attempt still times out and closes
+        # its partial destination, but our deliberate fail-open policy then
+        # preserves the main-file snapshot rather than dropping the backup.
+        assert backup_mod._safe_copy_db(src, dst, timeout_seconds=1.0) is True
         assert connect_calls[0][1]["timeout"] == 0.0
-        assert not dst.exists()
+        assert len(connect_calls) == 2
+        assert destination_closed == [True]
+        assert dst.read_bytes() == src.read_bytes()
+        if os.name != "nt":
+            assert dst.stat().st_mode & 0o777 == 0o600
 
 
 

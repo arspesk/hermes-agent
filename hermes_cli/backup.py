@@ -94,6 +94,11 @@ _EXCLUDED_DIRS = {
     ".venv", "venv", "site-packages",
     # Tool / build caches — all regeneratable.
     ".cache", ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    "chrome-debug",     # LOCAL PATCH (2026-05-24): Chrome CDP profile used by
+                        # `hermes-chrome` — ~1.5 GB / 27k files of transient cache
+                        # & cookies, regenerated on next launch. Including it
+                        # blows the zip up 30× and adds ~3 min wall-clock with
+                        # zero recovery value.
 }
 
 # Hermes-managed runtime downloads are regenerable. Match only profile roots:

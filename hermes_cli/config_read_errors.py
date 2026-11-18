@@ -162,5 +162,7 @@ def _refuse_overwrite(config_path: Path, reason: str, exc: Exception, fix: str) 
 
 
 def _backups_dir_display() -> str:
-    from hermes_constants import display_hermes_home
-    return f"{display_hermes_home()}/backups/config/"
+    from hermes_constants import display_hermes_home, get_hermes_home
+    from hermes_cli.config_backups import backups_dir
+    home = get_hermes_home()  # clawbro-local (F1): name the dir backups_dir() actually uses
+    return f"{display_hermes_home(home)}/{backups_dir(home / 'config.yaml').relative_to(home).as_posix()}/"

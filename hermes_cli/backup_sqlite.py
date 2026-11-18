@@ -6,6 +6,7 @@ imports cannot load. Full and quick backups use the same SQLite copy operation.
 import json
 import logging
 import os
+import shutil
 import signal
 import sqlite3
 import sys
@@ -142,7 +143,12 @@ class _OffThreadCopy:
 def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> bool:
     """Copy a SQLite database with the backup() API (WAL-safe consistent snapshot).
 
-    Fails closed when no consistent snapshot can be made: copying only the main file loses WAL data.
+    LOCAL DEVIATION from upstream's fail-closed policy: when the bounded
+    snapshot cannot be produced we fall back to ``shutil.copy2`` rather than
+    returning False. Copying only the live main file can omit committed WAL
+    data, but a slightly-stale snapshot beats no backup at all — and restore
+    (``backup_restore._safe_restore_db``) integrity-checks a snapshot before
+    it can replace a live database.
     """
     conn = backup_conn = None
     copier: Optional[_OffThreadCopy] = None
@@ -195,7 +201,6 @@ def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> boo
         backup_conn = None
         with suppress(OSError):
             dst.unlink(missing_ok=True)
-        return False
     finally:
         # Interrupted mid-copy (SIGTERM -> SystemExit): the worker is still inside the C copy with
         # both connections, and close() would wait on their mutex until the copy ends. The process
@@ -203,6 +208,22 @@ def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> boo
         if copier is None or not copier.running():
             _close_quietly(backup_conn)
             _close_quietly(conn)
+
+    # LOCAL DEVIATION (2026-05-24, kept across the v0.20.4 sync): raw
+    # filesystem copy instead of failing closed. In WAL mode the main .db
+    # file is self-consistent (writes go to .db-wal, which is excluded from
+    # the backup). On restore, uncommitted WAL pages are lost — a slightly-
+    # stale snapshot beats no backup at all, and restore still verifies
+    # the snapshot's integrity before using it.
+    try:
+        shutil.copy2(src, dst)
+        if os.name != "nt":
+            # copy2 carries the source's mode; keep upstream's owner-only snapshot contract.
+            os.chmod(dst, 0o600)
+        return True
+    except Exception as exc2:
+        logger.error("Raw copy also failed for %s: %s", src, exc2)
+        return False
 
 
 # Longer than the Desktop's 30-minute pre-flight cap: a staging file this old
