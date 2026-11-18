@@ -35,7 +35,11 @@ def _scrape(payload: dict) -> dict:
 ])
 def test_firecrawl_scrape_flags_origin_error_status(metadata, expected):
     entry = _scrape({"markdown": "", "html": STUB_HTML, "metadata": metadata})
-    assert entry["error"] == expected
+    # clawbro-local (H): a 404/410 is a dead link, with its own wording and dead_link=True.
+    if entry.get("dead_link"):
+        assert entry["error"].startswith(expected.split(" from ")[0])
+    else:
+        assert entry["error"] == expected
     assert entry["content"] == STUB_HTML  # the error page body is kept, not discarded
 
 

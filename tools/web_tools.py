@@ -299,7 +299,13 @@ def _finish_debug(call_name: str, debug_call_data: dict, error_msg: Optional[str
     return None if error_msg is None else tool_error(error_msg)
 
 
-def web_search_tool(query: str, limit: int = 5) -> str:
+# clawbro-local 2026-10-15: optional date filter. Only a provider that declares SEARCH_FRESHNESS gets it
+# (Firecrawl: tbs -> SearXNG time_range via ~/firecrawl/local-patches/searxng.js); any other backend runs
+# the plain search and the response says the filter was not applied.
+_FRESHNESS = ("day", "week", "month", "year")
+
+
+def web_search_tool(query: str, limit: int = 20, freshness: Optional[str] = None) -> str:
     """Search the web via the configured backend.
 
     Returns a JSON string ``{"success": bool, "data": {"web": [{"title", "url", "description", "position"},
@@ -309,8 +315,9 @@ def web_search_tool(query: str, limit: int = 5) -> str:
         limit = min(max(int(limit), 1), 100)
     except (TypeError, ValueError):
         limit = 5
+    freshness = str(freshness).strip().lower() if freshness else None
     debug_call_data = {
-        "parameters": {"query": query, "limit": limit}, "error": None, "results_count": 0,
+        "parameters": {"query": query, "limit": limit, "freshness": freshness}, "error": None, "results_count": 0,
         "original_response_size": 0, "final_response_size": 0,
     }
 
@@ -339,8 +346,8 @@ def web_search_tool(query: str, limit: int = 5) -> str:
             fallback = "No web search provider configured. Run `hermes tools` to set one up."
             response_data = {"success": False, "error": _no_provider_error("search", fallback)}
         else:
-            logger.info("Web search via %s: '%s' (limit: %d)", provider.name, query, limit)
-            response_data = _memoized_search(provider, query, limit)
+            logger.info("Web search via %s: '%s' (limit: %d, freshness: %s)", provider.name, query, limit, freshness)
+            response_data = _memoized_search(provider, query, limit, freshness)
 
         debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
         result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
@@ -351,17 +358,22 @@ def web_search_tool(query: str, limit: int = 5) -> str:
         return _finish_debug("web_search_tool", debug_call_data, f"Error searching web: {e!s}")
 
 
-def _memoized_search(provider, query: str, limit: int) -> dict:
+def _memoized_search(provider, query: str, limit: int, freshness: Optional[str] = None) -> dict:
     """TTL memo + single-flight around the paid vendor call (tools/web_result_cache.py); sits after every
     safety/config check. The provider is asked for the BUCKETED count so near-identical limits share an entry;
     the caller's count is sliced out. Only successful, non-rescued responses are cached — caching a rescue
     would make the one-shot ring fallback sticky for a whole TTL."""
     from tools.web_result_cache import bucket_limit, search_memo, slice_search_response
 
+    dated = freshness in _FRESHNESS and bool(getattr(provider, "SEARCH_FRESHNESS", False))
+    not_applied = (f"freshness={freshness} was not applied: the {provider.name} search backend has no date filter"
+                   if freshness in _FRESHNESS else f"freshness={freshness} was ignored: use day, week, month or year")
+    memo_query = f"{query} \x00freshness:{freshness}" if dated else query  # a dated search is its own cache entry
+
     def _paid_search() -> tuple[dict, bool]:
         fetch_limit = bucket_limit(limit)
         try:
-            resp = provider.search(query, fetch_limit)
+            resp = provider.search(query, fetch_limit, freshness=freshness) if dated else provider.search(query, fetch_limit)
         except Exception as exc:
             served = _served_after_failure(str(exc), fetch_limit)
             if served is None:
@@ -377,20 +389,25 @@ def _memoized_search(provider, query: str, limit: int) -> dict:
         """Managed Firecrawl for a failed managed Perplexity call, else the one-shot keyless rescue when
         eligible; None means the vendor's own failure stands."""
         fallback = _managed_search_fallback(provider, error, query, fetch_limit)
-        if fallback is not None:
-            return fallback
-        return _rescue_search(provider.name, error, query, fetch_limit) if _rescue_eligible(provider) else None
+        if fallback is None and _rescue_eligible(provider):
+            fallback = _rescue_search(provider.name, error, query, fetch_limit)
+        if fallback is not None and freshness:  # the rescue path never filters by date
+            fallback = dict(fallback, note=not_applied)
+        return fallback
 
-    response_data = search_memo.lookup(provider.name, query, limit)
+    response_data = search_memo.lookup(provider.name, memo_query, limit)
     if response_data is None:
-        with search_memo.flight_lock(provider.name, query, limit):
+        with search_memo.flight_lock(provider.name, memo_query, limit):
             # Re-check inside the lock: a concurrent identical call may have stored.
-            response_data = search_memo.lookup(provider.name, query, limit)
+            response_data = search_memo.lookup(provider.name, memo_query, limit)
             if response_data is None:
                 response_data, was_rescued = _paid_search()
                 if not was_rescued:
-                    search_memo.store(provider.name, query, limit, response_data)
-    return slice_search_response(response_data, limit)
+                    search_memo.store(provider.name, memo_query, limit, response_data)
+    out = slice_search_response(response_data, limit)
+    if freshness and not dated and "note" not in out:
+        out = dict(out, note=not_applied)
+    return out
 
 
 async def web_extract_tool(urls: list[Any], format: str | None = None, char_limit: Optional[int] = None) -> str:
@@ -518,7 +535,7 @@ from tools.registry import registry, tool_error
 
 WEB_SEARCH_SCHEMA = {
     "name": "web_search",
-    "description": "Search the web: returns titles, URLs and snippets (5 by default). Read pages with web_extract. The query is passed through to the configured backend, so operators such as site:domain, filetype:pdf, intitle:word, -term, and \"exact phrase\" may work when the backend supports them.",
+    "description": "Search the web: returns titles, URLs and snippets (5 by default). Read pages with web_extract. A description that starts with [YYYY-MM-DD] carries the result's publish date. The query is passed through to the configured backend, so operators such as site:domain, filetype:pdf, intitle:word, -term, and \"exact phrase\" may work when the backend supports them.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -528,10 +545,15 @@ WEB_SEARCH_SCHEMA = {
             },
             "limit": {
                 "type": "integer",
-                "description": "Maximum number of results to return. Defaults to 5.",
+                "description": "Maximum number of results to return. Defaults to 20.",
                 "minimum": 1,
                 "maximum": 100,
-                "default": 5
+                "default": 20
+            },
+            "freshness": {
+                "type": "string",
+                "enum": ["day", "week", "month", "year"],
+                "description": "Only results published within the last day, week, month or year. Use it for news and recent events. Do not use it for products, prices, deals, shopping, docs or how-tos: engines that cannot filter by date (including the strongest ones) are skipped and shop pages carry no publish date, so you get fewer and worse results."
             }
         },
         "required": ["query"]
@@ -560,9 +582,11 @@ WEB_EXTRACT_SCHEMA = {
     }
 }
 
+# clawbro-local 2026-10-15: the handler default must match the schema's. It stayed at 5 under a
+# "Defaults to 25" schema, so 3 in 4 searches returned 5 results. 20 = one SearXNG page via Firecrawl.
 registry.register(
     name="web_search", toolset="web", schema=WEB_SEARCH_SCHEMA,
-    handler=lambda args, **kw: web_search_tool(args.get("query", ""), limit=args.get("limit", 5)),
+    handler=lambda args, **kw: web_search_tool(args.get("query", ""), limit=args.get("limit", 20), freshness=args.get("freshness")),
     check_fn=check_web_api_key, requires_env=_web_requires_env(), emoji="🔍",
     max_result_size_chars=100_000,
 )

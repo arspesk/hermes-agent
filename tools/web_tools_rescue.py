@@ -124,19 +124,28 @@ def _policy_blocked_result(result: dict) -> bool:
     return bool(result.get("blocked_by_policy")) or "blocked by website policy" in error
 
 
+# clawbro-local 2026-10-16: the Firecrawl provider marks a page the site itself says does not exist (404/410, its
+# "page not found" page) with dead_link=True. Re-fetching it elsewhere cannot help, and live a keyless reader
+# returned the 404 page as a success, which replaced the dead-link error the model needed.
+def _dead_link_result(result: dict) -> bool:
+    """True for a result the provider marked as a dead link — never rescued."""
+    return bool(result.get("dead_link"))
+
+
 def _rescue_extract(provider_name: str, urls: list, results: list) -> list:
     """Rescue a whole-batch extract failure via the ring.
 
-    Only genuine failures are re-fetched; policy-blocked entries are preserved verbatim. If the provider
-    broke url/result order parity, every entry is treated as rescueable and the ring's list replaces the
-    batch wholesale.
+    Only genuine failures are re-fetched; policy-blocked entries and dead links are preserved verbatim. If the
+    provider broke url/result order parity, every entry is treated as rescueable and the ring's list replaces
+    the batch wholesale.
     """
     from plugins.web.keyless_mcp import extract_with_failover
 
     parity = len(results) == len(urls)
-    rescue_idx = [i for i, r in enumerate(results) if not parity or not _policy_blocked_result(r)]
+    rescue_idx = [i for i, r in enumerate(results)
+                  if not parity or not (_policy_blocked_result(r) or _dead_link_result(r))]
     if not rescue_idx:
-        return results  # every failure is an intentional policy block
+        return results  # every failure is an intentional policy block or a dead link
 
     rescue_urls = [urls[i] for i in rescue_idx] if parity else list(urls)
     errors = (results[i].get("error") for i in rescue_idx if results[i].get("error"))

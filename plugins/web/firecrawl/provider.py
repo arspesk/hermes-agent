@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import re
+import time
+import urllib.parse
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -125,7 +129,7 @@ class _KeylessFirecrawlClient:
             raise httpx.HTTPStatusError(f"HTTP {response.status_code}: {response.text.strip()[:300]}", request=exc.request, response=response) from exc
         return response.json()
 
-    search = lambda self, *, query, limit=5: self._post("/v2/search", {"query": query, "limit": limit})
+    search = lambda self, *, query, limit=5, tbs=None: self._post("/v2/search", {"query": query, "limit": limit, **({"tbs": tbs} if tbs else {})})
     def scrape(self, *, url, formats, timeout=None):
         # _scrape_one passes the SDK's server-side ``timeout`` (ms); the v2 REST payload takes the same field.
         payload = {"url": url, "formats": formats}
@@ -281,6 +285,125 @@ def _error_entry(url: str, error: str, *, title: str = "", raw: bool = False, bl
 _SCRAPE_TIMEOUT_MSG = "Scrape timed out after 60s — page may be too large or unresponsive. Try browser_exec instead."
 _UNSAFE_REDIRECT_MSG = "Blocked: URL targets a private or internal network address"
 
+# clawbro-local 2026-10-15: local-Chrome fallback. Self-hosted Firecrawl's Playwright gets a 403 from
+# bot-walled sites (sec.gov, GlobeNewswire), retries with only [pdf, document] and reports "All scraping
+# engines failed" -- 281 of 311 extract failures in 14 days. Real Chrome on the same IP loads those pages,
+# so a failed, timed-out or block-page scrape is retried once through chrome_search_bridge /fetch
+# (isolated cookieless context, public URLs only). Only when Firecrawl itself runs on this host.
+_CHROME_FETCH_URL = os.environ.get("CHROME_BRIDGE_URL", "http://127.0.0.1:8897").rstrip("/") + "/fetch"
+_BLOCK_PAGE_RE = re.compile(
+    r"captcha|verify(?:ing)? (?:that )?you are (?:a )?human|unusual traffic|access denied|are you a robot|attention required"
+    r"|just a moment|request blocked|enable javascript and cookies"
+    # 2026-10-15 search battery: PerimeterX/HUMAN (Walmart, Zillow), Amazon's soft interstitial, Imperva,
+    # Incapsula and Cloudflare wordings that the list above missed (each came back as a "successful" page).
+    r"|robot or human|confirm (?:that )?you(?:'|’)?re (?:a )?human|press (?:&|and) hold|not a robot"
+    r"|click the button below to continue shopping|access to this page has been denied|pardon our interruption"
+    r"|request unsuccessful|you have been blocked|checking (?:if the site connection is secure|your browser)"
+    # 2026-10-16 search review: eBay's captcha interstitial ("Security Measure | eBay").
+    r"|verify yourself to continue", re.IGNORECASE)
+# Visible text under this on an HTTP 200 page usually means a JS shell, a login wall or a menu without its
+# content; Chrome gets one try. 2026-10-16 search review: was 200, and three investor/docs pages at 225-373
+# chars (menu only) were never retried; Chrome read 2-4000x more on each. At 500 ~2% of extracts try Chrome.
+_THIN_TEXT_CHARS = 500
+_NEXT_STEP = ("Next: open it with browser_exec (the signed-in local Chrome often gets through), or get the same "
+              "facts from another source. Retrying web_extract on this URL will not help.")
+# 2026-10-16 search review: a dead link (404/410, or the site's own "page not found" page on HTTP 200, as on
+# Q4 investor sites and mediaroom) needs a new URL, not another browser. Only short pages count, so an
+# article about 404 errors is still an article.
+_NOT_FOUND_RE = re.compile(
+    r"page not found|404 (?:error|not found|page)|error 404|no page on (?:the|this) site that matches"
+    r"|(?:page|url) (?:you (?:requested|were looking for|are looking for) )?(?:does not|doesn't|could not|couldn't"
+    r"|cannot|can't|may no longer) (?:exist|be found)|(?:couldn't|could not|can't|cannot) find (?:that|this|the) page", re.IGNORECASE)
+_NOT_FOUND_MAX_CHARS = 1500
+_GONE_NEXT = "Look up the current URL with web_search; retrying it or opening it in browser_exec will not help."
+# Dead-link errors also carry ``dead_link=True`` (dropped before the model sees the result): the keyless extract
+# rescue (tools/web_tools_rescue.py) skips them, since a keyless reader returned the 404 page as a success.
+# 2026-10-15: URLs are scraped EXTRACT_CONCURRENCY at a time under one batch budget. One at a time, a 5-URL
+# batch with two slow pages ran past web_tools_extract's 120s dispatch cap and lost every finished page.
+_EXTRACT_CONCURRENCY = 4
+_EXTRACT_BUDGET_S = 110.0
+
+
+def _chrome_fallback_enabled() -> bool:
+    return urllib.parse.urlsplit(_env("FIRECRAWL_API_URL")).hostname in ("localhost", "127.0.0.1")
+
+
+def _looks_blocked(content: str, status: Any) -> bool:
+    return status in (401, 403, 429, 503) or (len(content) < 3000 and bool(_BLOCK_PAGE_RE.search(content[:2000])))
+
+
+def _visible_text_len(content: str) -> int:
+    """Length of the readable text in a markdown page (link and image syntax stripped, whitespace collapsed)."""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", content or "")
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    return len(" ".join(text.split()))
+
+
+def _looks_not_found(title: Any, content: str) -> bool:
+    """A short page whose title or opening (first 600 chars) is the site's "page not found" message."""
+    return (_visible_text_len(content) < _NOT_FOUND_MAX_CHARS
+            and bool(_NOT_FOUND_RE.search(f"{title or ''}\n{(content or '')[:600]}")))
+
+
+def _chrome_fallback(url: str, format: Optional[str], reason: str) -> tuple[Optional[dict[str, Any]], str, bool]:
+    """``(page, "", False)`` with the Chrome-rendered page for a URL Firecrawl could not read, or
+    ``(None, why, gone)`` when the bridge is down or Chrome did no better (the caller then keeps Firecrawl's
+    own result). ``gone``: Chrome got a 404/410 or the site's "page not found" page, so the URL is dead."""
+    params = {"url": url, "format": "html" if format == "html" else "markdown"}
+    try:
+        resp = httpx.get(_CHROME_FETCH_URL, params=params, timeout=45.0)
+        if resp.status_code == 503:  # both render slots stayed busy for the bridge's 10s wait: queue once more
+            resp = httpx.get(_CHROME_FETCH_URL, params=params, timeout=45.0)
+        data = resp.json()
+        content, status = str(data.get("content") or ""), int(data.get("status") or 200)
+    except Exception as exc:
+        logger.info("Chrome fallback unavailable for %s: %s", url, exc)
+        return None, f"local Chrome bridge unavailable: {exc}"[:200], False
+    blocked = bool(data.get("blocked")) or _looks_blocked(content, status)
+    if resp.status_code != 200 or not content.strip() or blocked or status >= 400:
+        why = str(data.get("error") or (f"page status {status}" if status >= 400 else "bot check" if blocked else "empty page"))[:200]
+        logger.info("Chrome fallback did not help for %s: HTTP %s, %s", url, resp.status_code, why)
+        return None, why, resp.status_code == 200 and not blocked and status in (404, 410)
+    final_url, title = data.get("final_url") or url, data.get("title") or ""
+    if not is_safe_url(final_url) or check_website_access(final_url):
+        return None, "redirected to a private or policy-blocked address", False
+    if _looks_not_found(title, content):
+        logger.info("Chrome fallback got the site's not-found page for %s", url)
+        return None, "the site's 'page not found' page", True
+    logger.info("Chrome fallback read %s (%d chars) after Firecrawl: %s", url, len(content), reason[:160])
+    metadata = {"title": title, "sourceURL": final_url, "statusCode": status, "fetchedVia": "local-chrome-fallback"}
+    return {"url": final_url, "title": title, "content": content, "raw_content": content, "metadata": metadata}, "", False
+
+
+async def _with_chrome_fallback(url: str, format: Optional[str], reason: str, original: dict[str, Any],
+                                kind: str = "error") -> dict[str, Any]:
+    """Chrome's page when it beats ``original``; else ``original``, annotated so the model knows what failed.
+    ``kind``: "error" (Firecrawl failed), "block" (Firecrawl got a bot-check page), "thin" (near-empty page) or
+    "missing" (the site's "page not found" page on HTTP 200; ``original`` already carries that error). For "thin"
+    and "missing" Chrome must find clearly more text, and a page Chrome cannot improve is returned as is."""
+    from tools.interrupt import is_interrupted
+    if not _chrome_fallback_enabled() or is_interrupted():
+        return original
+    page, why, gone = await asyncio.to_thread(_chrome_fallback, url, format, reason)
+    if kind in ("thin", "missing"):
+        had = _visible_text_len(original.get("content", ""))
+        if page is not None and _visible_text_len(page["content"]) > max(2 * had, _THIN_TEXT_CHARS):
+            return page
+        if not (gone and kind == "thin"):
+            return original
+    elif page is not None:
+        return page
+    if gone:  # 2026-10-16: Chrome confirms a dead link, so browser_exec would see the same thing
+        return dict(original, dead_link=True, error=(f"The site says this page does not exist (stale or mistyped URL). Local Chrome "
+                                     f"got {why}; Firecrawl: {reason[:160]}. {_GONE_NEXT}"))
+    if kind == "block":
+        # An error keeps the block page out of the extract cache and tells the model this is not the page.
+        return dict(original, error=(f"Blocked by the site's bot check ({reason}); the local Chrome fallback did not "
+                                     f"get through either ({why}). The content field is the block page, not the page "
+                                     f"you asked for. {_NEXT_STEP}"))
+    hint = "" if "browser_exec" in original.get("error", "") else f" {_NEXT_STEP}"
+    return dict(original, error=f"{original.get('error', '')} | Local Chrome fallback did not help either ({why}).{hint}")
+
 
 def _final_url(metadata: dict[str, Any], requested: str) -> str:
     """The URL Firecrawl actually fetched. ``url`` is the scrape engine's post-redirect URL on every shape
@@ -312,7 +435,7 @@ async def _scrape_one(url: str, formats: list[str], format: Optional[str]) -> di
             )
         except TimeoutError:
             logger.warning("Firecrawl scrape timed out for %s", url)
-            return _error_entry(url, _SCRAPE_TIMEOUT_MSG)
+            return await _with_chrome_fallback(url, format, "timed out", _error_entry(url, _SCRAPE_TIMEOUT_MSG))
         payload = _extract_scrape_payload(scrape_result)
         metadata = payload.get("metadata", {})
         # SDK may return a typed object for metadata (raw __dict__ here, unlike _to_plain_object).
@@ -323,17 +446,46 @@ async def _scrape_one(url: str, formats: list[str], format: Optional[str]) -> di
         title, final_url = metadata.get("title", ""), _final_url(metadata, url)
         if not is_safe_url(final_url):
             logger.info("Blocked redirected web_extract for unsafe final URL: %s", final_url)
-            return _error_entry(final_url, _UNSAFE_REDIRECT_MSG, title=title, raw=True)
+            return {**_error_entry(final_url, _UNSAFE_REDIRECT_MSG, title=title, raw=True),
+                    "metadata": {"sourceURL": url}}
         if final_blocked := check_website_access(final_url):
             logger.info("Blocked redirected web_extract for %s by rule %s", final_blocked["host"], final_blocked["rule"])
-            return _error_entry(final_url, final_blocked["message"], title=title, raw=True, blocked=final_blocked)
+            return {**_error_entry(final_url, final_blocked["message"], title=title, raw=True, blocked=final_blocked),
+                    "metadata": {"sourceURL": url}}
         markdown, html = payload.get("markdown"), payload.get("html")
         content = markdown if format == "markdown" or (format is None and markdown) else html or markdown or ""
         entry = {"url": final_url, "title": title, "content": content, "raw_content": content, "metadata": metadata}
-        return _with_scrape_status(entry, metadata)
+        result = _with_scrape_status(entry, metadata)
+        status = metadata.get("statusCode", metadata.get("status_code"))
+        if _looks_blocked(content, status):
+            why = f"page '{str(title)[:80]}'" + (f", HTTP {status}" if status else "")
+            return await _with_chrome_fallback(final_url, format, why, result, kind="block")
+        if status in (404, 410):
+            return dict(result, dead_link=True, error=(f"HTTP {status}: the site says this page does not exist (stale or mistyped URL). "
+                                       f"The content field is the site's error page. {_GONE_NEXT}"))
+        if (status or 200) < 300 and _looks_not_found(title, content):
+            # Chrome gets one try: a JS app can show Firecrawl its 404 shell before the route loads.
+            code = f" (HTTP {status})" if status else ""
+            missing = dict(result, dead_link=True, error=(f"The site answered with its 'page not found' page{code}: stale or mistyped "
+                                          f"URL. The content field is that page. {_GONE_NEXT}"))
+            return await _with_chrome_fallback(final_url, format, "the site's 'page not found' page", missing, kind="missing")
+        # Any other status gets the try too (a 502/504 is often transient); Chrome's own 4xx/5xx is never used.
+        if _visible_text_len(content) < _THIN_TEXT_CHARS:
+            return await _with_chrome_fallback(final_url, format, "near-empty page", result, kind="thin")
+        return result
     except Exception as scrape_err:
         logger.debug("Firecrawl scrape failed for %s: %s", url, scrape_err)
-        return _error_entry(url, str(scrape_err), raw=True)
+        return await _with_chrome_fallback(url, format, str(scrape_err), _error_entry(url, str(scrape_err), raw=True))
+
+
+def _extract_budget_s() -> float:
+    """Batch budget for ``extract``: _EXTRACT_BUDGET_S, kept 10s under web.extract_timeout when that is lower."""
+    try:
+        from tools.web_tools_extract import _extract_timeout_seconds
+        cap = _extract_timeout_seconds()
+    except Exception:
+        return _EXTRACT_BUDGET_S
+    return min(_EXTRACT_BUDGET_S, cap - 10) if cap > 10 else _EXTRACT_BUDGET_S
 
 
 class FirecrawlWebSearchProvider(BaseWebSearchProvider):
@@ -343,22 +495,28 @@ class FirecrawlWebSearchProvider(BaseWebSearchProvider):
     DISPLAY_NAME = "Firecrawl"
     EXTRACT = True
     KEYLESS = True  # default-on ring member unless pinned ``paid``
+    # clawbro-local 2026-10-15: web_search ``freshness`` -> Firecrawl ``tbs``. Self-hosted, the SearXNG
+    # adapter only honours it with ~/firecrawl/local-patches/searxng.js mounted (maps it to time_range).
+    SEARCH_FRESHNESS = True
+    _TBS = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}
 
     def is_available(self) -> bool:
         return check_firecrawl_api_key()
 
-    def search(self, query: str, limit: int = 5) -> dict[str, Any]:
+    def search(self, query: str, limit: int = 5, freshness: Optional[str] = None) -> dict[str, Any]:
         """Pre-flight errors (ValueError / ImportError) propagate so the dispatcher emits
         the legacy ``tool_error`` envelope; in-flight errors become failure dicts."""
         from tools.interrupt import is_interrupted
         if is_interrupted():
             return search_fail("Interrupted")
+        tbs = self._TBS.get(freshness or "")
         if _use_keyless_ring("search"):
-            return keyless_search("Firecrawl", "firecrawl", query, limit, logger)
-        logger.info("Firecrawl search: '%s' (limit=%d)", query, limit)
+            resp = keyless_search("Firecrawl", "firecrawl", query, limit, logger)
+            return dict(resp, note=f"freshness={freshness} was not applied: the keyless ring has no date filter") if tbs else resp
+        logger.info("Firecrawl search: '%s' (limit=%d%s)", query, limit, f", tbs={tbs}" if tbs else "")
         client = _get_firecrawl_client("search")
         try:
-            web_results = _extract_web_search_results(client.search(query=query, limit=limit))
+            web_results = _extract_web_search_results(client.search(query=query, limit=limit, **({"tbs": tbs} if tbs else {})))
             logger.info("Firecrawl: found %d search results", len(web_results))
             return search_ok(web_results)
         except Exception as exc:
@@ -366,8 +524,8 @@ class FirecrawlWebSearchProvider(BaseWebSearchProvider):
             return search_fail(f"Firecrawl search failed: {exc}")
 
     async def extract(self, urls: list[str], **kwargs: Any) -> list[dict[str, Any]]:
-        """Per-URL scrape; failures become items with an ``error`` field.
-        ``format``: "markdown" | "html" | both (markdown preferred)."""
+        """Per-URL scrape, up to _EXTRACT_CONCURRENCY at once under one batch budget, results in ``urls``
+        order; failures become items with an ``error`` field. ``format``: "markdown" | "html" | both (markdown preferred)."""
         from tools.interrupt import is_interrupted as _is_interrupted
         if _is_interrupted():
             return [{"url": u, "error": "Interrupted", "title": ""} for u in urls]
@@ -375,10 +533,25 @@ class FirecrawlWebSearchProvider(BaseWebSearchProvider):
             return await asyncio.to_thread(keyless_extract, "Firecrawl", "firecrawl", urls, logger)
         format = kwargs.get("format")
         formats = [format] if format in ("markdown", "html") else ["markdown", "html"]
-        return [
-            {"url": url, "error": "Interrupted", "title": ""} if _is_interrupted() else await _scrape_one(url, formats, format)
-            for url in urls
-        ]
+        budget = _extract_budget_s()
+        deadline = time.monotonic() + budget
+        slots = asyncio.Semaphore(_EXTRACT_CONCURRENCY)
+
+        async def _one(url: str) -> dict[str, Any]:
+            async with slots:
+                if _is_interrupted():
+                    return {"url": url, "error": "Interrupted", "title": ""}
+                left = deadline - time.monotonic()
+                if left < 5:
+                    return _error_entry(url, f"Not fetched: this batch spent its {budget:.0f}s budget on slower pages. "
+                                             "Extract this URL on its own.")
+                try:
+                    return await asyncio.wait_for(_scrape_one(url, formats, format), timeout=left)
+                except TimeoutError:
+                    return _error_entry(url, f"Gave up when this batch's {budget:.0f}s budget ran out (Firecrawl and the "
+                                             "Chrome fallback were both slow). Extract it on its own or open it with browser_exec.")
+
+        return list(await asyncio.gather(*(_one(url) for url in urls)))
 
 
     def get_setup_schema(self) -> dict[str, Any]:

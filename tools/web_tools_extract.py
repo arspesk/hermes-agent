@@ -11,7 +11,9 @@ URL that was not requested (redirect targets). Logs under the origin
 import asyncio
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from tools.tool_backend_helpers import selection_error, selection_exists
 from tools.url_safety import normalize_url_for_request
@@ -87,6 +89,19 @@ def _merge_in_order(
     return [merged[i] for i in range(total)]
 
 
+# clawbro-local 2026-10-15: old.reddit.com now serves logged-out visitors a "Welcome to Reddit" login shell
+# (HTTP 200, ~160 chars) that reads as a successful extract; www.reddit.com still serves the post and comments.
+def _prefer_www_reddit(url: str) -> str:
+    """``url`` with an ``old.reddit.com`` host swapped for ``www.reddit.com``; anything else unchanged."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    if (parts.hostname or "").lower() != "old.reddit.com":
+        return url
+    return urlunsplit(parts._replace(netloc=re.sub(r"old\.reddit\.com", "www.reddit.com", parts.netloc, count=1, flags=re.IGNORECASE)))
+
+
 def _validate_extract_urls(urls: list[Any]):
     """Normalize model-supplied items and block URLs carrying secrets (percent-encoded forms are unquoted
     and checked too). Returns ``(normalized_urls, normalized_indices, invalid_urls, blocked_json)``;
@@ -100,7 +115,7 @@ def _validate_extract_urls(urls: list[Any]):
         if _url is None:
             invalid_urls[index] = _result_entry("", _INVALID_ITEM_ERROR.format(index))
             continue
-        normalized_url = normalize_url_for_request(_url)
+        normalized_url = _prefer_www_reddit(normalize_url_for_request(_url))
         if any(_PREFIX_RE.search(c) for c in (_url, unquote(_url), normalized_url, unquote(normalized_url))):
             return _refuse_all(
                 "Blocked: URL contains what appears to be an API key or token. "
