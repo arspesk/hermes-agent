@@ -11,6 +11,8 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import time
 import weakref
 from contextlib import suppress
@@ -247,6 +249,25 @@ class GatewayVoiceMixin:
             adapter._voice_sources[guild_id] = event.source.to_dict()
         self._apply_voice_mode(adapter, self._voice_key_for_source(event.source),
                                event.source.chat_id, "all")
+        # Spin up the persistent Kokoro TTS server on-demand (mini is
+        # RAM-tight, always-on was rejected 2026-09-09) -- fire-and-forget,
+        # non-blocking; model load happens in the background while the
+        # join response returns immediately. Voice channel is Kokoro/
+        # English only by design (2026-09-09 decision) -- a Russian
+        # reply here falls back to a cold Chatterbox load (~36s+, no
+        # persistent server) since Chatterbox intentionally does NOT
+        # get started on voice join. Known, accepted limitation: this
+        # voice channel is not meant for Russian conversation; use the
+        # `mom` profile's dedicated Chatterbox Multilingual setup for
+        # that instead.
+        try:
+            subprocess.Popen(
+                [sys.executable, "/Users/clawbro/.hermes/scripts/kokoro_server_ctl.py", "start"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as e:
+            logger.warning("Failed to spin up Kokoro TTS server: %s", e)
         return t("gateway.voice.channel_joined", name=voice_channel.name)
 
     async def _handle_voice_channel_leave(self, event: MessageEvent) -> str:
@@ -260,6 +281,17 @@ class GatewayVoiceMixin:
             await adapter.leave_voice_channel(guild_id)
         except Exception as e:
             logger.warning("Error leaving voice channel: %s", e)
+        # Stop the on-demand Kokoro TTS server -- frees its memory
+        # footprint now that the voice session is over (mini is RAM-tight,
+        # this is the other half of the on-demand start in join above).
+        try:
+            subprocess.Popen(
+                [sys.executable, "/Users/clawbro/.hermes/scripts/kokoro_server_ctl.py", "stop"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as e:
+            logger.warning("Failed to stop Kokoro TTS server: %s", e)
         # Always clean up state even if leave raised an exception
         self._apply_voice_mode(adapter, self._voice_key_for_source(event.source),
                                event.source.chat_id, "off")
@@ -419,12 +451,14 @@ class GatewayVoiceMixin:
         if callable(skills := getattr(adapter, "_resolve_channel_skills", None)):
             bound = skills(str(text_ch_id), parent_id)
             auto_skill = bound if isinstance(bound, list) else None
+        from gateway.run import _with_voice_brevity_instruction
         # Synthetic MessageEvent for the normal pipeline; the SimpleNamespace raw_message lets
         # _get_guild_id() extract guild_id so _send_voice_reply() plays audio in the voice channel.
         event = MessageEvent(
             source=source, text=transcript, message_type=MessageType.VOICE,
             raw_message=SimpleNamespace(guild_id=guild_id, guild=None),
-            channel_prompt=channel_prompt, auto_skill=auto_skill)
+            # clawbro-local: live voice-call brevity nudge (see the helper in gateway/run.py).
+            channel_prompt=_with_voice_brevity_instruction(channel_prompt), auto_skill=auto_skill)
         await adapter.handle_message(event)
 
     def _should_send_voice_reply(

@@ -3982,7 +3982,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
         try:
             await asyncio.to_thread(VoiceReceiver.pcm_to_wav, pcm_data, wav_path)
             from tools.transcription_tools import transcribe_audio
-            result = await asyncio.to_thread(transcribe_audio, wav_path)
+            # Voice-channel STT uses a smaller/faster model than the global
+            # default (large-v3-turbo). Real-time voice chat needs low
+            # latency more than max accuracy for casual utterances -- large-v3
+            # took 15.1s on a 2s test clip vs 2.96s for 'small' with equally
+            # correct output (confirmed 2026-09-09). Regular voice messages
+            # and meeting recordings elsewhere keep the accurate default.
+            result = await asyncio.to_thread(transcribe_audio, wav_path, "small", "discord_voice_channel")
             if not result.get("success"):
                 return
             transcript = result.get("transcript", "").strip()

@@ -20,6 +20,7 @@ import re
 import shlex
 import site
 import sys
+import subprocess
 import signal
 import threading
 import time
@@ -2482,6 +2483,27 @@ def _event_media_is_stt_input(event, index: int) -> bool:
 
 def _event_media_is_video(event, index: int) -> bool:
     return _event_media_kind_is(event, index, "video/", frozenset({MessageType.VIDEO}))
+
+
+def _with_voice_brevity_instruction(channel_prompt: Optional[str]) -> str:
+    """Append a brevity instruction for Discord voice-channel turns.
+
+    TTS generation time scales with reply length (confirmed 2026-09-09:
+    a 30s spoken reply took 30s+ to generate even on the warm/cached
+    server -- there's no caching around raw generation time). Long
+    text-chat-style answers make for terrible phone-call pacing, so
+    voice-channel turns get a real-conversation-length nudge on top of
+    whatever channel_prompt already applies.
+    """
+    voice_instruction = (
+        "You are in a live voice call. Keep replies short and conversational "
+        "(1-3 sentences), like a real phone call -- not a text-chat answer. "
+        "If more detail is genuinely needed, offer to continue rather than "
+        "delivering a long monologue."
+    )
+    if channel_prompt:
+        return f"{channel_prompt}\n\n{voice_instruction}"
+    return voice_instruction
 
 
 def _build_media_placeholder(event) -> str:

@@ -55,7 +55,9 @@ async def test_transcribed_utterance_keeps_its_captured_binding(bound_after: int
     adapter._reset_voice_timeout = MagicMock()
     started, release = threading.Event(), threading.Event()
 
-    def transcribe(_path: str) -> dict[str, object]:
+    # clawbro-local: voice-channel STT passes model + source positionally
+    # (transcribe_audio(wav_path, "small", "discord_voice_channel")).
+    def transcribe(_path: str, *_args: object) -> dict[str, object]:
         started.set()
         release.wait(5)
         return {"success": True, "transcript": "what broke on the ingest box"}

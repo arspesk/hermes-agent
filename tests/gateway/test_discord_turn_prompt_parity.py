@@ -71,8 +71,8 @@ async def _typed(adapter: DiscordAdapter, channel: Any) -> Any:
     return adapter.handle_message.await_args.args[0]
 
 
-def _assert_same_prompt_inputs(typed: Any, other: Any) -> None:
-    """typed -> other -> typed through the real pins leaves one context prompt and one channel prompt."""
+def _assert_same_prompt_inputs(typed: Any, other: Any, *, voice: bool = False) -> None:
+    """Session context stays pinned; voice alone adds the local brevity instruction."""
     runner = object.__new__(gateway_run.GatewayRunner)
     config = GatewayConfig(platforms={Platform.DISCORD: PlatformConfig(enabled=True, token="x")})
     pinned = []
@@ -82,7 +82,13 @@ def _assert_same_prompt_inputs(typed: Any, other: Any) -> None:
             "k", event.channel_prompt, event.source, internal=False)
         pinned.append((runner._pinned_session_context_prompt(context, False, "k"), channel_prompt))
     assert typed.channel_prompt == "Answer in haiku."
-    assert len(set(pinned)) == 1, (pinned[0][0], pinned[1][0])
+    if voice:
+        # clawbro-local: switching to voice intentionally adds the brevity suffix.
+        assert other.channel_prompt == gateway_run._with_voice_brevity_instruction(typed.channel_prompt)
+        assert len({context for context, _ in pinned}) == 1
+        assert [prompt for _, prompt in pinned] == [typed.channel_prompt, other.channel_prompt, typed.channel_prompt]
+    else:
+        assert len(set(pinned)) == 1, (pinned[0][0], pinned[1][0])
     assert other.auto_skill == typed.auto_skill == ["triage"]
 
 
@@ -156,7 +162,7 @@ async def test_voice_channel_turn_matches_a_typed_turn(monkeypatch: pytest.Monke
 
     spoken = adapter.handle_message.await_args.args[0]
     assert spoken is not typed
-    _assert_same_prompt_inputs(typed, spoken)
+    _assert_same_prompt_inputs(typed, spoken, voice=True)
     assert build_session_key(spoken.source) == build_session_key(typed.source)
     assert spoken.source.message_id is None
     # The join-time name belongs to the joiner only; another uncached speaker never borrows it, and
