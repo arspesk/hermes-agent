@@ -116,6 +116,42 @@ def _resolve_active_provider():
         return None
 
 
+def _session_video_override() -> Optional[dict[str, Any]]:
+    """Return this gateway session's ``{"provider", "model"}`` override, or None.
+
+    Consults the resolvers registered in ``agent.video_gen_registry`` for the
+    CURRENT session (``HERMES_SESSION_KEY``). Dispatch-time only — the tool
+    schema is cached across sessions and keeps describing the global
+    ``video_gen`` config.
+    """
+    try:
+        from agent.media_session_overrides import current_session_context
+        from agent.video_gen_registry import resolve_session_override
+
+        context = current_session_context()
+        return resolve_session_override(context) if context else None
+    except Exception as exc:
+        logger.debug("video_gen session override lookup failed: %s", exc)
+        return None
+
+
+def _resolve_named_provider(name: str):
+    """Return the registered provider called *name* (one forced rediscovery), or None."""
+    try:
+        from agent.video_gen_registry import get_provider
+        from hermes_cli.plugins import _ensure_plugins_discovered
+
+        _ensure_plugins_discovered()
+        provider = get_provider(name)
+        if provider is None:
+            _ensure_plugins_discovered(force=True)
+            provider = get_provider(name)
+        return provider
+    except Exception as exc:
+        logger.debug("video_gen provider %r lookup failed: %s", name, exc)
+        return None
+
+
 def _missing_provider_error(configured: Optional[str]) -> str:
     if configured:
         return json.dumps(error_response(
@@ -183,13 +219,43 @@ def _handle_video_generate(args: dict[str, Any], **_kw: Any) -> str:
         return tool_error(
             "video_generate only supports text-to-video, image-to-video, and "
             "reference-to-video; use a provider-specific tool for video edit/extend")
-    configured = _read_configured_video_provider()
-    provider = _resolve_active_provider()
-    if provider is None:
-        return _missing_provider_error(configured)
 
-    # Config, then provider default; a ``model`` in args is ignored (models do not choose models).
-    model = _read_configured_video_model() or provider.default_model()
+    # Resolve the provider: a session-scoped override (this chat thread only)
+    # wins over the global video_gen.provider.
+    configured = _read_configured_video_provider()
+    session_override = _session_video_override()
+    if session_override:
+        provider = _resolve_named_provider(session_override["provider"])
+        if provider is None:
+            # Fail closed: never fall back to the global backend behind the
+            # thread's back (the override may be a privacy route).
+            return json.dumps(error_response(
+                error=(
+                    f"This chat thread's session override selects video provider "
+                    f"'{session_override['provider']}', but no plugin registered "
+                    f"that name. Run `hermes plugins list` to see installed video "
+                    f"gen backends."
+                ),
+                error_type="provider_not_registered",
+                provider=session_override["provider"],
+            ))
+    else:
+        provider = _resolve_active_provider()
+        if provider is None:
+            return _missing_provider_error(configured)
+
+    # Model: session override > config > provider default. A ``model`` in args is
+    # ignored (models do not choose models — upstream 19b29df13b; the local
+    # explicit-arg tier was dropped with it). The global video_gen.model belongs
+    # to the global provider — never hand it to a different, session-selected
+    # backend (local patch 2026-10-12 /media).
+    overridden_provider = bool(
+        session_override and session_override["provider"] != configured
+    )
+    if session_override and (session_override.get("model") or overridden_provider):
+        model = session_override.get("model") or provider.default_model()
+    else:
+        model = _read_configured_video_model() or provider.default_model()
     kwargs: dict[str, Any] = {
         "model": model, "image_url": image_url, "reference_image_urls": reference_image_urls, **optional}
     # Drop None entries so providers see clean defaults.

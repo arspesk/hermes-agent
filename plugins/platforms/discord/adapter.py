@@ -212,6 +212,25 @@ _DISCORD_SELECT_MAX_OPTIONS = 25
 _DISCORD_SELECT_MAX_ROWS = 5
 # Model-select capacity: keep 2 rows for Back/Cancel, fill the rest with selects.
 _DISCORD_MODEL_SELECT_CAPACITY = (_DISCORD_SELECT_MAX_ROWS - 2) * _DISCORD_SELECT_MAX_OPTIONS
+# User-visible strings of ModelPickerView. Callers that reuse the two-step
+# provider → model picker for something other than the chat model (e.g. a
+# plugin's per-thread media model) override them via ``picker_labels``;
+# ``/model`` uses these defaults. ``{model}`` / ``{error}`` are substituted.
+# ``intro`` empty → the "Current model / Provider" header.
+# v0.22.0 merge: these are the English text of the platform.discord.picker.*
+# catalog strings. A key the caller did NOT pass still renders from the
+# localized catalog (ModelPickerView._label), so /model keeps upstream i18n.
+_MODEL_PICKER_DEFAULT_LABELS = {
+    "title": "⚙ Model Configuration",
+    "intro": "",
+    "more_hint": "type `/model <name>` directly",
+    "switching_title": "⚙ Switching Model",
+    "switching": "Switching to `{model}`...",
+    "switched_title": "⚙ Model Switched",
+    "error": "Error switching model: {error}",
+    "cancelled": "Model selection cancelled.",
+    "expired": "⏱ Selection expired — no model change.",
+}
 _DISCORD_BUTTON_LABEL_LIMIT = 80
 # LOCAL PATCH (2026-10-26, upstream PR #111093 port): mobile clips button labels well before the
 # 80-char API cap with no tooltip, so past this width the full clarify choices go in the body.
@@ -5826,26 +5845,23 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordAuthorizationMixin, DiscordMe
     async def send_model_picker(
         self, chat_id: str, providers: list, current_model: str, current_provider: str,
         session_key: str, on_model_selected, metadata: Optional[dict[str, Any]] = None,
+        picker_labels: Optional[dict[str, str]] = None, selection_warnings: bool = True,
     ) -> SendResult:
-        """Two-step select-menu model picker (provider → model) via ``ModelPickerView``."""
+        """Two-step select-menu model picker (provider → model) via ``ModelPickerView``.
+
+        ``picker_labels`` overrides the view's user-visible strings (see
+        ``_MODEL_PICKER_DEFAULT_LABELS``) and ``selection_warnings=False``
+        skips the chat-model cost/compat confirmation, so the same picker can
+        select non-chat models (plugins: per-thread image/video model).
+        """
         def _build(_channel):
-            try:
-                from hermes_cli.providers import get_label
-                provider_label = get_label(current_provider)
-            except Exception:
-                provider_label = current_provider
-            embed = discord.Embed(
-                title=_t_discord("platform.discord.picker.title", _DISCORD_EMBED_TITLE_LIMIT),
-                description=t(
-                    "platform.discord.picker.select_provider",
-                    model=current_model or t("platform.discord.picker.unknown_model"), provider=provider_label),
-                color=discord.Color.blue(),
-            )
             view = ModelPickerView(
                 providers=providers, current_model=current_model, current_provider=current_provider,
                 session_key=session_key, on_model_selected=on_model_selected,
                 allowed_user_ids=self._allowed_user_ids, allowed_role_ids=self._allowed_role_ids,
+                picker_labels=picker_labels, selection_warnings=selection_warnings,
             )
+            embed = view._config_embed(view._provider_step_description())
             return {"embed": embed, "view": view}, view
         return await self._send_prompt(chat_id, metadata, _build, fail_log="send_model_picker")
 
@@ -6524,8 +6540,13 @@ def _define_discord_view_classes() -> None:
         def __init__(
             self, providers: list, current_model: str, current_provider: str, session_key: str,
             on_model_selected, allowed_user_ids: set, allowed_role_ids: Optional[set] = None,
+            picker_labels: Optional[dict[str, str]] = None, selection_warnings: bool = True,
         ):
             super().__init__(allowed_user_ids, allowed_role_ids, timeout=120)
+            self.labels = {**_MODEL_PICKER_DEFAULT_LABELS, **(picker_labels or {})}
+            # Keys the caller relabelled; every other string renders from the catalog (see _label).
+            self._custom_labels = frozenset(picker_labels or ())
+            self.selection_warnings = selection_warnings
             self.providers = providers
             self.current_model = current_model
             self.current_provider = current_provider
@@ -6550,6 +6571,29 @@ def _define_discord_view_classes() -> None:
             await interaction.response.edit_message(
                 embed=self._config_embed(description, **embed_kw), view=self if view is ... else view,
             )
+
+        def _provider_step_description(self) -> str:
+            """Embed text above the provider dropdown."""
+            if self.labels.get("intro"):
+                return f"{self.labels['intro']}\n\nSelect a provider:"
+            try:
+                from hermes_cli.providers import get_label
+                provider_label = get_label(self.current_provider)
+            except Exception:
+                provider_label = self.current_provider
+            return t(
+                "platform.discord.picker.select_provider",
+                model=self.current_model or t("platform.discord.picker.unknown_model"), provider=provider_label)
+
+        def _label(self, name: str, catalog_key: str, **subs: str) -> str:
+            """``picker_labels[name]`` when the caller relabelled it (``{model}`` / ``{error}``
+            substituted), else the localized catalog string — /model keeps upstream's i18n."""
+            if name not in self._custom_labels:
+                return t(catalog_key, **subs)
+            text = self.labels[name]
+            for key, value in subs.items():
+                text = text.replace("{" + key + "}", value)
+            return text
 
         def _build_provider_select(self):
             """Build the provider dropdown menu."""
@@ -6613,6 +6657,8 @@ def _define_discord_view_classes() -> None:
             self._add_button(_t_discord("platform.discord.picker.cancel", _DISCORD_BUTTON_LABEL_LIMIT), discord.ButtonStyle.grey, "model_expensive_cancel", self._on_cancel)
 
         async def _expensive_warning_for(self, model_id: str):
+            if not self.selection_warnings:
+                return None
             try:
                 from hermes_cli.model_selection_guards import combined_selection_warning
                 # Pricing lookup can hit models.dev on a cache miss — keep it off the event loop.
@@ -6621,7 +6667,7 @@ def _define_discord_view_classes() -> None:
                 return None
 
         def _config_embed(self, description: str, *, title: Optional[str] = None, color=None):
-            title = title if title is not None else t("platform.discord.picker.title")
+            title = title if title is not None else self._label("title", "platform.discord.picker.title")
             return discord.Embed(
                 title=_truncate_discord_component_text(title, _DISCORD_EMBED_TITLE_LIMIT), description=description,
                 color=discord.Color.blue() if color is None else color)
@@ -6637,7 +6683,12 @@ def _define_discord_view_classes() -> None:
             # `shown` counts models actually rendered across the partitioned selects (≤ 75).
             total = provider.get("total_models", 0) if provider else 0
             shown = min(len(provider.get("models", [])), _DISCORD_MODEL_SELECT_CAPACITY) if provider else 0
-            extra = f"\n*{t('platform.discord.picker.more_available', count=str(total - shown))}*" if total > shown else ""
+            if total <= shown:
+                extra = ""
+            elif "more_hint" in self._custom_labels:
+                extra = f"\n*{total - shown} more available — {self.labels['more_hint']}*"
+            else:
+                extra = f"\n*{t('platform.discord.picker.more_available', count=str(total - shown))}*"
             # Window plans: the limit line leads the message (absent for every other account).
             plan_line = f"⚠️ {provider['plan_line']}\n" if provider and provider.get("plan_line") else ""
             await self._edit(interaction, plan_line + t("platform.discord.picker.select_model", provider=pname, extra=extra))
@@ -6649,14 +6700,16 @@ def _define_discord_view_classes() -> None:
             self.stop()  # answered: release the view and its timeout now, before any await
             self.clear_items()
             await self._edit(
-                interaction, t("platform.discord.picker.switching", model=model_id),
-                title=t("platform.discord.picker.switching_title"), view=None)
+                interaction, self._label("switching", "platform.discord.picker.switching", model=model_id),
+                title=self._label("switching_title", "platform.discord.picker.switching_title"), view=None)
             try:
                 result_text = await self.on_model_selected(str(interaction.channel_id), model_id, self._selected_provider)
             except Exception as exc:
-                result_text = t("platform.discord.picker.switch_error", error=str(exc))
+                result_text = self._label("error", "platform.discord.picker.switch_error", error=str(exc))
             await interaction.edit_original_response(
-                embed=self._config_embed(result_text, title=t("platform.discord.picker.switched_title"), color=discord.Color.green()),
+                embed=self._config_embed(
+                    result_text, title=self._label("switched_title", "platform.discord.picker.switched_title"),
+                    color=discord.Color.green()),
                 view=None,
             )
 
@@ -6683,15 +6736,8 @@ def _define_discord_view_classes() -> None:
             if not await self._gate(interaction, resolved_msg=None, unauth_msg=_unauthorized()):
                 return
             self._build_provider_select()
-            try:
-                from hermes_cli.providers import get_label
-                provider_label = get_label(self.current_provider)
-            except Exception:
-                provider_label = self.current_provider
             await self._edit(
-                interaction,
-                t("platform.discord.picker.select_provider",
-                  model=self.current_model or t("platform.discord.picker.unknown_model"), provider=provider_label),
+                interaction, self._provider_step_description(),
             )
 
         async def _on_cancel(self, interaction: discord.Interaction):
@@ -6700,7 +6746,7 @@ def _define_discord_view_classes() -> None:
             self.resolved = True
             self.stop()  # answered: release the view and its timeout now, before any await
             self.clear_items()
-            await self._edit(interaction, t("platform.discord.picker.cancelled"), color=discord.Color.greyple())
+            await self._edit(interaction, self._label("cancelled", "platform.discord.picker.cancelled"), color=discord.Color.greyple())
 
         async def on_timeout(self):
             # stop() can't cancel an on_timeout discord.py queued in the tick a click landed: keep the answer.
@@ -6711,7 +6757,7 @@ def _define_discord_view_classes() -> None:
             msg = self._message
             if msg:
                 try:
-                    embed = self._config_embed(t("platform.discord.picker.expired"), color=discord.Color.greyple())
+                    embed = self._config_embed(self._label("expired", "platform.discord.picker.expired"), color=discord.Color.greyple())
                     await msg.edit(embed=embed, view=self)
                 except Exception:
                     pass

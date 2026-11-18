@@ -10,9 +10,10 @@ import json
 import logging
 import os
 import datetime
+import re
 import threading
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 # Imported lazily by _load_fal_client() (~64 ms on every CLI cold start); a test-monkeypatched
 # value short-circuits the loader.
@@ -636,6 +637,25 @@ IMAGE_GENERATE_SCHEMA = {
 }
 
 
+def _declared_mask_modes(caps: dict[str, Any]) -> list[str]:
+    """Return the provider's declared mask modes, fail-closed on the known set.
+
+    Only modes in ``_KNOWN_MASK_MODES`` are recognized. Any other / unknown /
+    malformed declaration yields ``[]`` (advertised and forwarded as no mask
+    support), so an unrecognized mode is never silently treated as supported.
+    """
+    raw = (caps or {}).get("mask_modes")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip() in _KNOWN_MASK_MODES:
+            candidate = item.strip()
+            if candidate not in out:
+                out.append(candidate)
+    return out
+
+
 # --- Plugin provider dispatch + managed-mode Krea routing ---
 def _provider_error(error: str, error_type: str) -> str:
     """JSON error envelope shared by every provider-dispatch failure path."""
@@ -681,15 +701,108 @@ def _declared_controls(provider, controls: Optional[dict[str, Any]]) -> Optional
     return {name: value for name, value in controls.items() if name in declared} or None
 
 
+def _session_image_override() -> Optional[dict[str, Any]]:
+    """Return a session-scoped ``{"provider", "model"}`` override, or None.
+
+    local patch 2026-09-24 nsfw-v2: consults the resolvers registered in
+    ``agent.image_gen_registry`` for the CURRENT gateway session (keyed by
+    ``HERMES_SESSION_KEY`` from ``gateway.session_context``). Only the runtime
+    dispatch path asks — the tool schema is cached across sessions, so it keeps
+    describing the global ``image_gen.provider``.
+    """
+    try:
+        from gateway.session_context import get_session_env
+
+        session_key = get_session_env("HERMES_SESSION_KEY", "")
+        if not session_key:
+            return None
+        from agent.image_gen_registry import resolve_session_override
+
+        return resolve_session_override({
+            "session_key": session_key,
+            "platform": get_session_env("HERMES_SESSION_PLATFORM", ""),
+            "chat_id": get_session_env("HERMES_SESSION_CHAT_ID", ""),
+            "thread_id": get_session_env("HERMES_SESSION_THREAD_ID", ""),
+            "session_id": get_session_env("HERMES_SESSION_ID", ""),
+        })
+    except Exception as exc:
+        logger.debug("image_gen session override lookup failed: %s", exc)
+        return None
+
+
+def _source_shape_error(image_url, reference_image_urls) -> Optional[str]:
+    """Fail-closed source shape check for direct provider dispatch (local patch B1).
+
+    An explicitly supplied but malformed source is an error, never silently omitted
+    (which would degrade an edit into text generation). Omitted sources (None) and an
+    empty reference list still mean text-to-image. ``None`` when the shapes are valid.
+    """
+    if image_url is not None and (not isinstance(image_url, str) or not image_url.strip()):
+        return _provider_error("image_url must be a non-empty string when provided", "invalid_argument")
+    if reference_image_urls is not None:
+        refs = [reference_image_urls] if isinstance(reference_image_urls, str) else reference_image_urls
+        if not isinstance(refs, (list, tuple)):
+            return _provider_error("reference_image_urls must be a list of image URLs/paths", "invalid_argument")
+        if any(not isinstance(ref, str) or not ref.strip() for ref in refs):
+            return _provider_error("reference_image_urls entries must be non-empty strings", "invalid_argument")
+    return None
+
+
+def _mask_capability_error(provider, mask_image_url) -> Optional[str]:
+    """Fail-closed mask check (local patch B1): a supplied mask must NEVER be silently
+    dropped, which would run an unmasked edit and call it a success. ``None`` when the
+    provider declares a known mask mode and the mask is a non-empty string."""
+    if not isinstance(mask_image_url, str) or not mask_image_url.strip():
+        return _provider_error("mask_image_url must be a non-empty string", "invalid_argument")
+    pname = getattr(provider, "name", "?")
+    try:
+        caps = provider.capabilities() or {}
+    except Exception as exc:
+        logger.warning("image_gen provider '%s' capabilities() failed: %s", pname, exc)
+        return _provider_error(
+            f"Provider '{pname}' could not report its capabilities, so mask_image_url cannot be "
+            f"honored; omit the mask or pick a mask-capable backend.", "capability_error")
+    if not _declared_mask_modes(caps):
+        return _provider_error(
+            f"Provider '{pname}' does not support masked editing (mask_image_url). Omit the mask "
+            f"for a full edit, or pick a backend that declares masked-edit support.", "mask_unsupported")
+    return None
+
+
 def _dispatch_to_plugin_provider(
     prompt: str, aspect_ratio: str, image_url: Optional[str] = None,
     reference_image_urls: Optional[list] = None, upscale: Optional[bool] = None,
-    controls: Optional[dict[str, Any]] = None):
+    controls: Optional[dict[str, Any]] = None, mask_image_url: Optional[str] = None):
     """JSON result from the selected plugin provider, or ``None`` to fall through to in-tree FAL
-    (provider unset / ``"fal"`` / ``"nous"``). Providers without ``upscale`` ignore it via ``**kwargs``."""
-    configured = _plugin_provider_name()
-    if configured is None:
+    (provider unset / ``"fal"`` / ``"nous"``). Providers without ``upscale`` ignore it via ``**kwargs``.
+
+    ``mask_image_url`` (local patch) is forwarded ONLY to a provider whose ``capabilities()``
+    declares a known mask mode — a provider that does not opt in never receives the kwarg."""
+    configured = _read_configured_image_provider()
+    # local patch 2026-09-24 nsfw-v2: a session-scoped override (this chat
+    # thread only) wins over the global image_gen.provider / image_gen.model.
+    _session_override = _session_image_override()
+    _global_provider = configured
+    if _session_override:
+        configured = _session_override["provider"]
+    # A session override names a REGISTERED provider (the /media picker lists
+    # the registry), so a session "nous" is the Nous Portal image plugin, not
+    # the managed selection (Krea / Portal / FAL by model id) a global "nous" means.
+    _session_nous = bool(_session_override) and configured == NOUS_MANAGED_PROVIDER
+    if not configured or configured == "fal" or (
+        configured == NOUS_MANAGED_PROVIDER and not _session_nous
+    ):
+        # Unset / "fal" / global "nous" fall through (same rule as _plugin_provider_name())
+        # to the managed Krea / Portal gateways and the in-tree FAL pipeline.
         return None
+    if _session_override and (
+        _session_override.get("model") or configured != _global_provider
+    ):
+        # The global image_gen.model belongs to the global provider — never
+        # hand it to a different, session-selected backend.
+        configured_model = _session_override.get("model")
+    else:
+        configured_model = _read_configured_image_model()
     try:
         provider = _get_plugin_provider(configured)
     except Exception as exc:
@@ -708,9 +821,18 @@ def _dispatch_to_plugin_provider(
             f"Run `hermes plugins list` to see available image gen backends.", "provider_not_registered")
     pname = getattr(provider, "name", "?")
     kwargs: dict[str, Any] = {"prompt": prompt, "aspect_ratio": aspect_ratio}
+    # Fail-closed mask + source handling (local patch B1) before any provider work.
+    if mask_image_url is not None:
+        mask_error = _mask_capability_error(provider, mask_image_url)
+        if mask_error is not None:
+            return mask_error
+        kwargs["mask_image_url"] = mask_image_url.strip()
+    shape_error = _source_shape_error(image_url, reference_image_urls)
+    if shape_error is not None:
+        return shape_error
     try:
         _add_provider_kwargs(kwargs, image_url, reference_image_urls, upscale,
-                             model=_read_configured_image_model(), controls=_declared_controls(provider, controls))
+                             model=configured_model, controls=_declared_controls(provider, controls))
         result = provider.generate(**kwargs)
     except Exception as exc:
         # A TypeError from generate() predating image_url support (third-party plugin not yet
@@ -819,31 +941,182 @@ def _confine_source_images(image_url, reference_image_urls, task_id, *, permitte
     return image_url, reference_image_urls, None
 
 
+def _confine_extra_source(value, task_id, *, permitted: tuple = ("image",)):
+    """Sandbox-confine one optional path-like source (e.g. ``mask_image_url``).
+
+    Same resolver as ``_confine_source_images`` but for a single optional
+    source, returned as ``(value, error_json_or_None)`` so the existing
+    three-value return of ``_confine_source_images`` is preserved for callers.
+    """
+    from tools.terminal_scope import terminal_env
+    backend = (terminal_env("TERMINAL_ENV") or "local").strip().lower()
+    if backend in ("", "local") or not (isinstance(value, str) and value.strip()):
+        return value, None
+
+    from model_tools import _run_async
+    from tools.image_source import ImageResolutionError, resolve_local_source_to_data_url
+
+    try:
+        resolved = _run_async(resolve_local_source_to_data_url(
+            value, task_id, permitted=permitted))
+    except ImageResolutionError as exc:
+        return value, _provider_error(f"Could not read source image: {exc}", type(exc).__name__)
+    return resolved, None
+
+
+# Since v0.22 the shared save helpers (agent.image_gen_provider.save_b64_image /
+# save_url_image → agent.provider_media) write generations to
+# ``$HERMES_HOME/cache/generated/images/``, so anything there is a prior generation.
+# Basename conventions under the legacy ``$HERMES_HOME/cache/images/`` (user uploads,
+# plus generations written before the v0.22 sync) tell the two apart:
+#
+#   user uploads  ``img_<12hex>.<ext>``                       gateway.platforms.base.cache_image_from_bytes
+#   generations   ``<prefix>_<YYYYMMDD_HHMMSS>_<8hex>.<ext>``  pre-v0.22 save_b64_image / save_url_image
+#
+# ``generator_prefixes`` lists the generators observed in the cache (the
+# pc-local Qwen-Image provider: plain, edit and masked-edit passes); any other
+# provider using the shared save helpers is caught by the timestamp+uuid
+# fallback regex. An explicit generator prefix wins over the upload prefix.
+_IMAGE_CACHE_PROVENANCE: dict[str, Any] = {
+    "user_upload_prefixes": ("img_",),
+    "generator_prefixes": (
+        "pclocal_qwenimage_edit_",
+        "pclocal_qwenimage_masked_",
+        "pclocal_qwenimage_",
+    ),
+    "generator_name_re": re.compile(r"^.+_\d{8}_\d{6}_[0-9a-f]{8}\.[A-Za-z0-9]+$"),
+}
+
+
+def _is_prior_generation(source: Any) -> bool:
+    """True when *source* is a local path to an earlier generation in the image cache."""
+    if not isinstance(source, str) or not source.strip():
+        return False
+    value = source.strip()
+    if value.lower().startswith("file://"):
+        value = value[len("file://"):]
+    if not _looks_like_absolute_file_path(value) and not value.startswith("~"):
+        return False
+    try:
+        from hermes_constants import get_hermes_home
+
+        home = get_hermes_home()
+        path = os.path.realpath(os.path.expanduser(value))
+
+        def _inside(root: str) -> bool:
+            return os.path.commonpath([root, path]) == root and path != root
+
+        if _inside(os.path.realpath(str(home / "cache" / "generated" / "images"))):
+            return True
+        if not _inside(os.path.realpath(str(home / "cache" / "images"))):
+            return False
+    except Exception:
+        return False
+
+    name = os.path.basename(path)
+    if name.startswith(_IMAGE_CACHE_PROVENANCE["generator_prefixes"]):
+        return True
+    if name.startswith(_IMAGE_CACHE_PROVENANCE["user_upload_prefixes"]):
+        return False
+    return bool(_IMAGE_CACHE_PROVENANCE["generator_name_re"].match(name))
+
+
+def _input_provenance_warning(image_url, reference_image_urls) -> Optional[str]:
+    """Advisory text when an edit source is a previous generation, else ``None``."""
+    sources = [image_url]
+    if isinstance(reference_image_urls, (list, tuple)):
+        sources.extend(reference_image_urls)
+    elif isinstance(reference_image_urls, str):
+        sources.append(reference_image_urls)
+    generated = [os.path.basename(s.strip()) for s in sources if _is_prior_generation(s)]
+    if not generated:
+        return None
+    return (
+        f"Input is a previous generation, not a user upload ({', '.join(generated)}). "
+        "Editing a generated image again compounds texture drift and artifacts with "
+        "every pass. Prefer editing from the original source image, and if the change "
+        "is localised, pass mask_image_url so only that region is regenerated."
+    )
+
+
+def _attach_input_provenance_warning(raw: Any, warning: Optional[str]) -> Any:
+    """Add ``input_provenance_warning`` to a JSON result dict. Never blocks or alters anything else."""
+    if not warning:
+        return raw
+    if isinstance(raw, dict):
+        return {**raw, "input_provenance_warning": warning}
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        return raw
+    if not isinstance(payload, dict):
+        return raw
+    payload["input_provenance_warning"] = warning
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def _handle_image_generate(args, **kw):
     prompt = args.get("prompt", "")
     if not prompt:
         return tool_error("prompt is required for image generation")
     aspect_ratio = args.get("aspect_ratio", DEFAULT_ASPECT_RATIO)
+    image_url = args.get("image_url")
+    reference_image_urls = args.get("reference_image_urls")
+    mask_image_url = args.get("mask_image_url")
     upscale = args.get("upscale")
     task_id = kw.get("task_id")
+    mask_supplied = mask_image_url is not None
+
+    # Fail-closed source/mask shape validation at the HANDLER boundary (local patch B1),
+    # before confinement or any provider work. An explicitly supplied but malformed
+    # base/reference/mask is an error — never silently omitted (which would run an
+    # unmasked edit or degrade an edit into text generation).
+    if mask_supplied and (not isinstance(mask_image_url, str) or not mask_image_url.strip()):
+        return _provider_error("mask_image_url must be a non-empty string when provided", "invalid_argument")
+    if image_url is not None and (not isinstance(image_url, str) or not image_url.strip()):
+        return _provider_error("image_url must be a non-empty string when provided", "invalid_argument")
+    if reference_image_urls is not None:
+        _refs = reference_image_urls if isinstance(reference_image_urls, (list, tuple)) \
+            else [reference_image_urls] if isinstance(reference_image_urls, str) else None
+        if _refs is None or any(not isinstance(r, str) or not r.strip() for r in _refs):
+            return _provider_error(
+                "reference_image_urls must be a list of non-empty image URLs/paths", "invalid_argument")
+
+    # Advisory only: computed on the caller's paths before confinement rewrites
+    # them to data: URLs, then attached to whatever the provider returns.
+    provenance_warning = _input_provenance_warning(image_url, reference_image_urls)
+
     # Confinement chokepoint BEFORE any dispatch: every route receives sandbox-confined bytes.
     image_url, reference_image_urls, confine_error = _confine_source_images(
-        args.get("image_url"), args.get("reference_image_urls"), task_id)
+        image_url, reference_image_urls, task_id)
     if confine_error is not None:
         return confine_error
+    mask_image_url, mask_confine_error = _confine_extra_source(mask_image_url, task_id)
+    if mask_confine_error is not None:
+        return mask_confine_error
     # Order matters: explicit plugin provider, then the model-driven managed gateways (Krea /
     # Portal — only under the "nous"/unset selection, so BYO/direct FAL stays untouched), then FAL.
     sources = dict(image_url=image_url, reference_image_urls=reference_image_urls,
                    upscale=upscale if isinstance(upscale, bool) else None)
     controls = {name: args[name] for name in _CREATIVE_CONTROL_PARAMS if name in args}
-    raw = _dispatch_to_plugin_provider(prompt, aspect_ratio, controls=controls or None, **sources)
+    raw = _dispatch_to_plugin_provider(
+        prompt, aspect_ratio, controls=controls or None, mask_image_url=mask_image_url, **sources)
+    if raw is None and mask_supplied:
+        # A supplied mask that reached no plugin provider must not silently fall through to an
+        # unmasked edit (local patch B1): the managed Krea / Portal gateways and the in-tree FAL
+        # pipeline have no mask argument, so reject rather than run an unmasked request.
+        return _provider_error(
+            "mask_image_url was supplied but the active backend does not support masked editing. "
+            "Omit the mask for a full edit, or select a mask-capable image provider via "
+            "`hermes tools`.", "mask_unsupported")
     if raw is None:
         raw = _maybe_route_managed_model(prompt, aspect_ratio, controls=controls or None, **sources)
         if raw is not None:
             raw = _fall_back_to_fal(raw, prompt, aspect_ratio, sources)
     if raw is None:
         raw = image_generate_tool(prompt, aspect_ratio, **sources)
-    return _postprocess_image_generate_result(raw, task_id=task_id)
+    return _attach_input_provenance_warning(
+        _postprocess_image_generate_result(raw, task_id=task_id), provenance_warning)
 
 
 def _fall_back_to_fal(raw: str, prompt: str, aspect_ratio: str, sources: dict[str, Any]) -> str:
@@ -917,6 +1190,10 @@ def _active_image_capabilities() -> dict[str, Any]:
                     info["creative_controls"] = list(caps["creative_controls"])
                 if caps.get("source_image_role") == "style":
                     info["source_image_role"] = "style"
+                # Masked editing is opt-in and fail-closed (local patch): only KNOWN mask
+                # modes surface the mask_image_url schema arg. An undeclared or
+                # unrecognized mode advertises nothing.
+                info["mask_modes"] = _declared_mask_modes(caps)
                 return info
         except Exception:
             pass
@@ -999,6 +1276,28 @@ _UPSCALE_PARAM = {
 }
 
 
+_MASK_IMAGE_URL_PARAM = {
+    "type": "string",
+    "description": (
+        "Optional binary mask selecting a region to edit. White (>=128) pixels "
+        "are taken from the edited result; black pixels are preserved exactly "
+        "from the base image_url. Must match the base image's dimensions; "
+        "all-black and all-white masks are rejected. Applied as a local "
+        "post-composite — the backend model does NOT receive the mask, so the "
+        "prompt must name the object or region to change (\"replace the red "
+        "sign with a blue one\"); a prompt that only refers to \"the marked "
+        "region\" typically edits nothing. Local exactness means unmasked "
+        "pixels are byte-identical, but the model still has to be told what to "
+        "produce."
+    ),
+}
+
+# Mask modes this tool layer recognizes. A provider's declared mode must be in
+# this set or it is treated as "no mask support" (fail-closed): matching modes
+# are what the schema, dispatch validation and the handler all agree on.
+_KNOWN_MASK_MODES = frozenset({"post_composite"})
+
+
 def _build_dynamic_image_schema() -> dict[str, Any]:
     """Render description AND params from the active model's capabilities; args it cannot
     honor are NOT advertised (the handler still accepts them for replay compat)."""
@@ -1039,6 +1338,11 @@ def _build_dynamic_image_schema() -> dict[str, Any]:
                 "maxItems": max_refs,
                 "description": refs_desc,
             }
+        if _declared_mask_modes({"mask_modes": info.get("mask_modes")}):
+            # Only providers that declare a KNOWN mask mode get this arg (local patch). The
+            # advertised semantics are the honest local post-composite, not model-level
+            # inpainting.
+            properties["mask_image_url"] = _MASK_IMAGE_URL_PARAM
     else:
         lead = "Generate images from text with the configured model (it cannot edit images)."
         edit_clause = ""
