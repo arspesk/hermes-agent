@@ -157,7 +157,14 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
             from hermes_state_runtime import RuntimeStoreError
             category = {"notification_category": notification_category} if notification_category != "result" else {}
             if agent_note:
-                category[WAKE_AGENT_NOTE_KEY] = agent_note
+                # The FIFO admits only allowlisted metadata: the persisted row is the card the
+                # producer names, so it carries the human block; the note rides the model text only.
+                from gateway.response_filters import INTERNAL_NOTIFICATION_DISPLAY_KIND
+                from gateway.session_automation import _DISPLAY_TEXT_LIMIT
+                card = text if len(text) <= _DISPLAY_TEXT_LIMIT else text[:_DISPLAY_TEXT_LIMIT - 1] + "\u2026"
+                if card.strip():
+                    category["display_kind"] = INTERNAL_NOTIFICATION_DISPLAY_KIND
+                    category["display_text"] = card
             try:
                 if await admit_route_wake(runner, adapter, source, wake_turn_text(text, agent_note),
                                           "kanban-wake", category):
