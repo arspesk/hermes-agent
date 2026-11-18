@@ -624,6 +624,52 @@ def _neutralize_macos_keychain_creds(request, monkeypatch):
     return
 
 
+# The operator's REAL Claude Code credentials file, resolved from the
+# pre-test HOME at conftest import time.
+_REAL_CLAUDE_CODE_CREDENTIALS_FILE = Path(
+    os.path.realpath(os.path.expanduser("~/.claude/.credentials.json"))
+)
+
+
+@pytest.fixture(autouse=True)
+def _block_real_claude_code_credentials_file(monkeypatch):
+    """Never let a test read the operator's real ``~/.claude/.credentials.json``.
+
+    Companion to ``_neutralize_macos_keychain_creds``: that guard covers the
+    Keychain, but the file reader resolves ``Path.home()``, which the suite
+    does not sandbox, so any test that reached the real reader without
+    stubbing it (e.g. by patching only the ``agent.anthropic_adapter``
+    re-export) silently read the operator's live Claude Code login. Only the
+    real path is blocked: tests that point ``claude_code_credentials_path`` /
+    ``Path.home`` at a tmp dir still exercise the real reader.
+    """
+    try:
+        mod = importlib.import_module("agent.anthropic_credentials")
+    except Exception:
+        return None
+    real_reader = mod._read_claude_code_credentials_from_file
+
+    def _guarded_reader(*args, **kwargs):
+        try:
+            target = Path(os.path.realpath(mod.claude_code_credentials_path()))
+        except Exception:
+            return None
+        if target == _REAL_CLAUDE_CODE_CREDENTIALS_FILE:
+            return None
+        return real_reader(*args, **kwargs)
+
+    for _module_name in ("agent.anthropic_credentials", "agent.anthropic_adapter"):
+        try:
+            _target_mod = importlib.import_module(_module_name)
+        except Exception:
+            continue
+        monkeypatch.setattr(
+            _target_mod, "_read_claude_code_credentials_from_file", _guarded_reader,
+            raising=False,
+        )
+    return None
+
+
 # ── Kanban write guard (#69283) ─────────────────────────────────────────────
 # When hermetic isolation is bypassed (stale checkout, wrong rootdir, direct
 # invocation), kanban writes silently pollute the real ~/.hermes. This autouse
