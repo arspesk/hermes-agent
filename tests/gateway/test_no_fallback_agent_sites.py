@@ -70,7 +70,8 @@ class TestWorkerConstruct:
         from gateway.session_worker_construct import construct_inputs
 
         authority = SimpleNamespace(runner=_runner())
-        policy = SimpleNamespace(safe_mode=False, ignore_user_config=False)
+        policy = SimpleNamespace(safe_mode=False, ignore_user_config=False, follows_profile=False,
+                                 request_json='{}', effective=lambda _a: ({}, None))
         with patch("gateway.session_authorities.owner_scope", return_value=nullcontext()), \
              patch("gateway.session_worker_construct._ephemeral_prompt", return_value=None), \
              patch("gateway.session_worker_construct.session_prefill", return_value=None):

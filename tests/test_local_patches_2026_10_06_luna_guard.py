@@ -23,6 +23,7 @@ backstop fails the test if anything gets past them.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -393,6 +394,97 @@ class TestOneshot:
 
 
 # ---------------------------------------------------------------------------
+
+class TestPolicyPicksAndWorkers:
+    """A committed ``/model`` (or composer) pick on a policy session, and managed-worker children.
+
+    The pick lands in the policy's frozen config as ``session_pins.model`` (creation identity,
+    ``request_json``, is immutable), the same way ``/reasoning`` records its pin.
+    """
+
+    @staticmethod
+    def _policy(request, model, config_extra=None, follow=False):
+        from gateway.session_policy import LocalSessionPolicy
+
+        config = {"model": {"provider": "openai-codex"}, **(config_extra or {})}
+        return LocalSessionPolicy(
+            source="tui", platform="local", cwd="/tmp", model=model, toolsets=(),
+            config_json=json.dumps(config),
+            request_json=json.dumps({**request, **({"follow_profile_config": True} if follow else {})}),
+            terminal_json="{}",
+        )
+
+    @staticmethod
+    def _verdict(policy):
+        return TestOneshot._route(policy)
+
+    def test_committed_model_pick_is_explicit(self):
+        policy = self._policy({}, "gpt-6-luna", {"session_pins": {"model": True}})
+        assert self._verdict(policy) == ("explicit-selection", "gpt-6-luna")
+
+    def test_model_reset_gives_the_pick_back(self):
+        policy = self._policy({"model": "gpt-6-luna"}, "claude-opus-5-5", {"session_pins": {"model": False}})
+        assert self._verdict(policy) == ("corrected", CODEX_CHAIN_MODEL)
+
+    def test_unpicked_policy_with_a_restored_model_stays_unflagged(self):
+        # Rebuilt from a stored row (no request model, no pin): a reconstruction, not a choice.
+        policy = self._policy({}, "claude-opus-5-5")
+        assert self._verdict(policy) == ("corrected", CODEX_CHAIN_MODEL)
+
+    def test_following_session_keeps_the_pick_only_while_it_holds(self):
+        held = self._policy({"model": "gpt-6-luna"}, "gpt-6-luna",
+                            {"model": {"provider": "openai-codex", "selection_profile": ["a", "b"]}}, follow=True)
+        assert self._verdict(held) == ("explicit-selection", "gpt-6-luna")
+        superseded = self._policy({"model": "gpt-6-luna"}, "gpt-6-luna", follow=True)
+        assert self._verdict(superseded)[0] != "explicit-selection"
+
+    def test_commit_helper_records_and_clears_the_pin(self):
+        from gateway.session_policy import pin_model_pick, session_pinned
+
+        config = {"session_pins": {"reasoning": True}}
+        pin_model_pick(config, True)
+        assert session_pinned(config, "model", False) is True and config["session_pins"]["reasoning"] is True
+        pin_model_pick(config, False)
+        assert session_pinned(config, "model", True) is False
+
+    # --- managed worker (construct_v1) ---------------------------------------------------------
+
+    @staticmethod
+    def _frame(extra):
+        base = {"fallback_model": None, "ephemeral_system_prompt": None, "prefill_messages": None}
+        return {"policy": {"request_json": json.dumps({"construct_v1": {**base, **extra}})}}
+
+    def test_owner_sends_the_flag_in_construct_inputs(self):
+        from gateway.session_worker_construct import construct_inputs
+
+        authority = SimpleNamespace(runner=SimpleNamespace(), profile_id="p")
+        picked = self._policy({"model": "gpt-6-luna", "provider": "openai-codex"}, "gpt-6-luna")
+        plain = self._policy({"provider": "openai-codex"}, "claude-opus-5-5")
+        with patch("gateway.session_authorities.owner_scope", return_value=contextlib.nullcontext()), \
+             patch("gateway.session_worker_construct._ephemeral_prompt", return_value=None), \
+             patch("gateway.session_worker_construct.session_prefill", return_value=None):
+            assert construct_inputs(authority, picked, "c")["model_explicitly_selected"] is True
+            assert construct_inputs(authority, plain, "c")["model_explicitly_selected"] is False
+
+    def test_child_passes_the_flag_to_the_agent(self):
+        from gateway.session_worker_construct import construct_kwargs
+
+        assert construct_kwargs(self._frame({"model_explicitly_selected": True}))["model_explicitly_selected"] is True
+
+    def test_child_refuses_a_bad_flag_value(self):
+        from gateway.session_worker_construct import construct_kwargs
+
+        for bad in ("yes", 1, None):
+            with pytest.raises(ValueError, match="invalid_managed_worker_bootstrap"):
+                construct_kwargs(self._frame({"model_explicitly_selected": bad}))
+        with pytest.raises(ValueError, match="invalid_managed_worker_bootstrap"):
+            construct_kwargs(self._frame({"surprise": True}))
+
+    def test_older_owner_frame_without_the_flag_still_constructs(self):
+        from gateway.session_worker_construct import construct_kwargs
+
+        assert "model_explicitly_selected" not in construct_kwargs(self._frame({}))
+
 
 # ---------------------------------------------------------------------------
 # 4. delegate_task children (real AIAgent construction, real guard).

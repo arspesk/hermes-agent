@@ -9,14 +9,19 @@ import json
 from pathlib import Path
 
 KEYS = frozenset({'fallback_model', 'ephemeral_system_prompt', 'prefill_messages'})
+# Sent by an owner that knows the session's model is the caller's own pick; an older owner omits it.
+OPTIONAL_KEYS = frozenset({'model_explicitly_selected'})
 
 
 def construct_inputs(authority, policy, chat_id, source=None):
     """Owner side, per turn (off the owner loop: config reads). *source* is the session's own, so
     ``channel_overrides`` come from the profile serving it, as for the in-process turn."""
     from gateway.session_authorities import owner_scope
+    from gateway.session_policy import explicit_model_selection
     with owner_scope(authority):
-        return {'fallback_model': _fallback_chain(authority, policy, source),
+        frozen, _model = policy.effective(authority)
+        return {'model_explicitly_selected': explicit_model_selection(policy, frozen),
+                'fallback_model': _fallback_chain(authority, policy, source),
                 'ephemeral_system_prompt': _ephemeral_prompt(authority, policy, chat_id, source),
                 'prefill_messages': session_prefill(authority, policy, chat_id)}
 
@@ -141,9 +146,10 @@ def construct_kwargs(frame):
     inputs = json.loads(frame['policy'].get('request_json') or '{}').get('construct_v1')
     if inputs is None:
         return {}
-    if (not isinstance(inputs, dict) or set(inputs) != KEYS
+    if (not isinstance(inputs, dict) or not KEYS <= set(inputs) <= KEYS | OPTIONAL_KEYS
             or not _dict_list(inputs['fallback_model']) or not _dict_list(inputs['prefill_messages'])
-            or not isinstance(inputs['ephemeral_system_prompt'], (str, type(None)))):
+            or not isinstance(inputs['ephemeral_system_prompt'], (str, type(None)))
+            or not isinstance(inputs.get('model_explicitly_selected', False), bool)):
         raise ValueError('invalid_managed_worker_bootstrap')
     return dict(inputs)
 
@@ -211,7 +217,8 @@ def worker_route(policy, construct):
         frozen = {**frozen, 'fallback_providers': construct['fallback_model'] or [], 'fallback_model': None}
     runtime, fallback_entry = route_runtime(policy, frozen, model, construct['api_key'])
     if fallback_entry is not None:
-        return {}
+        # A chain-picked pair is never the caller's choice, whatever the owner sent for the primary.
+        return {'model_explicitly_selected': False} if 'model_explicitly_selected' in construct else {}
     api_mode = runtime.get('api_mode')
     # A built-in provider's chat_completions is the resolver's default unless model.api_mode set it: None
     # leaves the agent's model-aware upgrade (GPT-5 on OpenRouter to Responses). A custom route's mode

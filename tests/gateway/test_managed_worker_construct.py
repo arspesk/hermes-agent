@@ -224,15 +224,17 @@ def test_construct_inputs_follow_the_session_mode(tmp_path, monkeypatch):
     config_only = _bypass_policy({**launch, 'ignore_user_config': True}, private_secrets={})
     safe = _bypass_policy({**launch, 'safe_mode': True}, private_secrets={})
     assert construct_inputs(authority, ordinary, 'c') == {
-        'fallback_model': chain, 'ephemeral_system_prompt': 'SYS', 'prefill_messages': None}
+        'fallback_model': chain, 'ephemeral_system_prompt': 'SYS', 'prefill_messages': None,
+        'model_explicitly_selected': True}  # the launch's own -m
     assert profile_reads == ['fallback', 'prompt']
     empty = {'fallback_model': None, 'ephemeral_system_prompt': None, 'prefill_messages': None}
-    assert construct_inputs(authority, config_only, 'c') == empty
-    assert construct_inputs(authority, safe, 'c') == empty and profile_reads == ['fallback', 'prompt']
+    picked = {**empty, 'model_explicitly_selected': True}
+    assert construct_inputs(authority, config_only, 'c') == picked
+    assert construct_inputs(authority, safe, 'c') == picked and profile_reads == ['fallback', 'prompt']
     frame = {'policy': {'request_json': json.dumps({'construct_v1': construct_inputs(authority, ordinary, 'c')})}}
     assert construct_kwargs(frame)['fallback_model'] == chain
     assert construct_kwargs({'policy': {'request_json': '{}'}}) == {}
     for bad in ({**empty, 'fallback_model': 'x'}, {**empty, 'extra': 1}, {**empty, 'ephemeral_system_prompt': 1},
-                {**empty, 'prefill_messages': ['x']}, []):
+                {**empty, 'prefill_messages': ['x']}, {**empty, 'model_explicitly_selected': 'yes'}, []):
         with pytest.raises(ValueError):
             construct_kwargs({'policy': {'request_json': json.dumps({'construct_v1': bad})}})

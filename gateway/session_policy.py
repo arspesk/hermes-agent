@@ -56,6 +56,23 @@ def pin_reasoning_effort(config, effort, *, session=False):
         config[SESSION_PINS] = {**(config.get(SESSION_PINS) or {}), 'reasoning': True}
 
 
+def pin_model_pick(config, picked):
+    """Record a committed ``/model`` outcome in *config*: ``True`` for a deliberate pick, ``False`` for a
+    reset back to the profile default. The creation request is immutable, so this is how a later pick
+    (or its reset) reaches agent_init's (provider, model) guard as ``model_explicitly_selected``."""
+    config[SESSION_PINS] = {**(config.get(SESSION_PINS) or {}), 'model': bool(picked)}
+
+
+def explicit_model_selection(policy, frozen):
+    """Whether the session's model is the caller's own choice (``-m X`` at launch or a committed
+    ``/model`` / composer pick) rather than the profile default, a chain-picked pair or a pair restored
+    from a stored row. A following session only counts a pick that still holds against the profile."""
+    chosen = session_pinned(frozen, 'model', bool(str(json.loads(policy.request_json).get('model') or '').strip()))
+    if chosen and policy.follows_profile:
+        chosen = (frozen.get('model') or {}).get('selection_profile') is not None
+    return chosen
+
+
 def profile_config(authority):
     """The owning profile's current ``config.yaml`` (its present sections), read fresh."""
     from gateway.run import _load_gateway_config

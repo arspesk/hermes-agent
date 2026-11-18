@@ -48,7 +48,7 @@ def _resolve_policy_agent_runtime(runner, policy, *, fallback=True, record_notic
     so tests that bind the method onto bare namespaces still reach it. ``record_notice=False``
     leaves the runner's one-shot fallback notice alone (see ``_resolve_session_agent_runtime``)."""
     from gateway.run import _runtime_agent_kwargs
-    from gateway.session_policy import route_launch_key
+    from gateway.session_policy import explicit_model_selection, route_launch_key
     from gateway.session_worker_construct import route_runtime
     from gateway.session_authorities import active_authority
     authority = active_authority(runner)
@@ -72,7 +72,7 @@ def _resolve_policy_agent_runtime(runner, policy, *, fallback=True, record_notic
     # creation request and is the caller's choice; the profile's default is not. Only the former may bypass
     # agent_init's (provider, model) consistency guard. A chain-picked pair (above) never counts.
     kwargs = _runtime_agent_kwargs(runtime)
-    kwargs["model_explicitly_selected"] = bool(str(json.loads(policy.request_json).get('model') or '').strip())
+    kwargs["model_explicitly_selected"] = explicit_model_selection(policy, frozen)
     return model, kwargs
 
 
