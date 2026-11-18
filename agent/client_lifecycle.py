@@ -447,6 +447,9 @@ class ClientLifecycleMixin:
             return primary_client
         with self._openai_client_lock():
             request_kwargs = dict(self._client_kwargs)
+        from agent.pc_local_policy import request_headers
+        request_kwargs["default_headers"] = request_headers(
+            request_kwargs.get("base_url"), self.provider, request_kwargs.get("default_headers"))
         # No SDK retry loop: the outer loop owns retries/rotation/fallback, and SDK retries stretch a hung
         # request ~3x past our stale detector.
         request_kwargs["max_retries"] = 0
@@ -859,6 +862,34 @@ class ClientLifecycleMixin:
         current_key = str(self._anthropic_api_key or "")
         if not official_host and not (current_key.startswith("sk-ant-") or getattr(self, "_is_anthropic_oauth", False)):
             return False
+
+        # clawbro-local 2026-10-05: a pool-attached agent owns its credential
+        # via _swap_credential() (pool recovery / rotation). Re-resolving here
+        # picks "first pool entry with any token" and silently overwrote the
+        # entry recovery had just refreshed + swapped in, so every retry went
+        # out on a different (dead) token. Only re-sync from the pool entry
+        # this agent is actually leased to.
+        _pool = getattr(self, "_credential_pool", None)
+        _entry_id = getattr(self, "_credential_pool_entry_id", None)
+        if _pool is not None and _entry_id:
+            try:
+                _leased = next(
+                    (e for e in _pool.entries() if getattr(e, "id", None) == _entry_id),
+                    None,
+                )
+            except Exception:
+                _leased = None
+            if _leased is not None:
+                _tok = (
+                    getattr(_leased, "runtime_api_key", None)
+                    or getattr(_leased, "access_token", "")
+                    or ""
+                ).strip()
+                if not _tok or _tok == self._anthropic_api_key:
+                    return False
+                self._swap_credential(_leased)
+                return True
+
         try:
             from agent.anthropic_credentials import resolve_anthropic_token
             new_token = resolve_anthropic_token(model=self.model)
@@ -928,6 +959,13 @@ class ClientLifecycleMixin:
                 apply_custom_provider_extra_headers_to_client_kwargs(self._client_kwargs, base_url)
             except Exception:
                 logger.debug("custom-provider extra_headers skipped", exc_info=True)
+
+        from agent.pc_local_policy import request_headers
+        _pc_headers = request_headers(
+            base_url, getattr(self, "provider", None), self._client_kwargs.get("default_headers"))
+        # Keep upstream's "no headers = key absent" contract (a swap off chatgpt.com pops the key).
+        if _pc_headers or "default_headers" in self._client_kwargs:
+            self._client_kwargs["default_headers"] = _pc_headers
 
     def _apply_user_default_headers(self) -> None:
         """Merge config ``model.default_headers`` onto the OpenAI client (user wins; WAFs rejecting SDK headers).

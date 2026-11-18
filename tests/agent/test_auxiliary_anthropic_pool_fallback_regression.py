@@ -82,3 +82,81 @@ class TestAnthropicPoolExhaustedFallsBackToEnv:
 
         assert client is not None
         assert captured["base_url"] == "https://api.anthropic.com"
+
+
+class TestAnthropicUnavailableReasonIsNotAMissingCredential:
+    """local patch 2026-10-08 (clawbro-local): the aux resolver must name the
+    REAL blocker when its Anthropic credential exists but is unusable.
+
+    Observed 2026-10-08: the only Hermes-owned Anthropic credential was a
+    generation quota cooldown (`last_status=exhausted`, `last_error_code=429`,
+    reset Sat 2026-10-10 18:59 PDT). `resolve_provider_client("anthropic")`
+    logged "no Anthropic credentials found" anyway — a false claim of a broken
+    login. An auth-shaped string like that is what the gateway status filter
+    rewrites into "⚠️ Provider authentication failed. Check the configured
+    credentials", so a self-healing quota window surfaced as an alarming auth
+    failure. `anthropic_credential_unavailable_reason()` already existed for
+    this (sibling of the same-day account_usage / runtime_provider patches) but
+    the aux path never called it.
+
+    The invariant: report the reason when one is available, and keep the
+    original missing-credential wording when the helper returns None (nothing
+    stored at all) — a genuinely absent credential must still read as absent.
+    """
+
+    COOLDOWN_REASON = (
+        "rate-limited (HTTP 429) — in cooldown until Sat 2026-10-10 18:59 PDT. "
+        "The login is present; this is a quota window, not a missing credential."
+    )
+
+    def test_quota_cooldown_is_reported_not_missing_credential(self, caplog):
+        with patch(
+            "agent.auxiliary_client._try_anthropic", return_value=(None, None)
+        ), patch(
+            "agent.anthropic_credentials.anthropic_credential_unavailable_reason",
+            return_value=self.COOLDOWN_REASON,
+        ):
+            from agent.auxiliary_client import resolve_provider_client
+
+            client, model = resolve_provider_client("anthropic")
+
+        assert (client, model) == (None, None)
+        joined = "\n".join(r.getMessage() for r in caplog.records)
+        assert "no Anthropic credentials found" not in joined, (
+            "a quota-cooldown credential must not be reported as a MISSING one"
+        )
+        assert "anthropic credential unusable" in joined
+        assert "in cooldown until" in joined
+
+    def test_genuinely_absent_credential_keeps_original_wording(self, caplog):
+        """Helper returns None (nothing stored) → the old message stays truthful."""
+        with patch(
+            "agent.auxiliary_client._try_anthropic", return_value=(None, None)
+        ), patch(
+            "agent.anthropic_credentials.anthropic_credential_unavailable_reason",
+            return_value=None,
+        ):
+            from agent.auxiliary_client import resolve_provider_client
+
+            resolve_provider_client("anthropic")
+
+        joined = "\n".join(r.getMessage() for r in caplog.records)
+        assert "no Anthropic credentials found" in joined
+        assert "anthropic credential unusable" not in joined
+
+    def test_reason_helper_failure_never_breaks_resolution(self, caplog):
+        """A raising helper must degrade to the old warning, not propagate."""
+        with patch(
+            "agent.auxiliary_client._try_anthropic", return_value=(None, None)
+        ), patch(
+            "agent.anthropic_credentials.anthropic_credential_unavailable_reason",
+            side_effect=RuntimeError("pool unavailable"),
+        ):
+            from agent.auxiliary_client import resolve_provider_client
+
+            client, model = resolve_provider_client("anthropic")
+
+        assert (client, model) == (None, None)
+        assert "no Anthropic credentials found" in "\n".join(
+            r.getMessage() for r in caplog.records
+        )

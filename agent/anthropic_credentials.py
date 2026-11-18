@@ -3,10 +3,18 @@
 ``resolve_anthropic_token()`` order: ``ANTHROPIC_TOKEN`` / ``CLAUDE_CODE_OAUTH_TOKEN``,
 ``ANTHROPIC_API_KEY``, Hermes-owned OAuth grants in the ``auth.json`` credential
 pool, then ``~/.claude/.credentials.json`` / macOS Keychain as a borrowed fallback.
-``~/.hermes/.anthropic_oauth.json`` (Hermes PKCE) and
-the Claude Code file are *singletons*: ``credential_pool._seed_from_singletons()``
-re-reads them on every ``load_pool()``, so a failed write here is a failed refresh
+``~/.hermes/.anthropic_oauth.json`` (Hermes PKCE) is a refresh-committing
+*singleton*: ``credential_pool._seed_from_singletons()`` re-reads it on every
+``load_pool()``, so a failed write here is a failed refresh
 (``CredentialPersistError``), not a cache miss.
+
+clawbro-local: Claude Code's login is never refreshed or written by Hermes. It is
+borrowed READ-ONLY (only when ``auth.adopt_external_logins`` is true). Anthropic
+refresh tokens are single-use and Claude Code reads its Keychain copy on macOS, so
+a Hermes-side rotation left Claude Code holding a consumed token and logged it out.
+An expired borrowed token is simply unavailable; Claude Code refreshes it on its
+own schedule. (Upstream's #98334 refresh + Keychain mirror is deliberately not
+carried.)
 """
 
 import base64
@@ -17,7 +25,6 @@ import json
 import logging
 import os
 import platform
-import re
 import secrets
 import subprocess
 import threading
@@ -42,9 +49,9 @@ _OAUTH_TOKEN_URLS = [
 _OAUTH_TOKEN_USER_AGENT = "axios/1.7.9"
 _OAUTH_REDIRECT_URI = "https://console.anthropic.com/oauth/code/callback"
 _OAUTH_SCOPES = "org:create_api_key user:profile user:inference"
-# Claude Code's macOS Keychain entry (generic password). Hermes reads it
-# (_read_claude_code_credentials_from_keychain) and, since #98334, mirrors the
-# refresh write into it so the two stores stop diverging on a single-use rotation.
+# Claude Code's macOS Keychain entry (generic password). Hermes only ever READS it
+# (_read_claude_code_credentials_from_keychain). clawbro-local: upstream's #98334
+# Keychain mirror write is not carried — Hermes never writes Claude Code's stores.
 _CLAUDE_CODE_KEYCHAIN_SERVICE = "Claude Code-credentials"
 
 
@@ -135,9 +142,6 @@ def _commit_private_json(path: Path, payload: Any, what: str) -> None:
 # reached its store. Two scopes: process-local (OrderedDict) and a durable sidecar next to the shared singleton
 # file so OTHER processes fail closed too. Non-reversible digests; never cleared.
 _SPENT_ROTATION_LOCK = threading.Lock()
-# Fingerprints of Claude Code refresh tokens the endpoint rejected terminally: the WARNING fires once per token
-# per process and later attempts skip the POST (a re-login rotates the token, so a new one is tried normally).
-_DEAD_REFRESH_TOKEN_FINGERPRINTS: set = set()
 _SPENT_ROTATION_FINGERPRINTS: OrderedDict[str, None] = OrderedDict()
 _SPENT_ROTATION_MAX_TRACKED = 64
 _SPENT_ROTATION_SIDECAR_COMMENT = (
@@ -224,9 +228,10 @@ def is_rotation_consumed_uncommitted(secret: Any, *, source_path: Optional[Path]
 
 # ── Claude Code credentials (Keychain / ~/.claude/.credentials.json) ──
 # Only singleton-backed pool sources have a cross-process authority boundary.
-_SINGLETON_SOURCE_PATHS = {
-    "claude_code": lambda: claude_code_credentials_path(), "hermes_pkce": lambda: _get_hermes_oauth_file()
-}
+# clawbro-local: ``claude_code`` deliberately maps to None — Hermes never rotates
+# Claude Code's tokens, so it has no rotation verdict to share, and must not create
+# sidecar files inside Claude Code's ``~/.claude`` directory.
+_SINGLETON_SOURCE_PATHS = {"hermes_pkce": lambda: _get_hermes_oauth_file()}
 
 
 def _claude_oauth_record(data: Any, source: str) -> Optional[dict[str, Any]]:
@@ -241,59 +246,10 @@ def _claude_oauth_record(data: Any, source: str) -> Optional[dict[str, Any]]:
     }
 
 
-_KEYCHAIN_ATTR = r'(?:0x(?P<hex>[0-9A-Fa-f]+)\b.*|"(?P<text>.*)")'
-
-
-def _decode_keychain_attr(match: Optional[re.Match[str]]) -> str:
-    """``security`` prints an attribute as ``"text"`` when it is plain printable ASCII and as
-    ``0x<HEX>  "<octal-escaped echo>"`` otherwise; the quoted form is NOT escaped (an embedded
-    ``"`` appears raw), so the text group must run to the last quote on the line."""
-    if match is None:
-        return ""
-    if match.group("hex"):
-        try:
-            return bytes.fromhex(match.group("hex")).decode("utf-8")
-        except ValueError:
-            return ""
-    return match.group("text") or ""
-
-
-def _find_claude_code_keychain_item() -> Optional[tuple[str, dict[str, Any]]]:
-    """``(account, payload)`` of the ``Claude Code-credentials`` login Keychain item, or None.
-
-    One ``find-generic-password -g`` call: attributes on stdout, ``password: …`` on stderr. The
-    account matters because ``add-generic-password -U`` matches on account AND service — writing
-    under another account would create a second item instead of updating the one Claude Code reads.
-    """
-    if platform.system() != "Darwin":
-        return None
-    try:
-        result = subprocess.run(
-            ["security", "find-generic-password", "-s", _CLAUDE_CODE_KEYCHAIN_SERVICE, "-g"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, stdin=subprocess.DEVNULL,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    account = _decode_keychain_attr(re.search(r'^\s*"acct"<blob>=' + _KEYCHAIN_ATTR + r"\s*$", result.stdout, re.MULTILINE))
-    raw = _decode_keychain_attr(re.search(r"^password: " + _KEYCHAIN_ATTR + r"\s*$", result.stderr, re.MULTILINE))
-    if not account or not raw:
-        return None
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        return None
-    return (account, payload) if isinstance(payload, dict) else None
-
-
 def _read_claude_code_keychain_payload() -> Optional[dict[str, Any]]:
     """Raw ``{"claudeAiOauth": {...}, ...}`` payload from the macOS Keychain, or None.
 
-    Returns the full entry (not the normalised credential record) so a refresh
-    write can merge the rotated token triple over the existing metadata
-    (``subscriptionType`` / ``rateLimitTier`` / ``scopes``) instead of clobbering it.
+    Read-only: Hermes never writes this item (clawbro-local).
     """
     if platform.system() != "Darwin":
         return None
@@ -320,22 +276,6 @@ def _read_claude_code_keychain_payload() -> Optional[dict[str, Any]]:
     return payload if isinstance(payload, dict) else None
 
 
-def _keychain_mirror_command(account: str, payload: dict[str, Any]) -> tuple[list[str], str]:
-    """``(argv, stdin)`` that updates the Claude Code Keychain item with ``payload``.
-
-    The command line goes to ``security -i`` on stdin, with the secret hex-encoded (``-X``):
-    a bare ``-w`` prompts twice on /dev/tty when a terminal exists (hangs the CLI) and, with
-    no terminal, reads only the first line and stores an EMPTY password when the confirmation
-    read hits EOF — either way the live token must never sit on argv.
-    """
-    def quoted(value: str) -> str:  # the ``security -i`` tokenizer: double quotes, backslash escapes
-        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8").hex()
-    line = f"add-generic-password -U -a {quoted(account)} -s {quoted(_CLAUDE_CODE_KEYCHAIN_SERVICE)} -X {encoded}\n"
-    return ["security", "-i"], line
-
-
 def _read_claude_code_credentials_from_keychain() -> Optional[dict[str, Any]]:
     """Read the "Claude Code-credentials" macOS Keychain entry (Claude Code >=2.1.114)."""
     payload = _read_claude_code_keychain_payload()
@@ -343,7 +283,8 @@ def _read_claude_code_credentials_from_keychain() -> Optional[dict[str, Any]]:
 
 
 def claude_code_credentials_path() -> Path:
-    """Claude Code's shared OAuth file; every profile reads/writes this same path. Honours ``CLAUDE_CONFIG_DIR``
+    """Claude Code's shared OAuth file, owned by Claude Code: Hermes only ever reads it (clawbro-local), never
+    writes it. Honours ``CLAUDE_CONFIG_DIR``
     like the Claude CLI itself (blank = unset, as in ``hermes_cli.foreign_sessions``). The supported opt-out of
     borrowing the login is ``auth.adopt_external_logins: false`` in config.yaml."""
     override = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
@@ -357,12 +298,11 @@ def _read_claude_code_credentials_from_file() -> Optional[dict[str, Any]]:
 
 
 def read_claude_code_credentials() -> Optional[dict[str, Any]]:
-    """Read refreshable Claude Code OAuth credentials (Keychain and/or file). When both exist: prefer the only
-    non-expired one (Claude Code 2.1.x refreshes one source but not the other), else the later ``expiresAt`` so a
-    refresh uses the freshest refreshToken. ~/.claude.json primaryApiKey is deliberately excluded.
+    """Read Claude Code OAuth credentials (Keychain and/or file), read-only. When both exist: prefer the only
+    non-expired one (Claude Code 2.1.x refreshes one source but not the other), else the later ``expiresAt``. ~/.claude.json primaryApiKey is deliberately excluded.
 
     This is the only reader of the borrowed login, so ``auth.adopt_external_logins: false`` is enforced here:
-    every resolver, pool seed/sync and 401 refresher then sees "no Claude Code login" and never touches the file."""
+    every resolver, pool seed/sync and 401 handler then sees "no Claude Code login" and never touches the file."""
     from agent.credential_sources import adopt_external_logins_enabled
     if not adopt_external_logins_enabled():
         return None
@@ -471,174 +411,62 @@ def refresh_anthropic_oauth_pure(refresh_token: str, *, use_json: bool = False) 
 
 
 def _refresh_oauth_token(creds: dict[str, Any]) -> Optional[str]:
-    """Refresh an expired Claude Code OAuth token, returning the new access token. Refresh tokens are single-use and
-    Claude Code refreshes on its own schedule, so we first re-read the live sources and adopt an already-rotated
-    token instead of racing it into ``invalid_grant``. Read, decision, POST and write-back share the pool's
-    path-keyed cross-process lock (else two profiles can spend one refresh token)."""
-    try:
-        from hermes_cli.auth import AUTH_LOCK_TIMEOUT_SECONDS, _auth_store_lock, env_float
-        refresh_timeout_seconds = env_float("HERMES_ANTHROPIC_REFRESH_TIMEOUT_SECONDS", 20)
-        lock_timeout_seconds = max(float(AUTH_LOCK_TIMEOUT_SECONDS), float(refresh_timeout_seconds) + 5.0)
-        cred_path = claude_code_credentials_path()
-        with _auth_store_lock(timeout_seconds=lock_timeout_seconds, target_path=cred_path):
-            # Adopt only a DIFFERENT token with a real future expiry (0/absent expiresAt = managed key/unknown).
-            current = read_claude_code_credentials() or {}
-            current_token = current.get("accessToken", "")
-            if (current_token and current_token != creds.get("accessToken", "")
-                    and (current.get("expiresAt", 0) or 0) > 0 and is_claude_code_token_valid(current)):
-                logger.debug("Adopted Claude Code's already-refreshed OAuth token")
-                return current_token
+    """Re-read Claude Code's login and return a token only if Claude Code
+    itself has already refreshed it. Never POSTs and never writes.
 
-            refresh_token = current.get("refreshToken", "") or creds.get("refreshToken", "")
-            if not refresh_token:
-                logger.debug("No refresh token available — cannot refresh")
-                return None
-            # Another process may have spent this token and lost the commit; its sidecar verdict is authoritative.
-            if is_rotation_consumed_uncommitted(refresh_token, source_path=cred_path):
-                logger.debug("Refresh token was already consumed by an uncommitted rotation "
-                             "- refusing to replay it; run 'hermes auth add anthropic'")
-                return None
-            fingerprint = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()[:32]
-            if fingerprint in _DEAD_REFRESH_TOKEN_FINGERPRINTS:
-                logger.debug("Claude Code refresh token was already rejected as terminally invalid - not replaying it")
-                return None
-            try:
-                refreshed = refresh_anthropic_oauth_pure(refresh_token, use_json=False)
-            except Exception as e:
-                if is_terminal_anthropic_refresh_error(e):
-                    _DEAD_REFRESH_TOKEN_FINGERPRINTS.add(fingerprint)
-                    logger.warning(
-                        "Claude Code OAuth refresh token is terminally invalid (%s); Hermes cannot use this "
-                        "login. Run 'hermes auth add anthropic' to give Hermes its own login.", e)
-                else:
-                    logger.debug("Failed to refresh Claude Code token: %s", e)
-                return None
-            # The POST spent ``refresh_token``; this write is the commit step. On failure, fail closed and
-            # mark the pre-rotation pair as spent.
-            try:
-                _write_claude_code_credentials(
-                    refreshed["access_token"], refreshed["refresh_token"], refreshed["expires_at_ms"],
-                    spent_refresh_token=refresh_token,
-                )
-            except Exception as e:
-                logger.error(
-                    "Anthropic OAuth refresh rotated the single-use token but could not "
-                    "commit it to %s (%s) — treating the refresh as failed; "
-                    "run 'hermes auth add anthropic' to give Hermes its own login",
-                    cred_path, e,
-                )
-                mark_rotation_consumed_uncommitted(
-                    refresh_token, creds.get("accessToken", ""), current.get("accessToken", ""),
-                    current.get("refreshToken", ""), source_path=cred_path,
-                )
-                return None
-            logger.debug("Successfully refreshed Claude Code OAuth token")
-            return refreshed["access_token"]
-    except Exception as e:
-        # Lock/read failures keep the resolver's fail-soft contract.
-        logger.debug("Failed to acquire Claude Code refresh lock: %s", e)
+    clawbro-local: Hermes used to refresh an expired borrowed Claude Code token
+    itself. That spent the single-use refresh token Claude Code shares with it
+    and wrote the rotated pair only to ``~/.claude/.credentials.json``, while
+    Claude Code on macOS reads the Keychain copy, which still held the spent
+    token. Claude Code's next refresh then failed and logged the user out.
+    Hermes now treats an expired borrowed token as unavailable; Claude Code is
+    the only process that rotates it. (Upstream v0.22 still POSTs here and
+    mirrors the write into the Keychain, #98334; that is deliberately not
+    carried.) The name is kept for caller compatibility
+    (``agent.auxiliary_client``).
+    """
+    current = read_claude_code_credentials()
+    if not current:
         return None
-
-
-def _write_claude_code_credentials(
-    access_token: str, refresh_token: str, expires_at_ms: int, *, scopes: Optional[list] = None,
-    spent_refresh_token: str = "",
-) -> None:
-    """Commit refreshed credentials to ~/.claude/.credentials.json; ``CredentialPersistError`` on any failure (a
-    corrupt existing file included). *scopes* (or the previously stored scopes) are persisted because Claude Code
-    >=2.1.81 gates on ``"user:inference"`` being present."""
-    cred_path = claude_code_credentials_path()
-    try:
-        existing = json.loads(cred_path.read_text(encoding="utf-8-sig")) if cred_path.exists() else {}
-    except (OSError, ValueError) as e:
-        logger.error("Failed to write refreshed credentials to %s: %s", cred_path, e)
-        raise CredentialPersistError(cred_path, e) from e
-    oauth_data: dict[str, Any] = {"accessToken": access_token, "refreshToken": refresh_token, "expiresAt": expires_at_ms}
-    if scopes is not None:
-        oauth_data["scopes"] = scopes
-    elif "claudeAiOauth" in existing and "scopes" in existing["claudeAiOauth"]:
-        oauth_data["scopes"] = existing["claudeAiOauth"]["scopes"]
-    existing["claudeAiOauth"] = oauth_data
-    _commit_private_json(cred_path, existing, "credentials")
-    _mirror_claude_code_credentials_to_keychain(
-        access_token, refresh_token, expires_at_ms, spent_refresh_token=spent_refresh_token)
-
-
-def _merge_keychain_credential_payload(
-    existing_payload: dict[str, Any], access_token: str, refresh_token: str, expires_at_ms: int
-) -> dict[str, Any]:
-    """Rotate the ``claudeAiOauth`` token triple over the existing Keychain payload,
-    preserving its metadata (``subscriptionType`` / ``rateLimitTier`` / ``scopes``).
-
-    Pure and host-agnostic so the merge semantics are unit-testable without a Keychain.
-    """
-    merged = dict(existing_payload)
-    oauth = dict(existing_payload.get("claudeAiOauth") or {})
-    oauth.update({"accessToken": access_token, "refreshToken": refresh_token, "expiresAt": expires_at_ms})
-    merged["claudeAiOauth"] = oauth
-    return merged
-
-
-def _mirror_claude_code_credentials_to_keychain(
-    access_token: str, refresh_token: str, expires_at_ms: int, *, spent_refresh_token: str
-) -> None:
-    """After a Hermes refresh, write the rotated pair into the Claude Code Keychain item too (#98334).
-
-    Claude Code on macOS reads the login Keychain first. Refresh tokens are single-use, so a refresh
-    that only updates the file leaves the Keychain holding a spent token and Claude Code logs itself
-    out. Only the item that held the pair we just spent is updated — a different pair there means a
-    different login (``CLAUDE_CONFIG_DIR``) or a rotation Claude Code already made, and clobbering it
-    would be the bug in the other direction. Best-effort: never raises, never creates an item.
-    """
-    if platform.system() != "Darwin":
-        return
-    try:
-        item = _find_claude_code_keychain_item()
-        if item is None:
-            return
-        account, existing = item
-        oauth = existing.get("claudeAiOauth")
-        if not isinstance(oauth, dict) or oauth.get("refreshToken") != spent_refresh_token:
-            logger.debug("Keychain mirror skipped: item does not hold the pair that was just rotated")
-            return
-        argv, line = _keychain_mirror_command(
-            account, _merge_keychain_credential_payload(existing, access_token, refresh_token, expires_at_ms))
-        result = subprocess.run(
-            argv, input=line, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
-            check=False,
-        )
-    except Exception as e:  # the file commit already succeeded; a Keychain hiccup must not fail the rotation
-        logger.debug("Keychain mirror skipped (%s)", e)
-        return
-    if result.returncode != 0:
-        logger.debug("Keychain mirror failed (rc=%s): %s", result.returncode, (result.stderr or "").strip()[:200])
+    current_token = current.get("accessToken", "")
+    if (
+        current_token
+        and current_token != (creds or {}).get("accessToken", "")
+        and (current.get("expiresAt", 0) or 0) > 0
+        and is_claude_code_token_valid(current)
+    ):
+        logger.debug("Adopted Claude Code's already-refreshed OAuth token (read-only)")
+        return current_token
+    return None
 
 
 # ── Resolution ──
 
 
 def _resolve_claude_code_token_from_credentials(creds: Optional[dict[str, Any]] = None) -> Optional[str]:
-    """Resolve a token from Claude Code credential files, refreshing if needed."""
+    """Borrow a valid Claude Code token, read-only. Expired means unavailable (clawbro-local)."""
     creds = creds or read_claude_code_credentials()
     if not creds:
         return None
-    if is_rotation_consumed_uncommitted(creds.get("accessToken", ""), source_path=claude_code_credentials_path()):
-        # The file still holds the spent pre-rotation copy of a failed commit.
+    # Process-local verdict only: ``claude_code`` has no sidecar (see _SINGLETON_SOURCE_PATHS). A
+    # Hermes-owned row holding this same pair was rotated without a durable commit in this process.
+    if is_rotation_consumed_uncommitted(creds.get("accessToken", "")):
         logger.debug("Claude Code credentials hold a rotated-but-uncommitted token - refusing")
         return None
     if is_claude_code_token_valid(creds):
-        logger.debug("Using Claude Code credentials (auto-detected)")
+        logger.debug("Using Claude Code credentials (borrowed, read-only)")
         return creds["accessToken"]
-    logger.debug("Claude Code credentials expired — attempting refresh")
-    refreshed = _refresh_oauth_token(creds)
-    if not refreshed:
-        logger.debug("Token refresh failed — run 'hermes auth add anthropic' to give Hermes its own login")
-    return refreshed or None
+    logger.debug(
+        "Claude Code credentials expired — treating as unavailable "
+        "(Hermes never refreshes Claude Code's login)"
+    )
+    return None
 
 
 def _prefer_refreshable_claude_code_token(env_token: str, creds: Optional[dict[str, Any]]) -> Optional[str]:
     """Prefer refreshable Claude Code creds over a static env OAuth token: Hermes historically persisted setup tokens
-    into ANTHROPIC_TOKEN, and that static token would otherwise win before the refreshable file is inspected."""
+    into ANTHROPIC_TOKEN, and that static token would otherwise win before the refreshable file is inspected.
+    clawbro-local: the Claude Code token is used read-only, so an expired one never wins here."""
     if not (env_token and _is_oauth_token(env_token) and isinstance(creds, dict) and creds.get("refreshToken")):
         return None
     resolved = _resolve_claude_code_token_from_credentials(creds)
@@ -648,23 +476,55 @@ def _prefer_refreshable_claude_code_token(env_token: str, creds: Optional[dict[s
     return None
 
 
-def _resolve_anthropic_pool_token(*, skip_borrowed: bool = False) -> Optional[str]:
+def _resolve_anthropic_pool_token(*, skip_borrowed: bool = False, allow_refresh: bool = False) -> Optional[str]:
     """First available Anthropic OAuth token from credential_pool, read-only: enumerates with ``clear_expired=False,
     refresh=False`` (never ``select()``) so diagnostic call sites (account_usage, ``hermes models``) never mutate
-    auth.json or hit the network; refresh-on-expiry belongs to the API call path's pool recovery."""
+    auth.json or hit the network; refresh-on-expiry belongs to the API call path's pool recovery.
+
+    ``allow_refresh=True`` (generation/runtime callers only, clawbro-local) additionally permits one recovery
+    write: when the sole obstacle is a Hermes-owned row whose access token has expired, the row is refreshed
+    through the pool and its fresh token returned. Without this, an expired owned token dead-ends as "no
+    credentials" even after the quota cooldown clears. Borrowed ``claude_code`` rows are never refreshed on
+    either setting."""
     try:
         from agent.credential_pool import AUTH_TYPE_OAUTH, load_pool
-        entries, _pending = load_pool("anthropic")._available_entries(clear_expired=False, refresh=False)
+        pool = load_pool("anthropic")
+        entries, _pending = pool._available_entries(clear_expired=False, refresh=False)
     except Exception:
         logger.debug("Failed to read Anthropic credential_pool", exc_info=True)
         return None
+    # clawbro-local (2026-10-08): an entry skipped *only* because its access
+    # token expired is not a dead credential — it is a recoverable one. When
+    # the caller permits a write (the generation/runtime path), remember the
+    # first such Hermes-owned row so we can refresh it after the scan.
+    expired_owned = None
     for entry in entries:
-        if skip_borrowed and entry.source == "claude_code":
+        borrowed = getattr(entry, "source", None) == "claude_code"
+        if skip_borrowed and borrowed:
             continue
         # access_token may be an explicit null on a persisted entry; None.strip() would crash the resolver.
         token = (getattr(entry, "access_token", None) or "").strip()
         if getattr(entry, "auth_type", None) != AUTH_TYPE_OAUTH or not token:
             continue
+        # clawbro-local 2026-10-05: skip already-expired access tokens.
+        # Enumeration is read-only (refresh=False), so a stale higher-priority
+        # row (e.g. a login whose refresh token died days ago) used to win
+        # here on every request and shadow a healthy lower-priority entry —
+        # including one the pool-recovery path had just refreshed and swapped
+        # in, producing a 401 -> refresh -> 401 loop that tripped fallback.
+        _exp_ms = getattr(entry, "expires_at_ms", None)
+        if _exp_ms is not None:
+            try:
+                if int(_exp_ms) <= int(time.time() * 1000):
+                    logger.debug(
+                        "Skipping Anthropic pool entry %s: access token expired",
+                        getattr(entry, "id", "?"),
+                    )
+                    if expired_owned is None and not borrowed and getattr(entry, "refresh_token", None):
+                        expired_owned = entry
+                    continue
+            except (TypeError, ValueError):
+                pass
         # load_pool() re-seeds rows from the singleton files, so a spent-but-uncommitted rotation
         # (possibly from another process) looks healthy here.
         entry_source_path = spent_rotation_source_path(getattr(entry, "source", None))
@@ -675,7 +535,94 @@ def _resolve_anthropic_pool_token(*, skip_borrowed: bool = False) -> Optional[st
             logger.debug("Skipping Anthropic pool entry %s: rotated-but-uncommitted credential", getattr(entry, "id", "?"))
             continue
         return token
+    # No usable token above. If the only obstacle on a Hermes-owned row was an
+    # expired access token, refresh it through the pool (single-use rotation
+    # lock, durable write) and hand back the fresh token. Borrowed
+    # ``claude_code`` rows are never chosen here — Hermes must never refresh
+    # Claude Code's login.
+    if allow_refresh and expired_owned is not None:
+        try:
+            refreshed = pool._refresh_entry(expired_owned, force=True)
+        except Exception:
+            logger.debug("Anthropic pool token refresh failed during resolve", exc_info=True)
+            refreshed = None
+        fresh = (getattr(refreshed, "access_token", None) or "").strip()
+        if fresh:
+            return fresh
     return None
+
+
+def anthropic_credential_unavailable_reason() -> Optional[str]:
+    """Explain why no usable Hermes-owned Anthropic credential resolved.
+
+    clawbro-local. Read-only — never refreshes, never writes. Returns ``None`` when nothing is
+    stored at all, so the caller's "No Anthropic credentials found" message
+    stays truthful in that case. Otherwise it names the real blocker
+    (rate-limit cooldown with its reset time, an exhausted/dead row, or an
+    expired token) so a capped credential is never reported as a missing login.
+    """
+    try:
+        from agent.credential_pool import AUTH_TYPE_OAUTH, load_pool
+
+        pool = load_pool("anthropic")
+    except Exception:
+        logger.debug("Failed to load Anthropic credential pool", exc_info=True)
+        return None
+
+    rows = [
+        e
+        for e in list(getattr(pool, "_entries", None) or [])
+        if getattr(e, "auth_type", None) in (AUTH_TYPE_OAUTH, "api_key")
+    ]
+    if not rows:
+        return None
+
+    owned = [e for e in rows if getattr(e, "source", None) != "claude_code"] or rows
+    entry = owned[0]
+    status = str(getattr(entry, "last_status", "") or "").lower()
+    reason = str(getattr(entry, "last_error_reason", "") or "")
+    code = getattr(entry, "last_error_code", None)
+    reset_at = getattr(entry, "last_error_reset_at", None)
+
+    if status == "dead":
+        return (
+            "the stored credential is dead"
+            + (f" ({reason})" if reason else "")
+            + " — re-authenticate to recover."
+        )
+    if status == "exhausted":
+        when = _format_reset_hint(reset_at)
+        if code == 429 or "rate" in reason.lower() or "quota" in reason.lower():
+            return (
+                "rate-limited (HTTP 429)" + (f" — in cooldown until {when}" if when else " — in cooldown")
+                + ". The login is present; this is a quota window, not a missing credential."
+            )
+        if "claude code" in reason.lower() or "external" in reason.lower():
+            return "Claude Code's borrowed login is expired; Hermes does not refresh it."
+        return (
+            "the stored credential is unavailable"
+            + (f" ({reason or code})" if (reason or code) else "")
+            + ". The login is present; the provider is refusing requests."
+        )
+    return None
+
+
+def _format_reset_hint(value: Any) -> str:
+    """Render a cooldown reset timestamp for a human-readable reason string."""
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if ts <= 0:
+        return ""
+    try:
+        from datetime import UTC, datetime
+
+        return datetime.fromtimestamp(ts, tz=UTC).astimezone().strftime(
+            "%a %Y-%m-%d %H:%M %Z"
+        )
+    except Exception:
+        return ""
 
 
 def _available_anthropic_token(token: Optional[str], model: Optional[str]) -> Optional[str]:
@@ -697,11 +644,13 @@ def _available_anthropic_token(token: Optional[str], model: Optional[str]) -> Op
     return token
 
 
-def resolve_anthropic_token(*, model: Optional[str] = None) -> Optional[str]:
+def resolve_anthropic_token(*, model: Optional[str] = None, allow_refresh: bool = False) -> Optional[str]:
     """Resolve an Anthropic token from all sources in priority order (see module docstring).
 
     With *model*, a token the credential pool has benched for that model resolves to ``None``
-    instead of being handed straight back to the caller that just saw it rate-limited."""
+    instead of being handed straight back to the caller that just saw it rate-limited.
+    ``allow_refresh`` (clawbro-local, runtime callers) lets an expired Hermes-owned pool row be
+    refreshed; the borrowed Claude Code login is used read-only and never refreshed."""
     _read_creds = functools.cache(read_claude_code_credentials)  # read the file at most once per resolve
     token = _first_env("ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
     if token:
@@ -711,9 +660,11 @@ def resolve_anthropic_token(*, model: Optional[str] = None) -> Optional[str]:
     api_key = _first_env("ANTHROPIC_API_KEY")  # an explicit API key must not be shadowed by discovered OAuth creds
     if api_key:
         return _available_anthropic_token(api_key, model)
-    # The pool's claude_code row mirrors the same externally owned refresh grant.
+    # The pool's claude_code row mirrors the same externally owned refresh grant; Hermes's own
+    # login must win over a borrowed one, which is used read-only (never refreshed here).
     return _available_anthropic_token(
-        _resolve_anthropic_pool_token(skip_borrowed=True) or _resolve_claude_code_token_from_credentials(_read_creds()),
+        _resolve_anthropic_pool_token(skip_borrowed=True, allow_refresh=allow_refresh)
+        or _resolve_claude_code_token_from_credentials(_read_creds()),
         model,
     )
 

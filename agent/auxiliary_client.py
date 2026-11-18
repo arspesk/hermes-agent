@@ -5470,6 +5470,35 @@ def _resolve_api_key_branch(req: _ResolveRequest, pconfig: Any, resolve_creds: C
     if provider == "anthropic":
         client, default_model = _try_anthropic(explicit_api_key=req.explicit_api_key,
                                                explicit_base_url=req.explicit_base_url, requested_model=req.model)
+        if client is None:
+            # local patch 2026-10-08 (clawbro-local): name the REAL blocker.
+            # A credential that exists but is in a generation quota cooldown
+            # (429), exhausted, dead, or expired used to be reported here as
+            # "no Anthropic credentials found" — a false claim that reads as
+            # a broken login. Both /quota and the gateway then echoed it, and
+            # the gateway status filter rewrites an auth-shaped string into
+            # "⚠️ Provider authentication failed. Check the configured
+            # credentials" — alarming, and wrong for a quota window that
+            # reopens on its own. anthropic_credential_unavailable_reason()
+            # is read-only and returns None when nothing is stored at all, so
+            # the original message stays truthful for a genuinely absent
+            # credential. Sibling of the same-day agent/account_usage.py +
+            # hermes_cli/runtime_provider.py honesty patches.
+            _unavailable = None
+            try:
+                from agent.anthropic_credentials import (
+                    anthropic_credential_unavailable_reason,
+                )
+
+                _unavailable = anthropic_credential_unavailable_reason()
+            except Exception:
+                _unavailable = None
+            if _unavailable:
+                logger.warning(
+                    "resolve_provider_client: anthropic credential unusable — %s",
+                    _unavailable,
+                )
+                return None, None
         return _route_or_warn(req, client, default_model,
                               "resolve_provider_client: anthropic requested but no Anthropic credentials found")
     creds = resolve_creds(provider)

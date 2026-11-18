@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -238,9 +239,15 @@ def _resolve_codex_usage_credentials(
         logger.debug("codex ▸ /usage runtime resolver returned no creds; trying pool", exc_info=True)
     # Tier 3: pool credentials have no account_id concept → header omitted.
     from agent.credential_pool import load_pool
-    entry = load_pool("openai-codex").select()
+    pool = load_pool("openai-codex")
+    entry = pool.select()
     if entry is None:
-        raise RuntimeError("No available openai-codex credential in credential pool")
+        # clawbro-local (2026-11-12): select() skips entries in cooldown (429 quota). A read-only usage
+        # probe can still use them; otherwise a capped-but-logged-in account reads as a missing credential.
+        entries = list(getattr(pool, "_entries", None) or [])
+        entry = next((e for e in entries if (getattr(e, "runtime_api_key", None) or "").strip()), None)
+        if entry is None:
+            raise RuntimeError("No openai-codex credential in pool (not logged in)")
     # Pool rows keep the canonical URL; a gateway key must go to its route host, not chatgpt.com (#121486).
     return entry.runtime_api_key, _codex_pool_route_base_url(entry.runtime_base_url or base_url), None
 
@@ -498,6 +505,82 @@ def redeem_codex_reset_credit(
     return _codex_reset_outcome(body, available)
 
 
+def _readonly_anthropic_usage_token() -> str:
+    """Return a cooldown-ignoring Anthropic OAuth token for the usage probe.
+
+    clawbro-local (2026-10-08): ``resolve_anthropic_token()`` resolves through
+    the credential pool's *available* entries, which deliberately excludes any
+    credential in cooldown (rate-limited / quota-exhausted). That filter is
+    right for generation but wrong for a read-only diagnostic — a merely
+    throttled credential can still answer ``/api/oauth/usage``. Without this
+    fallback the probe reports "no credential configured" for an account that
+    is simply capped, mislabelling a quota cap as a missing login (the #32790
+    bug class).
+
+    For the shared finturf-team row, renew through the pool's serialized owner
+    when needed, preserving generation cooldown. Other rows retain the legacy
+    read-only lookup. Refresh tokens are never passed to the caller.
+    """
+    try:
+        from agent.credential_pool import AUTH_TYPE_OAUTH, load_pool
+
+        pool = load_pool("anthropic")
+    except Exception:
+        logger.debug("Failed to load Anthropic credential pool for usage", exc_info=True)
+        return ""
+    # The configured shared account renews through the same locked pool path
+    # used by the Claude Code relay, independent of generation cooldown.
+    if any(getattr(entry, "label", None) == "finturf-team" for entry in getattr(pool, "_entries", []) or []):
+        from agent.shared_claude_auth import current_access_token
+        return current_access_token()
+    for entry in list(getattr(pool, "_entries", None) or []):
+        if getattr(entry, "auth_type", None) != AUTH_TYPE_OAUTH:
+            continue
+        token = (getattr(entry, "access_token", None) or "").strip()
+        if token:
+            return token
+    return ""
+
+
+def _readonly_anthropic_token_expiry_note() -> str:
+    """Read-only: flag a stored Claude access token that has already expired.
+
+    clawbro-local (2026-10-08 follow-up): a throttled usage read and an aged-out
+    access token can be true at once, and the 429 branch alone read as "retry
+    shortly" — which cannot restore numbers when the token is dead. Returns a
+    sentence to append to a failure reason, or ``""`` when the token is live.
+    Never refreshes and never writes auth.json.
+    """
+    try:
+        from agent.credential_pool import AUTH_TYPE_OAUTH, load_pool
+
+        pool = load_pool("anthropic")
+    except Exception:
+        return ""
+    now_ms = datetime.now(UTC).timestamp() * 1000
+    for entry in list(getattr(pool, "_entries", None) or []):
+        if getattr(entry, "auth_type", None) != AUTH_TYPE_OAUTH:
+            continue
+        if not (getattr(entry, "access_token", None) or "").strip():
+            continue
+        expires_raw = getattr(entry, "expires_at_ms", None)
+        if not expires_raw:
+            return ""
+        try:
+            expires_ms = int(expires_raw)
+        except (TypeError, ValueError):
+            return ""
+        if expires_ms <= now_ms:
+            when = datetime.fromtimestamp(expires_ms / 1000.0, tz=UTC).astimezone()
+            return (
+                " Note: the stored access token expired at "
+                f"{when.strftime('%a %Y-%m-%d %H:%M %Z')}, so retrying alone will not "
+                "restore numbers — the token needs refreshing."
+            )
+        return ""
+    return ""
+
+
 def _fetch_anthropic_account_usage(
     base_url: Optional[str] = None, api_key: Optional[str] = None
 ) -> Optional[AccountUsageSnapshot]:
@@ -508,18 +591,59 @@ def _fetch_anthropic_account_usage(
     explicit = str(api_key or "").strip()
     token = explicit or (resolve_anthropic_token() or "").strip()
     if not token:
+        # clawbro-local: a credential in cooldown is still valid for a
+        # read-only usage read; don't report it as "not configured".
+        try:
+            token = _readonly_anthropic_usage_token()
+        except RuntimeError as exc:
+            return AccountUsageSnapshot(
+                provider="anthropic", source="oauth_usage_api", fetched_at=_utc_now(),
+                unavailable_reason=str(exc),
+            )
+    if not token:
         return None
     if not _is_oauth_token(token):
         return _snapshot("anthropic", "oauth_usage_api", [], [],
                          unavailable_reason="Anthropic account limits are only available for OAuth-backed Claude accounts.")
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Content-Type": "application/json",
                "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-code/2.1.0"}
-    payload = _get_json("https://api.anthropic.com/api/oauth/usage", headers, timeout=15.0)
-    windows = _usage_windows(
-        payload, (("five_hour", "Current session"), ("seven_day", "Current week"), ("seven_day_opus", "Opus week"),
-                  ("seven_day_sonnet", "Sonnet week")), "utilization", "resets_at", fraction=True,
-        model_scoped={"seven_day_opus", "seven_day_sonnet"},
-    )
+    try:
+        payload = _get_json("https://api.anthropic.com/api/oauth/usage", headers, timeout=15.0)
+    except httpx.HTTPStatusError as exc:
+        # clawbro-local (2026-10-08): report the real failure instead of letting an
+        # exception bubble out of this function. A raise here is swallowed by
+        # ``fetch_account_usage`` and surfaces as ``RuntimeError("no credential
+        # configured")`` from quota_check.py — a rate-limited or expired credential
+        # then reads as a missing login, which is exactly the #32790 bug class.
+        status = int(getattr(exc.response, "status_code", 0) or 0)
+        if status == 401:
+            return _snapshot("anthropic", "oauth_usage_api", [], [], unavailable_reason=(
+                "OAuth access token expired — the stored Claude credential needs "
+                "refreshing or re-authentication (the login itself is present)."))
+        if status == 429:
+            return _snapshot("anthropic", "oauth_usage_api", [], [], unavailable_reason=(
+                "usage endpoint throttled (HTTP 429) — retry shortly; this is a "
+                "rate limit on the usage check, not a missing credential."
+                + _readonly_anthropic_token_expiry_note()))
+        return _snapshot("anthropic", "oauth_usage_api", [], [],
+                         unavailable_reason=f"usage endpoint failed (HTTP {status}).")
+    except httpx.RequestError as exc:
+        # clawbro-local (2026-10-20): timeouts / TLS handshake / connect errors are
+        # transport failures, not a missing login. Uncaught, they were swallowed by
+        # ``fetch_account_usage`` -> None -> quota_check's "no credential configured".
+        return _snapshot("anthropic", "oauth_usage_api", [], [], unavailable_reason=(
+            f"usage endpoint unreachable ({type(exc).__name__}) — transient network "
+            "failure, not a missing credential; retry shortly."))
+    # clawbro-local: anthropic utilization is already a percent (0-100); the old <=1 → ×100 heuristic read 1.0% as 100% "exhausted" and fired false P0s (2026-09-28).
+    # So fraction=False here (upstream passes fraction=True), clamped to 0-100.
+    windows = [
+        replace(w, used_percent=max(0.0, min(100.0, float(w.used_percent))))
+        for w in _usage_windows(
+            payload, (("five_hour", "Current session"), ("seven_day", "Current week"), ("seven_day_opus", "Opus week"),
+                      ("seven_day_sonnet", "Sonnet week")), "utilization", "resets_at", fraction=False,
+            model_scoped={"seven_day_opus", "seven_day_sonnet"},
+        )
+    ]
     details: list[str] = []
     extra = payload.get("extra_usage") or {}
     used_credits, monthly_limit = extra.get("used_credits"), extra.get("monthly_limit")

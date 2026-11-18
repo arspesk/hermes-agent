@@ -28,6 +28,19 @@ def _serving(entries: list, endpoint_url: Optional[str], as_called: AsCalled = N
 
 
 class CredentialPoolSelectionMixin:
+    def _prefer_owned_entries(self, available: list[PooledCredential]) -> list[PooledCredential]:
+        """Anthropic: use a borrowed Claude Code login only as a last resort.
+
+        Any available Hermes-owned (or explicit env) credential wins, whatever
+        the rotation strategy, so round-robin/random/least-used never put a
+        Hermes session on Claude Code's token while Hermes has its own.
+        """
+        from agent.credential_pool import CLAUDE_CODE_POOL_SOURCE
+        if self.provider != "anthropic":
+            return available
+        owned = [e for e in available if e.source != CLAUDE_CODE_POOL_SOURCE]
+        return owned or available
+
     def select(self, *, model: Optional[str] = None, endpoint_url: Optional[str] = None) -> Optional[PooledCredential]:
         entry, pending_refresh = self._select_under_lock(model=model, endpoint_url=endpoint_url)
         if pending_refresh:
@@ -56,6 +69,8 @@ class CredentialPoolSelectionMixin:
         """
         available, pending_refresh = self._available_entries(clear_expired=True, refresh=refresh, model=model)
         available = _serving(available, endpoint_url)
+        # clawbro-local: borrowed Claude Code login only as a last resort.
+        available = self._prefer_owned_entries(available)
         if not available:
             self._current_id = None
             self._log_no_available_entries()
@@ -96,7 +111,8 @@ class CredentialPoolSelectionMixin:
         or saving anything; ``commit`` records it once its key is actually used. Under ``random`` a later
         ``select`` may pick another entry."""
         with self._lock:
-            available = _serving(self._available_entries(model=model)[0], endpoint_url, as_called)
+            available = self._prefer_owned_entries(
+                _serving(self._available_entries(model=model)[0], endpoint_url, as_called))
             return self._strategy_pick(available) if available else None
 
     def commit(self, credential_id: str, *, model: Optional[str] = None, endpoint_url: Optional[str] = None,
@@ -104,7 +120,8 @@ class CredentialPoolSelectionMixin:
         """Record a ``choose`` result as used: its request count and the round-robin order move the way
         ``select`` moves them. None when the entry is no longer available."""
         with self._lock:
-            available = _serving(self._available_entries(clear_expired=True, model=model)[0], endpoint_url, as_called)
+            available = self._prefer_owned_entries(
+                _serving(self._available_entries(clear_expired=True, model=model)[0], endpoint_url, as_called))
             entry = next((e for e in available if e.id == credential_id), None)
             if entry is None:
                 return None
@@ -119,5 +136,5 @@ class CredentialPoolSelectionMixin:
                 endpoint_url is None or credential_pool_entry_serves_endpoint(current, endpoint_url)
             ):
                 return current
-            available = _serving(self._available_entries(model=model)[0], endpoint_url)
+            available = self._prefer_owned_entries(_serving(self._available_entries(model=model)[0], endpoint_url))
             return next((e for e in available if current and e.id == current.id), next(iter(available), None))

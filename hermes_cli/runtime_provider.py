@@ -411,7 +411,9 @@ def _anthropic_cfg_base_url(model_cfg: dict[str, Any]) -> str:
 
 def _anthropic_token_or_raise(*, model: str | None = None) -> str:
     from agent.anthropic_credentials import resolve_anthropic_token
-    token = resolve_anthropic_token(model=model)
+    # clawbro-local: allow_refresh=True lets an expired Hermes-owned pool row
+    # (hermes_pkce) be refreshed at resolve time instead of being skipped.
+    token = resolve_anthropic_token(model=model, allow_refresh=True)
     if not token:
         # A key the pool benched for *this* model is not a missing credential; telling the
         # user to re-authenticate would send them chasing a cooldown that lifts on its own.
@@ -419,6 +421,16 @@ def _anthropic_token_or_raise(*, model: str | None = None) -> str:
             raise AuthError(f"Anthropic credentials are rate-limited for {model}; "
                             "other Claude models remain available (see `hermes auth list`).",
                             provider="anthropic", code="model_rate_limited")
+        # clawbro-local: a configured-but-unusable credential (exhausted quota,
+        # dead grant) must not be reported as "no credentials found".
+        from agent.anthropic_credentials import anthropic_credential_unavailable_reason
+        reason = anthropic_credential_unavailable_reason()
+        if reason:
+            raise AuthError(
+                f"Anthropic credential unusable: {reason} "
+                "The credential is configured — check quota with "
+                "`~/.hermes/scripts/quota_check.py claude`."
+            )
         raise AuthError(_NO_ANTHROPIC_CREDENTIALS_MSG)
     return token
 

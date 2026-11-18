@@ -77,6 +77,56 @@ def test_explicit_reset_timestamp_overrides_default_429_ttl(tmp_path, monkeypatc
     assert pool.select() is None
 
 
+def test_codex_rotation_refuses_same_failed_entry_after_false_quota_restore(
+    tmp_path, monkeypatch,
+):
+    """A positive usage probe must not turn an inference 429 into a hot loop.
+
+    The usage endpoint can report windows below 100% while the selected model
+    still returns 429.  Selection used to clear the just-written cooldown and
+    return the same credential as a successful rotation, causing unbounded
+    retries of the same account.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setattr("hermes_cli.auth._import_codex_cli_tokens", lambda: None)
+    token = _jwt_with_claims({"sub": "same-account"})
+    _write_auth_store(
+        tmp_path,
+        {
+            "version": 1,
+            "credential_pool": {
+                "openai-codex": [
+                    {
+                        "id": "cred-loop",
+                        "label": "codex-loop",
+                        "auth_type": "oauth",
+                        "priority": 0,
+                        "source": "manual:device_code",
+                        "access_token": token,
+                    }
+                ]
+            },
+        },
+    )
+
+    from agent.credential_pool import load_pool, STATUS_EXHAUSTED
+
+    pool = load_pool("openai-codex")
+    monkeypatch.setattr(pool, "_codex_quota_restored_upstream", lambda _entry: True)
+
+    next_entry = pool.mark_exhausted_and_rotate(
+        status_code=429,
+        api_key_hint=token,
+        error_context={"reason": "usage_limit_reached"},
+        failure_reason="rate_limit",
+    )
+
+    assert next_entry is None
+    entry = pool.entries()[0]
+    assert entry.id == "cred-loop"
+    assert entry.last_status == STATUS_EXHAUSTED
+
+
 
 
 def test_billing_rotation_marks_all_entries_sharing_failed_key(tmp_path, monkeypatch):

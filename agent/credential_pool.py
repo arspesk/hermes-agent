@@ -103,6 +103,14 @@ _TERMINAL_AUTH_REASONS = frozenset({
 # _TERMINAL_AUTH_REASONS (upstream 401 reasons) and handled explicitly.
 CREDENTIAL_PERSIST_FAILED_REASON = "credential_persist_failed"
 
+# Pool source of a borrowed Claude Code login. Hermes reads it but never
+# refreshes it (Claude Code owns that single-use refresh-token family), and it
+# is only selected when no Hermes-owned Anthropic credential is available.
+CLAUDE_CODE_POOL_SOURCE = "claude_code"
+# Non-terminal reason recorded when a borrowed Claude Code login is expired or
+# rejected. The row recovers by itself once Claude Code refreshes its login.
+EXTERNAL_LOGIN_UNAVAILABLE_REASON = "external_login_unavailable"
+
 # DEAD ``manual:*`` entries are pruned after this quiet window — they have no
 # singleton to re-seed from and the user can re-add via ``hermes auth add``.
 # Singleton-seeded entries (device_code, claude_code) are NOT pruned because
@@ -413,6 +421,36 @@ def _singleton_predates_entry(state: Any, entry: PooledCredential) -> bool:
     if state_ts is None:
         return False
     return state_ts < entry_ts
+
+
+def _carry_over_quota_cooldown(
+    original: PooledCredential, updated: PooledCredential
+) -> PooledCredential:
+    """Keep an existing generation-quota cooldown across an auth-only change.
+
+    OAuth rotation repairs authentication; it does not reset a 429 quota window.
+    Both a successful rotation and a failed one used to overwrite the
+    exhaustion record — re-admitting a rate-limited credential to rotation
+    (failed refresh) or reporting a capped account as healthy (successful
+    refresh). Only a row that is *already* exhausted with a reset timestamp is
+    carried over; everything else is returned unchanged.
+    """
+    if original is None or updated is None:
+        return updated
+    if getattr(original, "last_status", None) != STATUS_EXHAUSTED:
+        return updated
+    reset_at = getattr(original, "last_error_reset_at", None)
+    if not reset_at:
+        return updated
+    return replace(
+        updated,
+        last_status=STATUS_EXHAUSTED,
+        last_status_at=getattr(original, "last_status_at", None),
+        last_error_code=getattr(original, "last_error_code", None),
+        last_error_reason=getattr(original, "last_error_reason", None),
+        last_error_message=getattr(original, "last_error_message", None),
+        last_error_reset_at=reset_at,
+    )
 
 
 def _exhausted_until(entry: PooledCredential, *, sole_credential: bool = False) -> Optional[float]:
@@ -1200,7 +1238,11 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
     # provider's token authority lives, clearing stale exhaustion state.
 
     def _sync_anthropic_entry_from_credentials_file(self, entry: PooledCredential) -> PooledCredential:
-        """Sync a claude_code entry from ~/.claude/.credentials.json if tokens differ."""
+        """Sync a claude_code pool entry from Claude Code's store if tokens differ.
+
+        Read-only toward Claude Code: Claude Code refreshes its own login and
+        this adopts the result into the pool row. Hermes never writes it back.
+        """
         if self.provider != "anthropic" or entry.source != "claude_code":
             return entry
         try:
@@ -1464,6 +1506,10 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
     # ---- refresh -----------------------------------------------------------
 
     def _refresh_entry(self, entry: PooledCredential, *, force: bool, failed_key: Optional[str] = None):
+        if self.provider == "anthropic" and entry.source == CLAUDE_CODE_POOL_SOURCE:
+            # Checked before the refresh-token guard: a borrowed login must
+            # never reach a POST, whatever shape its row is in.
+            return self._adopt_claude_code_login(entry, force=force)
         if entry.auth_type != AUTH_TYPE_OAUTH or not entry.refresh_token:
             if force:
                 self._mark_exhausted(entry, None)
@@ -1477,10 +1523,11 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         # Single-use refresh tokens: sync -> POST -> write-back must be atomic
         # across Hermes processes, or two processes adopt the same on-disk
         # token, both POST it, and the loser gets ``refresh_token_reused`` /
-        # ``invalid_grant`` (for Anthropic sources other than claude_code
-        # there was no recovery path at all). Serialize through the shared
-        # cross-process auth-store flock; a waiter's in-lock re-sync picks up
-        # the winner's rotated token and skips the POST.
+        # ``invalid_grant`` (for Hermes-owned Anthropic sources there was no
+        # recovery path at all). Serialize through the shared cross-process
+        # auth-store flock; a waiter's in-lock re-sync picks up the winner's
+        # rotated token and skips the POST. (Borrowed claude_code rows never
+        # get here; see above.)
         with _auth_store_lock(timeout_seconds=self._single_use_refresh_lock_timeout()):
             if self.provider == "openai-codex":
                 synced = self._sync_entry_from_auth_store(entry)
@@ -1488,37 +1535,48 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                     return synced
                 return self._refresh_entry_impl(synced, force=force)
             synced = self._sync_entry_from_pool_store(entry)
-            if self.provider == "anthropic" and synced.source == "claude_code":
-                # claude_code entries are NOT profile-owned: the refresh token
-                # lives in one shared ~/.claude/.credentials.json (or Keychain)
-                # every profile reads. The profile-scoped lock above only covers
-                # THIS profile's auth.json, so take the dedicated shared-file
-                # lock (inner, per the ordering invariant on ``_auth_store_lock``)
-                # and re-read that authoritative file before any
-                # adopt-and-return shortcut fires. The official ``claude`` CLI
-                # rotating out-of-band is handled by the sync-and-retry-once
-                # fallback in ``_recover_failed_refresh``.
-                with self._claude_code_credentials_lock():
-                    synced = self._sync_anthropic_entry_from_credentials_file(synced)
-                    if synced.refresh_token != entry.refresh_token:
-                        return synced
-                    return self._refresh_entry_impl(synced, force=force)
+            # clawbro-local: upstream's claude_code branch here (shared-file lock +
+            # re-read + refresh POST) is not carried: borrowed rows return via
+            # _adopt_claude_code_login() at the top of this method and never POST.
             if synced.access_token != entry.access_token or synced.refresh_token != entry.refresh_token:
                 return synced
             return self._refresh_entry_impl(synced, force=force)
 
-    def _claude_code_credentials_lock(self):
-        """Cross-process lock keyed to the shared claude_code credentials file.
+    def _adopt_claude_code_login(
+        self, entry: PooledCredential, *, force: bool
+    ) -> Optional[PooledCredential]:
+        """Stand-in for refreshing a borrowed Claude Code login. Never POSTs.
 
-        Unlike the per-profile ``_auth_store_lock()`` this serializes every
-        profile and process that might refresh a ``claude_code`` entry.
+        Claude Code owns this refresh-token family and rotates it itself.
+        Anthropic refresh tokens are single-use, so a Hermes-side refresh
+        spends the token Claude Code still holds (in the macOS Keychain) and
+        logs Claude Code out. Instead: re-read Claude Code's store and adopt
+        a token Claude Code has already refreshed. Otherwise mark the row
+        exhausted. ``_available_entries`` re-reads exhausted claude_code rows
+        on every selection, so the row comes back once Claude Code refreshes.
         """
-        from agent.anthropic_credentials import claude_code_credentials_path
-
-        return _auth_store_lock(
-            timeout_seconds=self._single_use_refresh_lock_timeout(),
-            target_path=claude_code_credentials_path(),
+        synced = self._sync_anthropic_entry_from_credentials_file(entry)
+        if not self._entry_needs_refresh(synced) and (
+            not force or synced.access_token != entry.access_token
+        ):
+            return synced
+        logger.debug(
+            "Pool entry %s: borrowed Claude Code login is expired or rejected; "
+            "marking unavailable (Hermes never refreshes Claude Code's login)",
+            entry.id,
         )
+        self._mark_exhausted(
+            synced,
+            None,
+            {
+                "reason": EXTERNAL_LOGIN_UNAVAILABLE_REASON,
+                "message": (
+                    "Claude Code's login is expired; Hermes does not refresh it. "
+                    "It is used again once Claude Code refreshes it."
+                ),
+            },
+        )
+        return None
 
     def _fail_closed_unpersisted_rotation(
         self,
@@ -1529,14 +1587,15 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
     ) -> None:
         """Quarantine an entry whose rotated pair never reached its store.
 
-        For ``claude_code`` / ``hermes_pkce`` the singleton file — not
-        auth.json — is authoritative: ``_seed_from_singletons()`` re-reads it
-        on every ``load_pool()``. When the refresh POST succeeded but the
-        singleton write failed, the replacement pair exists only in memory
-        while the consumed pair survives on disk and would be re-seeded over
-        any row we persisted; the next refresh would replay the spent token.
-        So never expose or persist the rotated pair; mark the entry terminally
-        so it surfaces as an explicit re-auth requirement.
+        For ``hermes_pkce`` the singleton file — not auth.json — is
+        authoritative: ``_seed_from_singletons()`` re-reads it on every
+        ``load_pool()``. When the refresh POST succeeded but the singleton
+        write failed, the replacement pair exists only in memory while the
+        consumed pair survives on disk and would be re-seeded over any row we
+        persisted; the next refresh would replay the spent token. So never
+        expose or persist the rotated pair; mark the entry terminally so it
+        surfaces as an explicit re-auth requirement. (clawbro-local: Hermes
+        never rotates borrowed ``claude_code`` rows, so they never get here.)
         """
         logger.error(
             "Anthropic %s refresh rotated the single-use token but could not commit it "
@@ -1582,26 +1641,22 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
     ) -> None:
         """Write a rotated Anthropic pair to its authoritative singleton, or fail closed.
 
-        claude_code -> ~/.claude/.credentials.json (so the fallback resolver
-        and other profiles see it). hermes_pkce -> ~/.hermes/.anthropic_oauth.json
-        (``_seed_from_singletons`` re-seeds it every load; a borrowed row commits
-        to the ROOT's file, never a new profile-local copy, #100339). Not
-        ``endswith``: manual:hermes_pkce is pool-owned and a singleton for it
-        would be a second authority for the same refresh-token family.
+        hermes_pkce -> ~/.hermes/.anthropic_oauth.json (``_seed_from_singletons``
+        re-seeds it every load; a borrowed row commits to the ROOT's file, never
+        a new profile-local copy, #100339). Not ``endswith``: manual:hermes_pkce
+        is pool-owned and a singleton for it would be a second authority for the
+        same refresh-token family. clawbro-local: there is no claude_code branch —
+        Hermes never refreshes or writes Claude Code's store
+        (``~/.claude/.credentials.json`` / Keychain); borrowed rows never reach
+        a refresh POST (see ``_adopt_claude_code_login``).
         """
-        if entry.source == "claude_code":
-            store = "~/.claude/.credentials.json"
-        elif entry.source == "hermes_pkce":
-            store = "~/.hermes/.anthropic_oauth.json"
-        else:
+        if entry.source != "hermes_pkce":
             return
+        store = "~/.hermes/.anthropic_oauth.json"
         try:
             from agent import anthropic_credentials as ac
             args = (refreshed["access_token"], refreshed["refresh_token"], refreshed["expires_at_ms"])
-            if entry.source == "claude_code":
-                ac._write_claude_code_credentials(*args, spent_refresh_token=entry.refresh_token or "")
-            else:
-                ac._write_hermes_oauth_credentials(*args, target=_singleton_target_for_entry(self, entry))
+            ac._write_hermes_oauth_credentials(*args, target=_singleton_target_for_entry(self, entry))
         except Exception as wexc:
             # Authoritative commit failed: do not mark, persist or return the
             # rotation as successful, and bypass the re-POST recovery path —
@@ -1657,6 +1712,10 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         # row so the failure path below recovers against the pair we POSTed.
         try:
             if self.provider == "anthropic":
+                if entry.source == CLAUDE_CODE_POOL_SOURCE:
+                    # Unreachable via _refresh_entry(); kept so no future
+                    # caller can POST Claude Code's single-use refresh token.
+                    return self._adopt_claude_code_login(entry, force=force)
                 updated = self._refresh_anthropic(entry)
             elif self.provider in _TOKENS_SINGLETON_PROVIDERS:
                 entry = self._sync_entry_from_auth_store(entry)
@@ -1688,12 +1747,19 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             logger.debug("Credential refresh failed for %s/%s: %s", self.provider, entry.id, exc)
             return self._recover_failed_refresh(entry, exc)
 
-        updated = replace(updated, **_MARK_OK)
-        self._replace_entry(entry, updated)
-        # Declare the cleared id: a borrowed row carries no access_token on disk, so
-        # the merge's token-change bypass cannot apply and a plain persist would copy
-        # the still-binding cooldown back over this success.
-        self._persist(status_cleared_ids=[updated.id])
+        # clawbro-local: OAuth rotation repairs authentication, not generation quota. This
+        # decision and persistence run inside the single-use auth-store lock;
+        # never briefly expose an exhausted row as eligible to another process.
+        if self.provider == "anthropic" and entry.last_status == STATUS_EXHAUSTED:
+            self._replace_entry(entry, updated)
+            self._persist()
+        else:
+            updated = replace(updated, **_MARK_OK)
+            self._replace_entry(entry, updated)
+            # Declare the cleared id: a borrowed row carries no access_token on disk, so
+            # the merge's token-change bypass cannot apply and a plain persist would copy
+            # the still-binding cooldown back over this success.
+            self._persist(status_cleared_ids=[updated.id])
         # Sync back so _seed_from_singletons() on the next load_pool() sees
         # fresh state instead of re-seeding consumed tokens.
         self._sync_device_code_entry_to_auth_store(updated)
@@ -1707,42 +1773,19 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         authority once more and adopt fresher tokens before giving up.
         """
         if self.provider == "anthropic":
-            if entry.source == "claude_code":
-                synced = self._sync_anthropic_entry_from_credentials_file(entry)
-                if synced.refresh_token != entry.refresh_token:
-                    logger.debug("Retrying refresh with synced token from credentials file")
-                    try:
-                        from agent.anthropic_credentials import refresh_anthropic_oauth_pure
-                        refreshed = refresh_anthropic_oauth_pure(
-                            synced.refresh_token, use_json=synced.source.endswith("hermes_pkce"),
-                        )
-                        # Commit to the authoritative singleton BEFORE marking or
-                        # persisting the pool row, or a failed write leaves an
-                        # "ok" row that the next load_pool() re-seeds over.
-                        self._commit_anthropic_rotation(synced, refreshed)
-                        return self._adopt(
-                            synced,
-                            access_token=refreshed["access_token"],
-                            refresh_token=refreshed["refresh_token"],
-                            expires_at_ms=refreshed["expires_at_ms"],
-                            last_status=STATUS_OK,
-                            last_status_at=None,
-                            last_error_code=None,
-                        )
-                    except _RefreshDone as done:
-                        return done.result
-                    except Exception as retry_exc:
-                        logger.debug("Retry refresh also failed: %s", retry_exc)
-                elif not self._entry_needs_refresh(synced):
-                    logger.debug("Credentials file has valid token, using without refresh")
-                    return synced
-            else:
-                # Backstop for pool-owned sources (hermes_pkce, manual:dashboard_pkce):
-                # the winner may have persisted between our pre-check and our POST.
-                synced = self._sync_entry_from_pool_store(entry)
-                if synced.refresh_token != entry.refresh_token:
-                    logger.debug("Anthropic OAuth refresh failed but pool store has newer tokens — adopting")
-                    return self._adopt(synced, **_MARK_OK)
+            # clawbro-local: upstream's claude_code retry-POST branch is not carried.
+            # Borrowed claude_code rows never reach a refresh POST (_refresh_entry
+            # routes them to _adopt_claude_code_login), so every row here is
+            # Hermes-owned. Backstop for pool-owned sources (hermes_pkce,
+            # manual:dashboard_pkce): the winner may have persisted between our
+            # pre-check and our POST.
+            synced = self._sync_entry_from_pool_store(entry)
+            if synced.refresh_token != entry.refresh_token:
+                logger.debug("Anthropic OAuth refresh failed but pool store has newer tokens — adopting")
+                # clawbro-local: adopting a peer's rotation repairs auth, not a 429
+                # quota window — keep an existing generation cooldown.
+                adopted = _carry_over_quota_cooldown(synced, replace(synced, **_MARK_OK))
+                return self._adopt(synced, **{field: getattr(adopted, field) for field in _MARK_OK})
             from agent.anthropic_credentials import is_terminal_anthropic_refresh_error
             if is_terminal_anthropic_refresh_error(exc):
                 # A dead grant is not "exhausted": benching it for a TTL replays the dead token every
@@ -1803,7 +1846,19 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             handled, result = recover_failed_plugin_refresh(self, entry, exc)
             if handled:
                 return result
-        self._mark_exhausted(entry, None)
+        marked = self._mark_exhausted(entry, None)
+        if self.provider == "anthropic":
+            # clawbro-local: a failed refresh must not silently release a real quota
+            # cooldown (that would re-admit a rate-limited credential to
+            # rotation on the next selection). ``_mark_exhausted`` cleared
+            # it, so write the preserved cooldown back with a FRESH
+            # ``last_status_at`` — otherwise ``_merge_disk_cooldown_state``
+            # treats this snapshot as stale and re-adopts the cleared row.
+            preserved = _carry_over_quota_cooldown(entry, marked)
+            if preserved is not marked:
+                preserved = replace(preserved, last_status_at=time.time())
+                self._replace_entry(marked, preserved)
+                self._persist()
         return None
 
     def _mark_dead_refresh_grant(self, entry: PooledCredential, exc: Exception) -> None:
@@ -2235,10 +2290,30 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                 # successful rotation without changing the credential, so the caller retries
                 # the same 429 forever (~2 req/s for hours). Mirror the single-entry guard on
                 # the unmatched-identity branch: surface the failure instead.
-                logger.warning(
-                    "credential pool: rotation returned the just-marked entry %s — "
-                    "treating as no-recovery so the failure surfaces", _label,
-                )
+                next_runtime_key = getattr(next_entry, "runtime_api_key", None)
+                if next_runtime_key == failed_runtime_key:
+                    # clawbro-local: an unchanged key means a false-positive quota
+                    # probe (e.g. Codex usage window < 100% right after the inference
+                    # 429) cleared the bench inside ``_select_unlocked``; restore the
+                    # exhausted state it just cleared so the next selection does not
+                    # re-admit it either.
+                    logger.warning(
+                        "credential pool: rotation selected the same failed %s "
+                        "entry %s with an unchanged key — refusing retry loop",
+                        self.provider,
+                        _label,
+                    )
+                    self._mark_exhausted(
+                        next_entry,
+                        status_code,
+                        error_context,
+                        failure_reason=failure_reason,
+                    )
+                else:
+                    logger.warning(
+                        "credential pool: rotation returned the just-marked entry %s — "
+                        "treating as no-recovery so the failure surfaces", _label,
+                    )
                 self._current_id = None
                 return None
             if next_entry:
