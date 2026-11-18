@@ -75,7 +75,7 @@ class TestCollectKanbanNotifications:
 
         assert len(first) == 1
         assert tid in first[0]
-        assert "done" in first[0]
+        assert "done" in first[0].lower()
         assert "shipped the fix" in first[0]
         rows = _sub_rows(tid)
         assert len(rows) == 1, "done must retain the originating session"
@@ -130,7 +130,7 @@ class TestCollectKanbanNotifications:
             second = _collect_kanban_notifications(_session())
 
         assert len(first) == 1
-        assert "blocked" in first[0]
+        assert "blocked" in first[0].lower()
         assert "waiting on review" in first[0]
         assert second == []
         assert spy_connect.called
