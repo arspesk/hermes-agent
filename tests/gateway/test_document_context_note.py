@@ -83,7 +83,9 @@ class TestBinaryDocumentNote:
         ],
     )
     def test_binary_note_guides_extraction(self, mtype):
-        note = _build_document_context_note("contract.pdf", "/cache/doc_contract.pdf", mtype)
+        note = _build_document_context_note(
+            "contract.pdf", "/cache/doc_contract.pdf", mtype, content_inlined=False
+        )
         # Records the path so the agent can open it.
         assert "/cache/doc_contract.pdf" in note
         # Tells the agent to read it by extracting the text...
@@ -109,3 +111,41 @@ async def test_unflagged_text_document_is_not_claimed_inlined():
     assert "included below" not in prepared
     assert "/cache/doc_items.csv" in prepared
     assert "read the cached file" in prepared.lower()
+
+
+class TestInlinedPdfNote:
+    def test_extracted_pdf_text_is_acknowledged(self):
+        note = _build_document_context_note(
+            "contract.pdf", "/cache/doc_contract.pdf", "application/pdf", content_inlined=True
+        )
+        assert "included below" in note
+        assert "/cache/doc_contract.pdf" in note
+        assert "not inlined" not in note
+        assert "extract" not in note.lower()
+
+    @pytest.mark.asyncio
+    async def test_inlined_pdf_event_preserves_text_and_cache_path(self):
+        runner = object.__new__(GatewayRunner)
+        runner.config = GatewayConfig(
+            platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="fake")}
+        )
+        runner.adapters = {}
+        runner._pending_native_image_paths_by_session = {}
+        runner._session_model_overrides = {}
+        runner._session_reasoning_overrides = {}
+        source = SessionSource(
+            platform=Platform.TELEGRAM, chat_id="pdf-document", chat_type="dm",
+            user_id="42", user_name="Tester",
+        )
+        event = MessageEvent(
+            text="summarize this\nExtracted PDF text", message_type=MessageType.DOCUMENT,
+            source=source, media_urls=["/cache/contract.pdf"],
+            media_types=["application/pdf"], media_text_inlined=[True],
+        )
+        prepared = await runner._prepare_inbound_message_text(event=event, source=source, history=[])
+        assert prepared is not None
+        assert "included below" in prepared
+        assert "Extracted PDF text" in prepared
+        assert "/cache/contract.pdf" in prepared
+        assert "not inlined" not in prepared
+

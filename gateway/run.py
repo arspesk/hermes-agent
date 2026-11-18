@@ -2502,6 +2502,11 @@ def _build_document_context_note(
     """Context note prepended to a user turn when they attach a document.
     ``content_inlined=False`` = cached without content, so tell the agent to read it. Binary docs must
     say *extract* the text; "ask the user" made it punt."""
+    # clawbro-local: Telegram also inlines pypdf text; honour its extraction receipt.
+    if mtype == "application/pdf" and content_inlined:
+        return (
+            f"[The user sent a PDF document: '{display_name}'. Its text has been included below. "
+            f"The file is also saved at: {agent_path}]")
     if mtype.startswith("text/") and content_inlined:
         return (
             f"[The user sent a text document: '{display_name}'. Its content has been included below. "
