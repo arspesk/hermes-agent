@@ -19,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -517,7 +518,10 @@ class TestPayloadFilters:
             resp = await cli.post(
                 "/webhooks/todoist",
                 json={"task": {"content": "pay bills"}},
-                headers={"X-GitHub-Delivery": "script-transform-1"},
+                headers={
+                    "X-Webhook-Event": "todoist",
+                    "X-GitHub-Delivery": "script-transform-1",
+                },
             )
             assert resp.status == 202
 
@@ -525,10 +529,665 @@ class TestPayloadFilters:
         assert captured[0].text == "Task: PAY BILLS"
         assert captured[0].raw_message["body"] == "PAY BILLS"
 
+    @pytest.mark.asyncio
+    async def test_signed_script_receives_authenticated_delivery_metadata(
+        self, tmp_path, monkeypatch
+    ):
+        """Scripts receive bounded request metadata, not payload lookalikes."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        counter = tmp_path / "script-runs.txt"
+        script = scripts / "metadata.py"
+        script.write_text(
+            "import json, os, pathlib, sys\n"
+            "payload = json.load(sys.stdin)\n"
+            f"counter = pathlib.Path({str(counter)!r})\n"
+            "counter.write_text(counter.read_text() + 'x' if counter.exists() else 'x')\n"
+            "payload['body'] = os.environ['HERMES_WEBHOOK_EVENT_TYPE'] + ':' + "
+            "os.environ['HERMES_WEBHOOK_DELIVERY_ID']\n"
+            "print(json.dumps(payload))\n",
+            encoding="utf-8",
+        )
+        secret = "route-secret"
+        routes = {
+            "github": {
+                "secret": secret,
+                "script": "metadata.py",
+                "prompt": "{body}",
+                "require_delivery_metadata": True,
+            }
+        }
+        adapter = _make_adapter(routes=routes)
+        captured = []
+
+        async def _capture(event):
+            captured.append(event)
+
+        adapter.handle_message = _capture
+        body = json.dumps(
+            {
+                "HERMES_WEBHOOK_EVENT_TYPE": "payload-event",
+                "HERMES_WEBHOOK_DELIVERY_ID": "payload-delivery",
+            }
+        ).encode()
+        headers = {
+            "Content-Type": "application/json",
+            "X-Hub-Signature-256": _github_signature(body, secret),
+            "X-GitHub-Event": "pull_request",
+            "X-GitHub-Delivery": "delivery-exact-1",
+        }
+
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            first = await cli.post("/webhooks/github", data=body, headers=headers)
+            duplicate = await cli.post("/webhooks/github", data=body, headers=headers)
+            duplicate_data = await duplicate.json()
+
+        assert first.status == 202
+        assert duplicate.status == 200
+        assert duplicate_data["status"] == "duplicate"
+        await asyncio.sleep(0.05)
+        assert [event.text for event in captured] == ["pull_request:delivery-exact-1"]
+        assert counter.read_text(encoding="utf-8") == "x"
+
+    @pytest.mark.asyncio
+    async def test_script_without_delivery_identity_fails_before_invocation(self):
+        routes = {
+            "scripted": {
+                "secret": _INSECURE_NO_AUTH,
+                "script": "unused.py",
+                "prompt": "test",
+                "require_delivery_metadata": True,
+            }
+        }
+        adapter = _make_adapter(routes=routes)
+        adapter._route_processor.run_route_script = MagicMock()
+
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            response = await cli.post(
+                "/webhooks/scripted",
+                json={"event_type": "generic"},
+            )
+
+        assert response.status == 400
+        adapter._route_processor.run_route_script.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("headers", "payload"),
+        [
+            ({"X-Request-ID": "delivery-1"}, {"event_type": "payload-authored"}),
+            (
+                {
+                    "X-Webhook-Event": "event",
+                    "X-GitHub-Delivery": "bad\nprimary",
+                    "X-Request-ID": "fallback-id",
+                },
+                {},
+            ),
+            (
+                {"X-Webhook-Event": "bad\ud800event", "X-Request-ID": "delivery-2"},
+                {},
+            ),
+            (
+                {"X-Webhook-Event": "event", "X-Request-ID": "bad\ud800delivery"},
+                {},
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_script_rejects_untrusted_or_invalid_metadata(
+        self, headers, payload
+    ):
+        adapter = _make_adapter(
+            routes={
+                "scripted": {
+                    "secret": _INSECURE_NO_AUTH,
+                    "script": "unused.py",
+                    "require_delivery_metadata": True,
+                }
+            }
+        )
+        adapter._route_processor.run_route_script = MagicMock()
+        request = _mock_request(
+            headers=headers,
+            body=json.dumps(payload).encode(),
+            match_info={"route_name": "scripted"},
+        )
+
+        response = await adapter._handle_webhook(request)
+
+        assert response.status == 400
+        adapter._route_processor.run_route_script.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("route_extra", "event_type"),
+        [
+            ({"events": ["allowed"]}, "not-allowed"),
+            ({"filters": {"action": "allowed"}}, "event"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_script_validates_delivery_before_ignored_filters(
+        self, route_extra, event_type
+    ):
+        route = {
+            "secret": _INSECURE_NO_AUTH,
+            "script": "unused.py",
+            "require_delivery_metadata": True,
+            **route_extra,
+        }
+        adapter = _make_adapter(routes={"scripted": route})
+        adapter._route_processor.run_route_script = MagicMock()
+        request = _mock_request(
+            headers={
+                "X-Webhook-Event": event_type,
+                "X-Request-ID": "bad\x00delivery",
+            },
+            body=b'{"action":"not-allowed"}',
+            match_info={"route_name": "scripted"},
+        )
+
+        response = await adapter._handle_webhook(request)
+
+        assert response.status == 400
+        adapter._route_processor.run_route_script.assert_not_called()
+
+    @pytest.mark.parametrize("delivery_id", ["delivery-2", "  delivery-3  "])
+    @pytest.mark.asyncio
+    async def test_script_accepts_generic_event_and_preserves_delivery_identity(
+        self, delivery_id
+    ):
+        adapter = _make_adapter(
+            routes={
+                "scripted": {
+                    "secret": _INSECURE_NO_AUTH,
+                    "script": "unused.py",
+                    "require_delivery_metadata": True,
+                }
+            }
+        )
+        adapter._route_processor.run_route_script = MagicMock(
+            return_value=("ignored", None)
+        )
+        request = _mock_request(
+            headers={
+                "X-Webhook-Event": "generic-event",
+                "X-Request-ID": delivery_id,
+            },
+            body=b"{}",
+            match_info={"route_name": "scripted"},
+        )
+
+        response = await adapter._handle_webhook(request)
+
+        assert response.status == 200
+        assert adapter._route_processor.run_route_script.call_args.kwargs == {
+            "event_type": "generic-event",
+            "delivery_id": delivery_id,
+            "delivery_id_source": "header",
+        }
+
+    @pytest.mark.asyncio
+    async def test_failed_script_releases_delivery_for_retry(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        counter = tmp_path / "attempts.txt"
+        (scripts / "retry.py").write_text(
+            "import json, pathlib, sys\n"
+            f"counter = pathlib.Path({str(counter)!r})\n"
+            "attempt = int(counter.read_text()) + 1 if counter.exists() else 1\n"
+            "counter.write_text(str(attempt))\n"
+            "if attempt == 1: raise SystemExit(1)\n"
+            "payload = json.load(sys.stdin)\n"
+            "payload['body'] = 'recovered'\n"
+            "print(json.dumps(payload))\n",
+            encoding="utf-8",
+        )
+        adapter = _make_adapter(
+            routes={
+                "scripted": {
+                    "secret": _INSECURE_NO_AUTH,
+                    "script": "retry.py",
+                    "prompt": "{body}",
+                    "require_delivery_metadata": True,
+                }
+            }
+        )
+        captured = []
+
+        async def _capture(event):
+            captured.append(event)
+
+        adapter.handle_message = _capture
+        headers = {
+            "X-Webhook-Event": "test",
+            "X-GitHub-Delivery": "retryable-script-1",
+        }
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            failed = await cli.post(
+                "/webhooks/scripted", json={"event_type": "test"}, headers=headers
+            )
+            failed_data = await failed.json()
+            retried = await cli.post(
+                "/webhooks/scripted", json={"event_type": "test"}, headers=headers
+            )
+
+        assert failed.status == 500
+        assert failed_data == {"error": "Route script execution failed", "route": "scripted"}
+        assert retried.status == 202
+        await asyncio.sleep(0.05)
+        assert [event.text for event in captured] == ["recovered"]
+        assert counter.read_text(encoding="utf-8") == "2"
+
+    @pytest.mark.asyncio
+    async def test_non_object_json_script_output_releases_delivery_for_retry(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        counter = tmp_path / "attempts.txt"
+        (scripts / "invalid_output.py").write_text(
+            "import pathlib\n"
+            f"counter = pathlib.Path({str(counter)!r})\n"
+            "attempt = int(counter.read_text()) + 1 if counter.exists() else 1\n"
+            "counter.write_text(str(attempt))\n"
+            "print('[1, 2, 3]')\n",
+            encoding="utf-8",
+        )
+        adapter = _make_adapter(
+            routes={
+                "scripted": {
+                    "secret": _INSECURE_NO_AUTH,
+                    "script": "invalid_output.py",
+                    "prompt": "unused",
+                    "require_delivery_metadata": True,
+                }
+            }
+        )
+        headers = {
+            "X-Webhook-Event": "test",
+            "X-GitHub-Delivery": "invalid-output-1",
+        }
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            first = await cli.post("/webhooks/scripted", json={}, headers=headers)
+            retried = await cli.post("/webhooks/scripted", json={}, headers=headers)
+
+        assert first.status == 500
+        assert retried.status == 500
+        assert counter.read_text(encoding="utf-8") == "2"
+
+    @pytest.mark.asyncio
+    async def test_successful_script_ignore_retains_delivery_reservation(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        counter = tmp_path / "silent-runs.txt"
+        (scripts / "silent.py").write_text(
+            "import pathlib\n"
+            f"counter = pathlib.Path({str(counter)!r})\n"
+            "counter.write_text(counter.read_text() + 'x' if counter.exists() else 'x')\n"
+            "print('[SILENT]')\n",
+            encoding="utf-8",
+        )
+        adapter = _make_adapter(
+            routes={
+                "scripted": {
+                    "secret": _INSECURE_NO_AUTH,
+                    "script": "silent.py",
+                    "prompt": "unused",
+                }
+            }
+        )
+        headers = {
+            "X-Webhook-Event": "test",
+            "X-GitHub-Delivery": "silent-script-1",
+        }
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            ignored = await cli.post(
+                "/webhooks/scripted", json={"event_type": "test"}, headers=headers
+            )
+            ignored_data = await ignored.json()
+            duplicate = await cli.post(
+                "/webhooks/scripted", json={"event_type": "test"}, headers=headers
+            )
+            duplicate_data = await duplicate.json()
+
+        assert ignored.status == 200
+        assert ignored_data["status"] == "ignored"
+        assert duplicate.status == 200
+        assert duplicate_data["status"] == "duplicate"
+        assert counter.read_text(encoding="utf-8") == "x"
+
+    @pytest.mark.parametrize("control", ["\n", "\u0085"])
+    @pytest.mark.asyncio
+    async def test_script_event_metadata_rejects_control_characters(self, control):
+        adapter = _make_adapter(
+            routes={
+                "scripted": {
+                    "secret": _INSECURE_NO_AUTH,
+                    "script": "unused.py",
+                    "prompt": "unused",
+                    "require_delivery_metadata": True,
+                }
+            }
+        )
+        adapter._route_processor.run_route_script = MagicMock()
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            response = await cli.post(
+                "/webhooks/scripted",
+                json={"event_type": f"issues{control}forged"},
+                headers={"X-GitHub-Delivery": "control-char-1"},
+            )
+
+        assert response.status == 400
+        adapter._route_processor.run_route_script.assert_not_called()
+
 
 # ===================================================================
-# HTTP handling
+# Opt-in strict script-route metadata
 # ===================================================================
+
+
+class TestScriptRouteMetadataOptIn:
+    """Strict transport metadata is OPT-IN per route, so a token-only sender (an iOS Shortcut
+    posting to ``iphone-action``) keeps working while provider routes can demand real identity."""
+
+    @pytest.mark.parametrize(
+        ("payload", "expected_event"),
+        [
+            ({"event_type": "voice-note", "text": "hi"}, "voice-note"),
+            ({"type": "transcript", "text": "hi"}, "transcript"),
+            ({"text": "hi"}, "unknown"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_non_strict_route_accepts_token_only_sender(
+        self, tmp_path, monkeypatch, payload, expected_event
+    ):
+        """Regression for the live `iphone-action` route: Content-Type + X-Gitlab-Token only."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        runs = tmp_path / "runs.txt"
+        (scripts / "shortcut.py").write_text(
+            "import json, os, pathlib, sys\n"
+            "payload = json.load(sys.stdin)\n"
+            f"runs = pathlib.Path({str(runs)!r})\n"
+            "runs.write_text(runs.read_text() + 'x' if runs.exists() else 'x')\n"
+            "payload['body'] = ':'.join([\n"
+            "    os.environ['HERMES_WEBHOOK_EVENT_TYPE'],\n"
+            "    os.environ['HERMES_WEBHOOK_DELIVERY_ID'],\n"
+            "    os.environ['HERMES_WEBHOOK_DELIVERY_ID_SOURCE'],\n"
+            "])\n"
+            "print(json.dumps(payload))\n",
+            encoding="utf-8",
+        )
+        secret = "shortcut-token"
+        adapter = _make_adapter(
+            routes={
+                "iphone-action": {
+                    "secret": secret,
+                    "script": "shortcut.py",
+                    "prompt": "{body}",
+                }
+            }
+        )
+        captured = []
+
+        async def _capture(event):
+            captured.append(event)
+
+        adapter.handle_message = _capture
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            response = await cli.post(
+                "/webhooks/iphone-action",
+                data=json.dumps(payload).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Gitlab-Token": secret,
+                },
+            )
+
+        assert response.status == 202
+        assert runs.read_text(encoding="utf-8") == "x"
+        await asyncio.sleep(0.05)
+        event_type, delivery_id, source = captured[0].text.split(":")
+        assert event_type == expected_event
+        assert source == "generated"
+        assert len(delivery_id) == 32
+        assert all(char in "0123456789abcdef" for char in delivery_id)
+
+    @pytest.mark.asyncio
+    async def test_non_strict_route_prefers_transport_headers_when_present(self):
+        """Without the opt-in, usable transport headers still win over the payload."""
+        adapter = _make_adapter(
+            routes={"scripted": {"secret": _INSECURE_NO_AUTH, "script": "unused.py"}}
+        )
+        adapter._route_processor.run_route_script = MagicMock(
+            return_value=("ignored", None)
+        )
+        request = _mock_request(
+            headers={"X-Webhook-Event": "header-event", "X-Request-ID": "header-delivery"},
+            body=json.dumps({"event_type": "payload-event"}).encode(),
+            match_info={"route_name": "scripted"},
+        )
+
+        response = await adapter._handle_webhook(request)
+
+        assert response.status == 200
+        assert adapter._route_processor.run_route_script.call_args.kwargs == {
+            "event_type": "header-event",
+            "delivery_id": "header-delivery",
+            "delivery_id_source": "header",
+        }
+
+    @pytest.mark.asyncio
+    async def test_strict_route_rejects_sender_without_transport_metadata(self):
+        """With `require_delivery_metadata: true`, payload identity cannot stand in for headers."""
+        secret = "shortcut-token"
+        adapter = _make_adapter(
+            routes={
+                "scripted": {
+                    "secret": secret,
+                    "script": "unused.py",
+                    "require_delivery_metadata": True,
+                }
+            }
+        )
+        adapter._route_processor.run_route_script = MagicMock()
+        request = _mock_request(
+            headers={"Content-Type": "application/json", "X-Gitlab-Token": secret},
+            body=json.dumps({"event_type": "voice-note"}).encode(),
+            match_info={"route_name": "scripted"},
+        )
+
+        response = await adapter._handle_webhook(request)
+
+        assert response.status == 400
+        adapter._route_processor.run_route_script.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_strict_route_exports_github_headers_to_script(
+        self, tmp_path, monkeypatch
+    ):
+        """A strict route hands the script the exact header identity, flagged as header-sourced."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        (scripts / "metadata.py").write_text(
+            "import json, os, sys\n"
+            "payload = json.load(sys.stdin)\n"
+            "payload['body'] = ':'.join([\n"
+            "    os.environ['HERMES_WEBHOOK_EVENT_TYPE'],\n"
+            "    os.environ['HERMES_WEBHOOK_DELIVERY_ID'],\n"
+            "    os.environ['HERMES_WEBHOOK_DELIVERY_ID_SOURCE'],\n"
+            "])\n"
+            "print(json.dumps(payload))\n",
+            encoding="utf-8",
+        )
+        secret = "route-secret"
+        adapter = _make_adapter(
+            routes={
+                "github": {
+                    "secret": secret,
+                    "script": "metadata.py",
+                    "prompt": "{body}",
+                    "require_delivery_metadata": True,
+                }
+            }
+        )
+        captured = []
+
+        async def _capture(event):
+            captured.append(event)
+
+        adapter.handle_message = _capture
+        body = json.dumps({"action": "opened"}).encode()
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            response = await cli.post(
+                "/webhooks/github",
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Hub-Signature-256": _github_signature(body, secret),
+                    "X-GitHub-Event": "pull_request",
+                    "X-GitHub-Delivery": "delivery-exact-1",
+                },
+            )
+
+        assert response.status == 202
+        await asyncio.sleep(0.05)
+        assert captured[0].text == "pull_request:delivery-exact-1:header"
+
+
+class TestNonStrictScriptFailureKeepsLegacyResponse:
+    """Without ``require_delivery_metadata`` a failed script is the pre-#85263 veto: HTTP 200
+    ``ignored`` with the reservation held, never a retryable 500. The live ``iphone-action`` route
+    exits 1 on a silent voice note ("empty transcript"), so a 500 there reached Arsenii's phone as
+    an error on every silent press, accompanied by a gateway WARNING."""
+
+    @pytest.mark.asyncio
+    async def test_non_strict_failed_script_returns_legacy_ignored_response(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        runs = tmp_path / "runs.txt"
+        (scripts / "broken.py").write_text(
+            "import pathlib, sys\n"
+            f"runs = pathlib.Path({str(runs)!r})\n"
+            "runs.write_text(runs.read_text() + 'x' if runs.exists() else 'x')\n"
+            "print('script says no', file=sys.stderr)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        adapter = _make_adapter(
+            routes={
+                "scripted": {
+                    "secret": _INSECURE_NO_AUTH,
+                    "script": "broken.py",
+                    "prompt": "{body}",
+                }
+            }
+        )
+        captured = []
+
+        async def _capture(event):
+            captured.append(event)
+
+        adapter.handle_message = _capture
+        headers = {
+            "X-Webhook-Event": "test",
+            "X-GitHub-Delivery": "non-strict-failure-1",
+        }
+        app = _create_app(adapter)
+        with caplog.at_level(logging.INFO):
+            async with TestClient(TestServer(app)) as cli:
+                failed = await cli.post(
+                    "/webhooks/scripted", json={"event_type": "test"}, headers=headers
+                )
+                failed_data = await failed.json()
+                replayed = await cli.post(
+                    "/webhooks/scripted", json={"event_type": "test"}, headers=headers
+                )
+                replayed_data = await replayed.json()
+
+        # Exactly the pre-#85263 failure answer: a veto, not an error the sender must retry.
+        assert failed.status == 200
+        assert failed_data == {"status": "ignored", "reason": "script", "route": "scripted"}
+        assert [record for record in caplog.records
+                if record.levelno >= logging.WARNING
+                and record.name.startswith("gateway.platforms.webhook")] == []
+        assert any("script ignored" in record.getMessage() for record in caplog.records)
+        # No retry semantics: the reservation stays held, so a replay is a duplicate, not a re-run.
+        assert replayed.status == 200
+        assert replayed_data["status"] == "duplicate"
+        assert runs.read_text(encoding="utf-8") == "x"
+        await asyncio.sleep(0.05)
+        assert captured == []
+
+    @pytest.mark.asyncio
+    async def test_iphone_action_silent_note_shape_returns_legacy_response(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """Replay of the live route: Content-Type + X-Gitlab-Token only, script exits 1."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        scripts = tmp_path / "scripts"
+        scripts.mkdir()
+        runs = tmp_path / "runs.txt"
+        (scripts / "iphone_action_transcribe.py").write_text(
+            "import pathlib, sys\n"
+            f"runs = pathlib.Path({str(runs)!r})\n"
+            "runs.write_text(runs.read_text() + 'x' if runs.exists() else 'x')\n"
+            "print('empty transcript', file=sys.stderr)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        secret = "shortcut-token"
+        adapter = _make_adapter(
+            routes={
+                "iphone-action": {
+                    "secret": secret,
+                    "script": "iphone_action_transcribe.py",
+                    "prompt": "{text}",
+                    "deliver": "log",
+                }
+            }
+        )
+        app = _create_app(adapter)
+        with caplog.at_level(logging.INFO):
+            async with TestClient(TestServer(app)) as cli:
+                response = await cli.post(
+                    "/webhooks/iphone-action",
+                    data=json.dumps({"audio": "AAAA", "ext": "m4a"}).encode(),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Gitlab-Token": secret,
+                    },
+                )
+                data = await response.json()
+
+        assert response.status == 200
+        assert data == {"status": "ignored", "reason": "script", "route": "iphone-action"}
+        assert [record for record in caplog.records
+                if record.levelno >= logging.WARNING
+                and record.name.startswith("gateway.platforms.webhook")] == []
+        assert runs.read_text(encoding="utf-8") == "x"
 
 
 class TestHTTPHandling:

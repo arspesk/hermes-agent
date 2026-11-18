@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import time
+import unicodedata
 import uuid
 from collections import deque
 from datetime import datetime, timezone, UTC
@@ -82,6 +83,39 @@ def _header_delivery_id(headers) -> str:
     """The provider's delivery id (GitHub, Svix, Standard Webhooks, generic), else a fresh one."""
     return headers.get("X-GitHub-Delivery", headers.get("svix-id", headers.get(
         "webhook-id", headers.get("X-Request-ID", uuid.uuid4().hex))))
+
+
+def _is_valid_script_metadata(value: Any, max_length: int) -> bool:
+    """Whether a transport-header script identity is safe to hand to a subprocess environment and
+    to log lines: a non-empty, bounded string with no control or surrogate code points."""
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and len(value) <= max_length
+        and not any(
+            unicodedata.category(char) in {"Cc", "Cs"} for char in value
+        )
+    )
+
+
+def _first_present_header(headers: Any, names: tuple[str, ...]) -> Any:
+    """The value of the first of *names* the request actually carried (never an empty fallback)."""
+    for name in names:
+        if name in headers:
+            return headers.get(name)
+    return None
+
+
+def _payload_event_type(payload: Any) -> str:
+    """Legacy script-route event identity: the payload's own event name, and only when it is a
+    bounded, control-free string (an unbounded or control-bearing value must not reach a
+    subprocess environment or a log line)."""
+    if isinstance(payload, dict):
+        for key in ("event_type", "type"):
+            value = payload.get(key)
+            if _is_valid_script_metadata(value, 128):
+                return str(value)
+    return "unknown"
 
 
 @dataclass(frozen=True)
@@ -389,6 +423,12 @@ class WebhookAdapter(BasePlatformAdapter):
         if len(self._seen_deliveries) > max(self._rate_limit * 2, 128):
             self._prune_seen_deliveries(now)
         return True
+
+    def _release_delivery_id(self, identity: _WebhookDeliveryIdentity, reserved_at: float) -> None:
+        """Release this request's reservation after incomplete processing, so a provider retry of
+        the SAME delivery can still be processed. Only the reservation this request took is dropped."""
+        if self._seen_deliveries.get(identity) == reserved_at:
+            self._seen_deliveries.pop(identity, None)
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         return {"name": chat_id, "type": "webhook"}
@@ -703,8 +743,40 @@ class WebhookAdapter(BasePlatformAdapter):
         if mcp_control is not None:
             return mcp_control
         delivery_id = mcp_event_delivery_id(route_config, payload) or delivery_id
-        event_type = (headers.get("X-GitHub-Event", "") or headers.get("X-GitLab-Event", "")
-                      or payload.get("event_type", "") or payload.get("type", "") or "unknown")
+        script = route_config.get("script")
+        delivery_id_source = "header"
+        strict_script_route = False
+        if script:
+            # Strict script routes (``require_delivery_metadata: true``) talk to a provider that
+            # retries, so a failed script is a 500 with its delivery reservation released. A
+            # non-strict route has no retry semantics and keeps the pre-#85263 answer: 200
+            # "ignored" with the reservation held.
+            strict_script_route = route_config.get("require_delivery_metadata") is True
+            # A script route's identity comes from provider/proxy transport headers received after
+            # request authentication, never from payload-authored fields a sender can forge.
+            event_type = _first_present_header(
+                headers, ("X-GitHub-Event", "X-GitLab-Event", "X-Webhook-Event"))
+            delivery_id = _first_present_header(
+                headers, ("X-GitHub-Delivery", "svix-id", "webhook-id", "X-Request-ID"))
+            if route_config.get("require_delivery_metadata") is True:
+                # Opt-in strict mode (``require_delivery_metadata: true``): the provider is known to
+                # send transport metadata, so a delivery without it is rejected instead of guessed.
+                if not _is_valid_script_metadata(event_type, 128) or not _is_valid_script_metadata(
+                        delivery_id, 256):
+                    logger.warning("[webhook] Script route %s has invalid event or delivery metadata", route_name)
+                    return _json_error("Script route requires valid event and delivery metadata", 400)
+            else:
+                # Legacy identity for script routes (e.g. an iOS Shortcut that sends only a token
+                # header): usable transport headers when present, otherwise the payload's own event
+                # name and a generated delivery id that only identifies that single attempt.
+                if not _is_valid_script_metadata(event_type, 128):
+                    event_type = _payload_event_type(payload)
+                if not _is_valid_script_metadata(delivery_id, 256):
+                    delivery_id = uuid.uuid4().hex
+                    delivery_id_source = "generated"
+        else:
+            event_type = (headers.get("X-GitHub-Event", "") or headers.get("X-GitLab-Event", "")
+                          or payload.get("event_type", "") or payload.get("type", "") or "unknown")
         allowed_events = route_config.get("events", [])
         if allowed_events and event_type not in allowed_events:
             logger.debug("[webhook] Ignoring event %s for route %s (allowed: %s)", event_type, route_name,
@@ -713,17 +785,47 @@ class WebhookAdapter(BasePlatformAdapter):
         if not self._route_processor.route_filters_match(route_config, payload, event_type, request.headers):
             logger.info("[webhook] filtered event=%s route=%s", event_type, route_name)
             return web.json_response({"status": "ignored", "reason": "filter", "route": route_name})
+        # ── Idempotency ─────────────────────────────────────────
+        # A script route reserves BEFORE its script runs so a provider retry cannot invoke a stateful
+        # script twice; released again below when a strict script fails, so that retry can still
+        # reprocess. deliver_only, cron_job and coalesced events act before (or without) a durable
+        # admission, so the route-scoped in-memory guard is their only replay defence (main dedupes
+        # every other route at admission).
+        now = time.time()  # idempotency: skip duplicate deliveries (webhook retries)
+        delivery_identity = _WebhookDeliveryIdentity.from_parts(profile, route_name, delivery_id)
+        coalesce = route_config.get("coalesce")
+        non_durable = bool(route_config.get("deliver_only") or route_config.get("cron_job")
+                           or isinstance(coalesce, dict))
+        reserved_early = bool(script)
+        if (script or non_durable) and not self._record_delivery_id(delivery_identity, now):
+            logger.info("[webhook] Skipping duplicate delivery %s on route %s", delivery_id, route_name)
+            return web.json_response({"status": "duplicate", "delivery_id": delivery_id}, status=200)
         # Script, prompt render and skill lookup read the profile's home (skills/, config); the runner
         # only enters the routed profile's scope later around handle_message, so enter it here.
         # See #67277.
         with self._profile_scope(profile):
-            script = route_config.get("script")
             if script:
                 # Shells out (up to its timeout) — worker thread so the loop isn't blocked; to_thread
                 # copies contextvars so the profile scope follows.
-                keep, transformed_payload = await asyncio.to_thread(
-                    self._route_processor.run_route_script, script, payload)
-                if not keep:
+                script_outcome, transformed_payload = await asyncio.to_thread(
+                    self._route_processor.run_route_script, script, payload,
+                    event_type=event_type, delivery_id=delivery_id,
+                    delivery_id_source=delivery_id_source)
+                if script_outcome == "failed":
+                    if not strict_script_route:
+                        # Pre-#85263 behaviour for a non-strict route, kept exactly: a failed script
+                        # is a veto (HTTP 200 "ignored") and the reservation stays held, because
+                        # this route has no provider retry to hand the delivery back to.
+                        logger.info("[webhook] script ignored event=%s route=%s", event_type, route_name)
+                        return web.json_response(
+                            {"status": "ignored", "reason": "script", "route": route_name})
+                    # Strict route: hand the delivery identity back so the provider's retry can run
+                    # the script again rather than be swallowed as a duplicate.
+                    self._release_delivery_id(delivery_identity, now)
+                    logger.warning("[webhook] script failed event=%s route=%s", event_type, route_name)
+                    return web.json_response(
+                        {"error": "Route script execution failed", "route": route_name}, status=500)
+                if script_outcome == "ignored":
                     logger.info("[webhook] script ignored event=%s route=%s", event_type, route_name)
                     return web.json_response({"status": "ignored", "reason": "script", "route": route_name})
                 payload = transformed_payload or payload
@@ -732,17 +834,6 @@ class WebhookAdapter(BasePlatformAdapter):
             # cron_job routes: the job's own skills apply; the rendered prompt is only per-run context.
             if (skills := route_config.get("skills", [])) and not route_config.get("cron_job"):
                 prompt = self._apply_skills(prompt, skills)
-        now = time.time()  # idempotency: skip duplicate deliveries (webhook retries)
-        delivery_identity = _WebhookDeliveryIdentity.from_parts(profile, route_name, delivery_id)
-        coalesce = route_config.get("coalesce")
-        # deliver_only, cron_job and coalesced events act before (or without) a durable admission, so
-        # the ledger cannot dedupe a provider retry or a replayed signed delivery; the route-scoped
-        # in-memory guard is their only replay defence (main dedupes every route here).
-        non_durable = bool(route_config.get("deliver_only") or route_config.get("cron_job")
-                           or isinstance(coalesce, dict))
-        if non_durable and not self._record_delivery_id(delivery_identity, now):
-            logger.info("[webhook] Skipping duplicate delivery %s on route %s", delivery_id, route_name)
-            return web.json_response({"status": "duplicate", "delivery_id": delivery_id}, status=200)
         if route_config.get("cron_job"):
             return self._handle_cron_trigger(prompt, route_config, route_name, event_type, delivery_id, profile)
         if route_config.get("deliver_only"):
@@ -753,8 +844,12 @@ class WebhookAdapter(BasePlatformAdapter):
                 delivery_id=delivery_id, now=now, route_config=route_config, profile=profile):
             return web.json_response({"status": "coalesced", "route": route_name, "event": event_type,
                                       "delivery_id": delivery_id}, status=202)
-        return await self._dispatch_agent_run(request, route_config, route_name, profile, payload, prompt, event_type,
-                                        delivery_id, now)
+        response = await self._dispatch_agent_run(request, route_config, route_name, profile, payload, prompt,
+                                                  event_type, delivery_id, now)
+        if reserved_early and response.status == 503:
+            # Admission failed (retryable): hand the reservation back so the retry is not a "duplicate".
+            self._release_delivery_id(delivery_identity, now)
+        return response
 
     async def _dispatch_agent_run(self, request, route_config: dict, route_name: str, profile, payload: Any, prompt: str,
                             event_type: str, delivery_id: str, now: float) -> web.Response:

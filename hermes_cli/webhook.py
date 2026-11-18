@@ -308,6 +308,14 @@ def _cmd_subscribe(args):
     script = (getattr(args, "script", "") or "").strip()
     if script:
         route["script"] = script
+    if getattr(args, "require_delivery_metadata", False):
+        if not script:
+            print(
+                "Error: --require-delivery-metadata only applies to a script route; "
+                "pass --script as well (or drop the flag)."
+            )
+            return
+        route["require_delivery_metadata"] = True
     if args.deliver_chat_id:
         route["deliver_extra"] = {"chat_id": args.deliver_chat_id}
     try:
@@ -337,6 +345,8 @@ def _cmd_subscribe(args):
         print(f"  {'Message' if route.get('deliver_only') else 'Prompt'}: {prompt_preview}")
     if route.get("script"):
         print(f"  Script: {route['script']}")
+        if route.get("require_delivery_metadata") is True:
+            print("  Metadata: strict — transport event + delivery headers required")
     print("\n  Configure your service to POST to the URL above.")
     print("  Use the route's stored secret for HMAC-SHA256 signature validation.")
     print("  The gateway must be running to receive events (hermes gateway run).\n")
@@ -386,6 +396,9 @@ def _cmd_list(args):
             print("             (subscribe replaces the whole route; adjust the platform and chat ID as needed)")
         if route.get("script"):
             print(f"    Script:  {route['script']}")
+            strict = "strict (transport event + delivery headers required)" if (
+                route.get("require_delivery_metadata") is True) else "legacy (payload event name + generated delivery id)"
+            print(f"    Metadata: {strict}")
         print()
 
 

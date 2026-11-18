@@ -32,10 +32,11 @@ def test_shell_filter_runs_under_find_bash_interpreter(tmp_path, monkeypatch):
     monkeypatch.setattr(local, "_find_bash", lambda: str(fake))
     filt = _filter_script("exit 99\n")  # would veto if run by a real bash
 
-    accepted, transformed = WebhookRouteProcessor().run_route_script(str(filt), {"a": 1})
+    accepted, transformed = WebhookRouteProcessor().run_route_script(
+        str(filt), {"a": 1}, event_type="test", delivery_id="filter-runs-1")
 
     assert marker.exists()
-    assert accepted is True and transformed == {"ok": True}
+    assert accepted == "continue" and transformed == {"ok": True}
 
 
 @pytest.mark.platforms("linux")  # POSIX shebang fixture; the Windows half is the wine2e receipt
@@ -46,8 +47,9 @@ def test_silent_nonzero_exit_is_logged_as_warning(tmp_path, monkeypatch, caplog)
     filt = _filter_script("")
 
     with caplog.at_level(logging.INFO, logger="gateway.platforms.webhook_filters"):
-        accepted, _ = WebhookRouteProcessor().run_route_script(str(filt), {})
+        accepted, _ = WebhookRouteProcessor().run_route_script(
+            str(filt), {}, event_type="test", delivery_id="filter-fails-2")
 
-    assert accepted is False
-    silent = [r for r in caplog.records if "script ignored webhook path=filter.sh" in r.getMessage()]
+    assert accepted == "failed"
+    silent = [r for r in caplog.records if "script execution failed path=filter.sh" in r.getMessage()]
     assert silent and silent[0].levelno == logging.WARNING

@@ -37,6 +37,7 @@ def _make_args(**kwargs):
         "route_profile": None,
         "payload": "",
         "script": "",
+        "require_delivery_metadata": False,
     }
     defaults.update(kwargs)
     return Namespace(**defaults)
@@ -237,6 +238,36 @@ class TestCronJobSubscribe:
             deliver="telegram",
         ))
         assert "ev" not in _load_subscriptions()
+
+class TestRequireDeliveryMetadata:
+    """--require-delivery-metadata: opt-in strict transport metadata for script routes."""
+
+    def test_flag_stored_with_script(self):
+        webhook_command(_make_args(
+            webhook_action="subscribe",
+            name="gh",
+            script="route.py",
+            require_delivery_metadata=True,
+        ))
+        route = _load_subscriptions()["gh"]
+        assert route["script"] == "route.py"
+        assert route["require_delivery_metadata"] is True
+
+    def test_flag_absent_by_default(self):
+        webhook_command(_make_args(
+            webhook_action="subscribe", name="shortcut", script="route.py"
+        ))
+        assert "require_delivery_metadata" not in _load_subscriptions()["shortcut"]
+
+    def test_flag_without_script_rejected(self, capsys):
+        webhook_command(_make_args(
+            webhook_action="subscribe",
+            name="shortcut",
+            require_delivery_metadata=True,
+        ))
+        assert "shortcut" not in _load_subscriptions()
+        assert "--require-delivery-metadata" in capsys.readouterr().out
+
 
 class TestRemove:
 

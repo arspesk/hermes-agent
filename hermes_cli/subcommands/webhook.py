@@ -52,8 +52,22 @@ def build_webhook_parser(subparsers, *, cmd_webhook: Callable) -> None:
     wh_sub.add_argument(
         "--script", default="",
         help="Filter/transform script under ~/.hermes/scripts/. The route "
-        "payload is passed as JSON on stdin; empty stdout, [SILENT], or a "
-        "nonzero exit code ignores the webhook.")
+        "payload is passed as JSON on stdin, plus HERMES_WEBHOOK_EVENT_TYPE / "
+        "HERMES_WEBHOOK_DELIVERY_ID / HERMES_WEBHOOK_DELIVERY_ID_SOURCE in its "
+        "environment. Empty stdout, [SILENT], or an explicit ignore result "
+        "ignores the webhook; an execution failure returns HTTP 500 so the "
+        "provider can retry only with --require-delivery-metadata (a strict "
+        "route), otherwise it keeps the legacy ignore answer.")
+    wh_sub.add_argument(
+        "--require-delivery-metadata", action="store_true",
+        help="Strict script routes: reject (HTTP 400) any delivery that does not "
+        "carry a transport event header (X-GitHub-Event / X-GitLab-Event / "
+        "X-Webhook-Event) AND a transport delivery header (X-GitHub-Delivery / "
+        "svix-id / webhook-id / X-Request-ID); a failed script is retryable "
+        "(HTTP 500, delivery reservation released). Without it, a script route "
+        "falls back to the payload's event name and a generated delivery id, so "
+        "senders that only present a token still work, and a failed script keeps "
+        "the legacy ignore answer with its delivery reservation.")
     wh_sub.add_argument(
         "--cron-job", default="",
         help="Fire an existing cron job (by ID or name) when this route receives an event, instead of "

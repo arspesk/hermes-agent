@@ -166,16 +166,34 @@ class WebhookRouteProcessor:
             return False
         return all(self.filter_matches(spec, payload, event_type, headers) for spec in filters)
 
-    def run_route_script(self, script_value: Any, payload: dict) -> tuple[bool, Optional[dict]]:
-        """Run a route script and return (should_continue, transformed_payload).
+    def run_route_script(
+        self,
+        script_value: Any,
+        payload: dict,
+        *,
+        event_type: str,
+        delivery_id: str,
+        delivery_id_source: str = "header",
+    ) -> tuple[str, Optional[dict]]:
+        """Run a route script and return (outcome, transformed_payload).
 
-        Non-zero exit, empty/``[SILENT]`` stdout, or a ``[SILENT]``/``__hermes_ignore__`` flag drops the
-        webhook; JSON-object stdout replaces the payload, other text is attached as ``script_output``.
+        ``outcome`` is ``"continue"`` (use ``transformed_payload``), ``"ignored"`` (a deliberate
+        veto: empty/``[SILENT]`` stdout, or a ``[SILENT]``/``__hermes_ignore__`` flag), or ``"failed"``
+        (the script could not be resolved or started, timed out, exited non-zero, or emitted
+        non-object JSON). The adapter turns ``"failed"`` into HTTP 500 and releases the delivery
+        reservation so the provider's retry reprocesses — but only on a strict route
+        (``require_delivery_metadata: true``); a non-strict route keeps the pre-#85263 veto answer
+        (HTTP 200 ``ignored``) and holds its reservation, since nothing will retry it. The
+        authenticated event type and delivery id ride into the script as
+        ``HERMES_WEBHOOK_EVENT_TYPE``/``HERMES_WEBHOOK_DELIVERY_ID``, with
+        ``HERMES_WEBHOOK_DELIVERY_ID_SOURCE`` (``"header"`` when a transport header supplied the
+        delivery id, ``"generated"`` when the route is not strict and Hermes generated one); JSON-object
+        stdout replaces the payload, other text is attached as ``script_output``.
         """
         path, error = _resolve_script_path(script_value)
         if error or path is None:
-            logger.warning("[webhook] script ignored webhook: %s", error)
-            return False, None
+            logger.warning("[webhook] script execution failed: %s", error)
+            return "failed", None
         is_shell = path.suffix.lower() in {".sh", ".bash"}
         interpreter = sys.executable
         if is_shell:
@@ -185,22 +203,26 @@ class WebhookRouteProcessor:
             try:
                 interpreter = _find_bash()
             except RuntimeError as exc:
-                logger.warning("[webhook] script ignored webhook: %s", exc)
-                return False, None
+                logger.warning("[webhook] script execution failed: %s", exc)
+                return "failed", None
         try:
             from tools.environments.local import build_subprocess_env
             popen_kwargs = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+            env = build_subprocess_env()
+            env["HERMES_WEBHOOK_EVENT_TYPE"] = event_type
+            env["HERMES_WEBHOOK_DELIVERY_ID"] = delivery_id
+            env["HERMES_WEBHOOK_DELIVERY_ID_SOURCE"] = delivery_id_source
             result = subprocess.run(
                 [interpreter, str(path)], input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=self.script_timeout_seconds, cwd=str(path.parent), env=build_subprocess_env(), **popen_kwargs,
+                timeout=self.script_timeout_seconds, cwd=str(path.parent), env=env, **popen_kwargs,
                 check=False,
             )
         except subprocess.TimeoutExpired:
             logger.warning("[webhook] script timed out: %s", path)
-            return False, None
+            return "failed", None
         except Exception as exc:
             logger.warning("[webhook] script execution failed: %s", exc)
-            return False, None
+            return "failed", None
         stdout, stderr = (result.stdout or "").strip(), (result.stderr or "").strip()
         try:
             from agent.redact import redact_sensitive_text
@@ -209,18 +231,19 @@ class WebhookRouteProcessor:
             logger.warning("[webhook] Failed to redact script output: %s", exc)
             stdout = stderr = "[REDACTED - redaction failed]"
         if result.returncode != 0:
-            # A veto normally says why; rc!=0 with NO output at all is the "interpreter never
+            # A failure normally says why; rc!=0 with NO output at all is the "interpreter never
             # started" signature (WSL stub, missing shebang target) and must reach errors.log.
             level = logging.WARNING if not stdout and not stderr else logging.INFO
-            logger.log(level, "[webhook] script ignored webhook path=%s code=%s stderr=%s", path.name, result.returncode, stderr[:200])
-        if result.returncode != 0 or not stdout or stdout == "[SILENT]":
-            return False, None
+            logger.log(level, "[webhook] script execution failed path=%s code=%s stderr=%s", path.name, result.returncode, stderr[:200])
+            return "failed", None
+        if not stdout or stdout == "[SILENT]":
+            return "ignored", None
         try:
             transformed = json.loads(stdout)
         except json.JSONDecodeError:
             transformed = {**payload, "script_output": stdout}
         if not isinstance(transformed, dict):
             logger.warning("[webhook] script stdout must be a JSON object or text")
-            return False, None
+            return "failed", None
         silenced = transformed.get("[SILENT]") is True or transformed.get("__hermes_ignore__") is True
-        return (False, None) if silenced else (True, transformed)
+        return ("ignored", None) if silenced else ("continue", transformed)
