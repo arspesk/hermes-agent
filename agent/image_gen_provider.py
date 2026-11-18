@@ -40,7 +40,13 @@ class ImageGenProvider(CatalogProviderBase):
         ``source_image_role`` (``"style"`` when image inputs set the look and are not edited). Surfaced in the
         dynamic tool schema so the model knows when ``image_url`` / ``upscale`` / each control is
         honored, and only declared controls are passed to :meth:`generate`; the text-only default
-        keeps non-overriding providers backward compatible."""
+        keeps non-overriding providers backward compatible.
+
+        ``mask_modes`` (e.g. ``["post_composite"]``) is an opt-in list of masked-edit modes. When
+        non-empty the tool layer advertises the ``mask_image_url`` argument for the active
+        provider. Providers MUST only declare a mode they actually implement (e.g.
+        ``"post_composite"`` for a local composite, not true model inpainting). Default: empty
+        (no mask argument surfaced)."""
         return {"modalities": ["text"], "max_reference_images": 0}
 
     @abc.abstractmethod
@@ -57,7 +63,13 @@ class ImageGenProvider(CatalogProviderBase):
         style/composition refs, clamped to ``max_reference_images``); any source image
         routes to the edit endpoint. Return :func:`success_response` / :func:`error_response`.
         Unknown ``kwargs`` MUST be ignored (forward compat); ``upscale`` (bool) is a
-        post-generation high-res pass, reported as ``upscaled: True`` in ``extra``."""
+        post-generation high-res pass, reported as ``upscaled: True`` in ``extra``.
+
+        Known optional kwarg: ``mask_image_url`` (str) — a binary mask for a region edit,
+        forwarded only to providers whose ``capabilities()`` declares a ``mask_modes`` entry.
+        Providers that implement masked editing must report the honest mode (e.g.
+        ``mask_mode: "post_composite"``) and must not claim the underlying model itself
+        honored the mask unless it truly did."""
 
 
 def resolve_aspect_ratio(value: Optional[str]) -> str:

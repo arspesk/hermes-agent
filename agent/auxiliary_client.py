@@ -4563,6 +4563,9 @@ def _walk_fallback(walk: _FallbackWalk, route: Any, messages: Optional[list], fi
         try:
             fb_resp = yield _LadderStep("fallback", (fb_client, fb_model, fb_label))
         except Exception as candidate_err:
+            from agent.pc_local_policy import private_image_call
+            if private_image_call({"messages": messages or []}, str(getattr(fb_client, "base_url", "") or "")):
+                raise
             if _is_interrupt_error(candidate_err):
                 raise
             walk.failed(fb_label, candidate_err, is_async=route.async_mode)
@@ -7009,6 +7012,8 @@ def _build_call_kwargs(
     # Conversation affinity (OpenCode relay, opt-in custom-provider header) — same key as the main
     # turn so compression/title/vision calls stay on the conversation's warm backend.
     from agent.opencode_affinity import merge_session_affinity_headers
+    from agent.pc_local_policy import apply_call_policy
+    kwargs = apply_call_policy(kwargs, provider, base_url, task)
     return merge_session_affinity_headers(kwargs, provider, base_url, _runtime_main_value("session_id") or None)
 
 
@@ -7757,6 +7762,12 @@ def _prepare_aux_request(
         no_progress_timeout=no_progress_timeout)
     if extra_headers:
         kwargs["extra_headers"] = dict(extra_headers)
+    # PC-local call policy on the ACTUAL endpoint, for sync and async alike: pops the
+    # ``pc_vision_overview`` router hint before any cloud call, and re-applies the PC routing
+    # headers on top of the caller's per-request ``extra_headers`` (clawbro-local).
+    from agent.pc_local_policy import apply_call_policy
+    kwargs = apply_call_policy(kwargs, request_provider,
+                               str(getattr(client, "base_url", "") or resolved_base_url or ""), task)
     # Convert image blocks for Anthropic-compatible endpoints (e.g. MiniMax)
     client_base = str(getattr(client, "base_url", "") or "")
     if _is_anthropic_compat_endpoint(request_provider, client_base):
@@ -8534,6 +8545,9 @@ def _call_llm_impl(
     if exc is None:
         return resp
     failure = _primary_failure(req, exc)
+    from agent.pc_local_policy import private_image_call
+    if private_image_call(kwargs, str(getattr(client, "base_url", "") or req.resolved_base_url)):
+        raise failure.error  # private PC images never retry elsewhere
     # Bounded same-provider retry (backoff, auxiliary.transient_retries) for transient blips before fallback:
     # a dropped connection shouldn't abandon a healthy provider (matters for pinned MoA advisors).
     if _should_retry_same_provider(task, failure, ""):
@@ -8550,6 +8564,8 @@ def _call_llm_impl(
             failure = _primary_failure(req, exc)
             if not aux_errors.same_provider_retry(failure.verdict):
                 break
+    if private_image_call(kwargs, str(getattr(client, "base_url", "") or req.resolved_base_url)):
+        raise failure.error  # private PC images cannot enter a cloud fallback chain
     # Patch #20 (clawbro-local, 2026-09-24) — rung contract: every "retry once" rung of the recovery
     # ladder either returns a response or narrows the failure and falls through (``_rung_falls_through``),
     # so the provider-fallback rung classifies it and the unclassified rung can still use the task's
@@ -8695,6 +8711,9 @@ async def _async_call_llm_impl(
     if exc is None:
         return resp
     failure = _primary_failure(req, exc)
+    from agent.pc_local_policy import private_image_call
+    if private_image_call(kwargs, str(getattr(client, "base_url", "") or req.resolved_base_url)):
+        raise failure.error  # private PC images never retry elsewhere
     # The async Codex adapter wraps the sync stream via to_thread: same TimeoutError here.
     if _should_retry_same_provider(task, failure, " (async)"):
         logger.info("Auxiliary %s (async): transient transport error; retrying "
@@ -8703,6 +8722,8 @@ async def _async_call_llm_impl(
         if exc is None:
             return resp
         failure = _primary_failure(req, exc)
+    if private_image_call(kwargs, str(getattr(client, "base_url", "") or req.resolved_base_url)):
+        raise failure.error  # private PC images cannot enter a cloud fallback chain
     # Patch #20 (clawbro-local, 2026-09-24): same rung contract as call_llm(); an interrupt never
     # reaches the recovery ladder.
     if _is_interrupt_error(failure.error):

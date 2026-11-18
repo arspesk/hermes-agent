@@ -699,6 +699,7 @@ async def _resize_prepared(prepared: _PreparedImage, scale_info: dict, **kwargs)
 
 async def _vision_analyze_native(
     image_url: str, question: str, task_id: Optional[str] = None, region: Optional[list] = None,
+    detail: str = "full",
 ) -> Any:
     """Fast path for vision-capable main models: a ``_multimodal`` envelope dict on success,
     or a JSON error string (the normal tool-result contract) on failure."""
@@ -724,6 +725,27 @@ async def _vision_analyze_native(
             return tool_error(str(exc), success=False)
         image_data_url = await _run_encode_on_cpu_executor(
             _image_to_base64_data_url, prepared.path, mime_type=prepared.mime)
+
+        # Deliberate per-tool-call policy (local patch: pc_vision detail). Main
+        # attachments/history are untouched.
+        from agent.auxiliary_client import _read_main_base_url, _read_main_provider
+        from agent.pc_local_policy import is_pc_local
+        if detail not in ("overview", "full"):
+            return tool_error("detail must be overview or full", success=False)
+        if detail == "overview" and region is None and is_pc_local(
+                _read_main_base_url(), _read_main_provider()):
+            from agent.pc_vision import prepare_chat
+            from agent.auxiliary_client import _read_main_model
+            pc_prepared = await _run_encode_on_cpu_executor(
+                prepare_chat,
+                {"model": _read_main_model(), "pc_vision": {"mode": "overview"},
+                 "messages": [{"role": "user", "content": [
+                     {"type": "image_url", "image_url": {"url": image_data_url}}]}]},
+                "/v1/chat/completions")
+            image_data_url = pc_prepared["messages"][0]["content"][0]["image_url"]["url"]
+            # The original reference remains the tool input for crops.
+            question += "\nOverview image: fine text/details may require a region or detail=full."
+
         # Proactive embed cap: this image is re-sent on every later turn, so resize DOWN to the
         # history-reuse target whenever the byte or long-edge cap is exceeded, not just at 20 MB.
         _scale_info: dict = {}
@@ -892,7 +914,7 @@ async def _run_analysis(
 
 async def vision_analyze_tool(
     image_url: str, user_prompt: str, model: str | None = None,
-    task_id: Optional[str] = None, region: Optional[list] = None) -> str:
+    task_id: Optional[str] = None, region: Optional[list] = None, detail: str = "overview") -> str:
     """Describe an image (URL, local path, data: URL) with the auxiliary vision LLM. ``user_prompt``
     is pre-formatted by the caller. Temp images live under $HERMES_HOME/cache/vision/."""
     async def stage(prompt: str, debug_call_data: dict, temp_paths: list) -> tuple:
@@ -913,6 +935,13 @@ async def vision_analyze_tool(
         messages = _media_messages(prompt, "image_url", image_data_url)
         logger.info("Processing image with vision model...")
         call_kwargs = _aux_call_kwargs(messages, model, 120.0)
+        # local patch: pc_vision detail — overview is consumed by
+        # agent.pc_local_policy.apply_call_policy (PC router only; cloud calls
+        # never receive the extension field).
+        if detail not in ("overview", "full"):
+            raise ValueError("detail must be overview or full")
+        if detail == "overview" and region is None:
+            call_kwargs["extra_body"] = {"pc_vision_overview": True}
         _load_auxiliary_client()
         try:
             response = await async_call_llm(**call_kwargs)
@@ -984,6 +1013,8 @@ VISION_ANALYZE_SCHEMA = {
                 "type": "string",
                 "description": "Your question or request about the image."
             },
+            "detail": {"type": "string", "enum": ["overview", "full"],
+                       "description": "PC auxiliary only: overview bounds resolution/output; full preserves fine text. Regions always use full detail. Native PC uses overview only when explicit; cloud preserves existing policy."},
             "region": {
                 "type": "array",
                 "items": {"type": "integer"},
@@ -1018,18 +1049,23 @@ def _configured_aux_model(sections: tuple, env_vars: tuple) -> Optional[str]:
 async def _handle_vision_analyze(args: dict[str, Any], **kw: Any) -> str:
     image_url, question, region = args.get("image_url", ""), args.get("question", ""), args.get("region")
     task_id = kw.get("task_id")
+    # local patch: pc_vision detail — forwarded only when the call sets it, so the
+    # default call shape stays upstream's (native defaults to "full", aux to "overview").
+    detail_kw = {"detail": args["detail"]} if args.get("detail") is not None else {}
     # No concurrency gate around the whole analysis — the CPU burst is bounded inside the
     # encode/resize step, so multi-image fan-out keeps full request concurrency.
     if _should_use_native_vision_fast_path():
         logger.info("vision_analyze: native fast path")
-        return await _vision_analyze_native(image_url, question, task_id=task_id, region=region)
+        return await _vision_analyze_native(image_url, question, task_id=task_id, region=region,
+                                            **detail_kw)
 
     # Legacy path: aux LLM describes the image and we return its text.
     full_prompt = (
         "Fully describe and explain everything about this image, then answer the "
         f"following question:\n\n{question}")
     model = _configured_aux_model(("vision",), ("AUXILIARY_VISION_MODEL",))
-    return await vision_analyze_tool(image_url, full_prompt, model, task_id=task_id, region=region)
+    return await vision_analyze_tool(image_url, full_prompt, model, task_id=task_id, region=region,
+                                     **detail_kw)
 
 
 registry.register(

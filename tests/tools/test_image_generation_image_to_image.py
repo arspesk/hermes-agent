@@ -314,3 +314,127 @@ class TestDynamicSchema:
         assert entry.dynamic_schema_overrides is not None
         out = entry.dynamic_schema_overrides()
         assert "description" in out
+
+
+# ---------------------------------------------------------------------------
+# Prior-generation input guard (input_provenance_warning)
+# ---------------------------------------------------------------------------
+
+
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+class TestInputProvenanceWarning:
+    """An edit source that is an earlier generation (not a user upload) gets an
+    advisory ``input_provenance_warning``; the call itself is never blocked."""
+
+    GENERATED = "pclocal_qwenimage_edit_20260930_191229_867ca3cb.png"
+    UPLOAD = "img_182ae3f0b988.png"
+
+    def _install(self, cfg_home, monkeypatch):
+        import tools.image_generation_tool as image_tool
+        from hermes_cli import plugins as plugins_module
+        from agent import image_gen_registry as reg
+
+        monkeypatch.delenv("TERMINAL_ENV", raising=False)
+        provider = _EditCapableProvider()
+        reg.register_provider(provider)
+        monkeypatch.setattr(image_tool, "_read_configured_image_provider", lambda: "editcap")
+        monkeypatch.setattr(plugins_module, "_ensure_plugins_discovered", lambda *a, **k: None)
+        monkeypatch.setattr(reg, "get_provider", lambda n: provider if n == "editcap" else None)
+        cache = cfg_home / "cache" / "images"
+        cache.mkdir(parents=True)
+        return image_tool, provider, cache
+
+    def _run(self, image_tool, **args):
+        args["prompt"] = "edit it"
+        return json.loads(image_tool._handle_image_generate(args))
+
+    def test_warns_for_prior_generation_base_image(self, cfg_home, monkeypatch):
+        image_tool, provider, cache = self._install(cfg_home, monkeypatch)
+        src = cache / self.GENERATED
+        src.write_bytes(_PNG_MAGIC)
+
+        out = self._run(image_tool, image_url=str(src))
+
+        warning = out["input_provenance_warning"]
+        assert self.GENERATED in warning
+        assert "previous generation" in warning
+        assert "original source" in warning
+        assert "mask_image_url" in warning
+        # Warning only: the call ran and the provider saw the untouched input.
+        assert out["success"] is True
+        assert provider.received["image_url"] == str(src)
+
+    def test_result_otherwise_unchanged(self, cfg_home, monkeypatch):
+        image_tool, _provider, cache = self._install(cfg_home, monkeypatch)
+        generated = cache / self.GENERATED
+        upload = cache / self.UPLOAD
+        for p in (generated, upload):
+            p.write_bytes(_PNG_MAGIC)
+
+        warned = self._run(image_tool, image_url=str(generated))
+        plain = self._run(image_tool, image_url=str(upload))
+
+        warned.pop("input_provenance_warning")
+        assert list(warned) == list(plain)
+        assert warned == plain
+
+    def test_no_warning_for_user_upload(self, cfg_home, monkeypatch):
+        image_tool, _provider, cache = self._install(cfg_home, monkeypatch)
+        src = cache / self.UPLOAD
+        src.write_bytes(_PNG_MAGIC)
+
+        out = self._run(image_tool, image_url=str(src))
+        assert out["success"] is True
+        assert "input_provenance_warning" not in out
+
+    def test_no_warning_for_generator_name_outside_cache(
+        self, cfg_home, monkeypatch, tmp_path_factory,
+    ):
+        image_tool, _provider, _cache = self._install(cfg_home, monkeypatch)
+        elsewhere = tmp_path_factory.mktemp("not-hermes-cache") / self.GENERATED
+        elsewhere.write_bytes(_PNG_MAGIC)
+
+        out = self._run(image_tool, image_url=str(elsewhere))
+        assert out["success"] is True
+        assert "input_provenance_warning" not in out
+
+    def test_no_warning_for_remote_url(self, cfg_home, monkeypatch):
+        image_tool, _provider, _cache = self._install(cfg_home, monkeypatch)
+        out = self._run(image_tool, image_url="https://in/" + self.GENERATED)
+        assert "input_provenance_warning" not in out
+
+    def test_warns_for_prior_generation_reference(self, cfg_home, monkeypatch):
+        image_tool, _provider, cache = self._install(cfg_home, monkeypatch)
+        upload = cache / self.UPLOAD
+        ref = cache / "pclocal_qwenimage_masked_20260930_191500_0a1b2c3d.png"
+        for p in (upload, ref):
+            p.write_bytes(_PNG_MAGIC)
+
+        out = self._run(image_tool, image_url=str(upload), reference_image_urls=[str(ref)])
+        assert ref.name in out["input_provenance_warning"]
+        assert upload.name not in out["input_provenance_warning"]
+
+    def test_generic_generator_name_falls_back_to_regex(self, cfg_home, monkeypatch):
+        image_tool, _provider, cache = self._install(cfg_home, monkeypatch)
+        # Shape written by agent.image_gen_provider.save_b64_image for any provider.
+        src = cache / "openai_codex_high_20260930_120000_deadbeef.png"
+        src.write_bytes(_PNG_MAGIC)
+
+        out = self._run(image_tool, image_url=str(src))
+        assert src.name in out["input_provenance_warning"]
+
+    def test_warns_for_anything_in_generated_images_dir(self, cfg_home, monkeypatch):
+        # v0.22 merge: save_b64_image now writes to cache/generated/images
+        # (agent.provider_media), so every file there is a prior generation,
+        # whatever its name.
+        image_tool, _provider, _cache = self._install(cfg_home, monkeypatch)
+        gen_dir = cfg_home / "cache" / "generated" / "images"
+        gen_dir.mkdir(parents=True)
+        src = gen_dir / "anything.png"
+        src.write_bytes(_PNG_MAGIC)
+
+        out = self._run(image_tool, image_url=str(src))
+        assert out["success"] is True
+        assert src.name in out["input_provenance_warning"]
