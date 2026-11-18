@@ -172,6 +172,24 @@ def finish_text_response(
                 sum(1 for m in messages if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls")),
             )
     final_response = _promoted or assistant_message.content or ""
+
+    # local patch 2026-10-08 interrupt-echo: small local models
+    # (pc-local davidau) sometimes answer a redirected turn with
+    # nothing but the replay placeholder / scaffold marker they
+    # saw in history. That is not an answer: treat it as an empty
+    # response so the normal empty-retry path re-asks instead of
+    # delivering "[response interrupted]" as the reply.
+    from agent.conversation_loop import _is_interrupt_echo
+
+    if _is_interrupt_echo(final_response):
+        logger.warning(
+            "Model echoed the interrupt placeholder as its reply "
+            "(%r) — treating as empty response and retrying",
+            final_response.strip()[:80],
+        )
+        final_response = ""
+        agent._current_streamed_assistant_text = ""
+
     # Unmute: _mute_post_response from a housekeeping tool turn must not silence
     # empty-response warnings on the final response path.
     agent._mute_post_response = False

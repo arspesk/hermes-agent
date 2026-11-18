@@ -74,6 +74,36 @@ _STALE_MARKER_RE = re.compile(r"^\[[A-Za-z_][A-Za-z0-9_.-]*\]$")
 _INTERRUPT_SCAFFOLD_MARKER = "[This response was interrupted by a user correction.]"
 
 
+def _is_interrupt_echo(text: Any) -> bool:
+    """True when a model reply is only the redirect placeholder/scaffold echoed back.
+
+    local patch 2026-10-08 interrupt-echo (see the final-response branch, now
+    ``turn_final_response.finish_text_response``). Both placeholder spellings
+    count: upstream #132949 reworded the placeholder, but history rows written
+    before it still carry the legacy one and models reproduce it verbatim.
+    """
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped or len(stripped) > 400:
+        return False
+    from agent.agent_runtime_helpers_placeholders import (
+        _INTERRUPTED_PLACEHOLDER,
+        _LEGACY_INTERRUPTED_PLACEHOLDER,
+    )
+
+    residue = stripped
+    for token in (
+        _INTERRUPTED_PLACEHOLDER,
+        _LEGACY_INTERRUPTED_PLACEHOLDER,
+        _INTERRUPT_SCAFFOLD_MARKER,
+        "[Context from the interrupted assistant response]",
+        "(empty)",
+    ):
+        residue = residue.replace(token, "")
+    return residue.strip() == ""
+
+
 # One-time wrap-up notice appended when a wall-clock run budget (--run-budget) crosses 80%.
 RUN_BUDGET_WRAPUP_NOTICE = (
     "[SYSTEM NOTICE — run time budget nearly exhausted] Run time budget nearly exhausted. "
