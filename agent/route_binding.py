@@ -74,7 +74,9 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     # raw_codex=True: the main agent needs direct responses.stream() access for Codex providers.
     route = resolve_route_entry_client(entry, provider, model)
     client, model, api_mode_explicit, api_mode = route.client, route.model, route.api_mode_explicit, route.api_mode
-    if client is None:
+    # clawbro-local: a stop that lands while the route resolves must not install the next route
+    # (``is True``: the flag is always a bool on a real agent; a test double's attribute is not a stop).
+    if client is None or getattr(agent, "_interrupt_requested", False) is True:
         return None
     if provider == "moa":
         # A MoA entry means the preset itself, exactly like ``provider: moa`` in config. The client

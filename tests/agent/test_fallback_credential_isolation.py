@@ -45,6 +45,9 @@ def _make_agent(provider="openai-codex", model="gpt-5.5",
     agent._fallback_activated = False
     agent._fallback_index = 0
     agent._fallback_chain = []
+    # clawbro-local: a real agent starts un-interrupted; an unset MagicMock
+    # attribute is truthy and would trigger the stop-during-route guard.
+    agent._interrupt_requested = False
     agent._primary_runtime = {
         "provider": provider,
         "model": model,
@@ -122,6 +125,33 @@ class TestFallbackCredentialIsolation:
         assert agent._credential_pool is fallback_pool
         assert agent._credential_pool.provider == "openai-codex"
         assert agent._transport_cache == {}
+
+    def test_stop_during_route_resolution_installs_no_fallback(self):
+        """clawbro-local (D): a stop that lands while the fallback route resolves must not swap
+        the agent onto that route; the agent keeps its primary runtime."""
+        from agent.route_binding import bind_route_entry
+
+        agent = _make_agent(
+            provider="ollama-cloud",
+            model="glm-5.2",
+            base_url="https://ollama.com/v1",
+            api_mode="chat_completions",
+        )
+        agent._interrupt_requested = True
+        fallback_client = SimpleNamespace(
+            api_key="codex-key",
+            base_url="https://chatgpt.com/backend-api/codex",
+            _custom_headers={},
+        )
+        with patch(
+            "agent.auxiliary_client.resolve_provider_client",
+            return_value=(fallback_client, "gpt-5.5"),
+        ):
+            assert bind_route_entry(
+                agent, {"provider": "openai-codex", "model": "gpt-5.5"}, "openai-codex", "gpt-5.5") is None
+        assert (agent.provider, agent.model, agent.base_url) == (
+            "ollama-cloud", "glm-5.2", "https://ollama.com/v1")
+        assert agent._fallback_activated is False
 
     def test_fallback_skips_a_candidate_whose_pool_is_exhausted_for_hours(self):
         """#89401: a fallback whose every credential is benched until the weekly quota resets is

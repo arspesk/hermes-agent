@@ -513,7 +513,13 @@ _SERVER_DISCONNECT_PATTERNS = (
     "network connection lost", "unexpected eof", "incomplete chunked read",
 )
 # Other premature-close wording (aux-ladder phrasings): a transport retry, never an overflow guess.
-_PREMATURE_CLOSE_PATTERNS = ("connection reset", "response ended prematurely", "remoteprotocolerror", "localprotocolerror")
+_PREMATURE_CLOSE_PATTERNS = (
+    "connection reset", "response ended prematurely", "remoteprotocolerror", "localprotocolerror",
+    # clawbro-local (D, 2026-09-24): a relay (opencode-go) that lost its own upstream stream reports it
+    # as a status-less SSE error event or RuntimeError; the 5xx form already reads as a server error.
+    "stream ended before terminal chunk",
+    "upstream stream ended",
+)
 
 # Deterministic cert failures (proxy, missing CA, expired/self-signed) — fail
 # fast. Checked BEFORE _SSL_TRANSIENT_PATTERNS: these also contain "[SSL:".

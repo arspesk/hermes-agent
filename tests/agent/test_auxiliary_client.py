@@ -1648,11 +1648,15 @@ class TestStaleFallbackCandidateSkip:
         assert stale_fb.chat.completions.create.call_count == 1
         assert healthy_fb.chat.completions.create.call_count == 1
 
-    def test_non_auth_fallback_error_still_raises(self, monkeypatch):
-        """A non-auth error from the fallback candidate propagates unchanged."""
+    def test_non_auth_fallback_error_is_logged_and_original_raised(self, caplog):
+        """A non-auth error from the last fallback candidate no longer replaces
+        the real cause: it is logged, and the PRIMARY's error is re-raised once
+        nothing else can serve (Patch #21 — the classified path walks every
+        candidate instead of letting the first candidate's error escape)."""
+        primary_err = self._timeout_err()
         primary_client = MagicMock()
         primary_client.base_url = "https://chatgpt.com/backend-api/codex"
-        primary_client.chat.completions.create.side_effect = self._timeout_err()
+        primary_client.chat.completions.create.side_effect = primary_err
 
         broken_fb = MagicMock()
         broken_fb.base_url = "https://api.anthropic.com"
@@ -1667,12 +1671,18 @@ class TestStaleFallbackCandidateSkip:
              patch("agent.auxiliary_client._try_main_fallback_chain",
                    return_value=(None, None, "")), \
              patch("agent.auxiliary_client._try_payment_fallback",
-                   return_value=(broken_fb, "claude-haiku-4-5-20251001", "anthropic")):
-            with pytest.raises(ValueError, match="malformed response"):
+                   return_value=(broken_fb, "claude-haiku-4-5-20251001", "anthropic")), \
+             caplog.at_level(logging.INFO, logger="agent.auxiliary_client"):
+            with pytest.raises(type(primary_err)) as excinfo:
                 call_llm(
                     task="compression",
                     messages=[{"role": "user", "content": "summarize"}],
                 )
+
+        assert excinfo.value is primary_err
+        assert broken_fb.chat.completions.create.call_count == 1
+        assert "candidate anthropic failed (ValueError: malformed response)" in caplog.text
+        assert "all fallbacks exhausted" in caplog.text
 
 
 class TestDataEnvelopeUnwrap:

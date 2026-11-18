@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
 from urllib.parse import urlparse, parse_qs, urlunparse
 
 from agent.local_prompt_progress import (
@@ -3591,6 +3591,42 @@ class _ClassifiedAttempt(Exception):
         self.failure = failure
 
 
+def _is_interrupt_error(exc: BaseException) -> bool:
+    """clawbro-local (D, 2026-09-24): a user/host stop that must never be answered with fallback.
+
+    ``auxiliary_call_outcome.is_cancellation`` (``InterruptedError`` is an ``OSError``, so the aux
+    ``except Exception`` handlers catch it; every other stop signal is a bare ``BaseException``), also seen
+    through a ``_ClassifiedAttempt`` wrapper. Retry rungs and the fallback walk re-raise these instead of
+    trying another provider for a call the user stopped."""
+    if isinstance(exc, _ClassifiedAttempt):
+        exc = exc.failure.error
+    return auxiliary_call_outcome.is_cancellation(exc)
+
+
+def _failure_ends_recovery(failure: aux_errors.Failure) -> bool:
+    """clawbro-local (D): no later rung or provider may take this failure: an interrupt, a policy refusal
+    of the content itself, or a hook that declined fallback (upstream's terminal answers stay terminal)."""
+    verdict = failure.verdict
+    return (_is_interrupt_error(failure.error) or aux_errors.resend_cannot_help(verdict)
+            or bool(verdict.error_context.get("hook_declines_fallback")))
+
+
+def _note_retry_rung_failure(
+    task: Optional[str], rung: str, retry_err: Exception, *, is_async: bool = False,
+) -> None:
+    """Log a failed same-provider retry rung before it falls through (Patch #20).
+
+    A "retry once without X" rung (temperature, structured output, max_tokens, credential refresh, ...)
+    used to re-raise any retry error no later rung acted on, which skipped the whole fallback decision,
+    including the task's configured ``fallback_chain``. Rungs now hand the retry error to that decision
+    instead; this line keeps the retry error visible even when the ORIGINAL error is what finally propagates.
+    """
+    logger.info(
+        "Auxiliary %s%s: retry after %s failed (%s: %s); continuing to fallback handling",
+        task or "call", " (async)" if is_async else "", rung, type(retry_err).__name__, retry_err,
+    )
+
+
 def _retry_same_provider_sync(*, resolved_provider: str, resolved_api_mode: Optional[str], task: Optional[str], **prep) -> Any:
     retry_client, retry_kwargs = _prepare_same_provider_retry(
         task=task, resolved_provider=resolved_provider, resolved_api_mode=resolved_api_mode, async_mode=False, **prep,
@@ -4238,9 +4274,328 @@ def _try_configured_fallback_for_unavailable_client(
     """Task fallback_chain when an explicit aux provider cannot build a client (no key/OAuth/pool creds);
     stops at the per-task chain — the main-agent model stays the runtime last resort."""
     explicit = (failed_provider or "").strip().lower()
-    if not task or not explicit or explicit in {"auto"}:
+    if not task or not explicit or explicit in {"auto"} or _aux_fallback_blocked():  # nsfw-aux-nofallback
         return None, None, ""
     return _try_configured_fallback_chain(task, explicit, reason="provider unavailable")
+
+
+# ── Last-resort failover for an error no failure label claims ─────────────
+#
+# ``aux_errors.fallback_label`` is deliberately narrow: a 400 is ambiguous (malformed request vs. route
+# incapacity) and blindly failing over on a malformed request would mask a misconfiguration by silently
+# switching providers. That intent is preserved — a task with NO configured chain still fails fast.
+#
+# What was missing is the case where the user has SPELLED OUT a fallback_chain for the task: "if the
+# primary can't serve this, try these." The live case was a bare ``Error code: 400 - {'model':
+# 'deepseek-v4.1-flash'}`` killing title generation three times in one morning while five configured
+# candidates sat unused. Logged under its own reason: each one means the classifier is missing a pattern.
+_UNCLASSIFIED_FALLBACK_REASON = "unclassified error"
+
+
+def _task_has_configured_fallback_chain(task: Optional[str]) -> bool:
+    """Whether *task* carries an explicit ``fallback_chain`` in config."""
+    if not task:
+        return False
+    chain = _get_auxiliary_task_config(task).get("fallback_chain")
+    return isinstance(chain, list) and bool(chain)
+
+
+# ── One fallback walk, shared by the classified and unclassified paths ────
+#
+# Patch #21 (clawbro-local, 2026-09-24). The classified fallback path used to pick ONE candidate and let
+# that candidate's error escape, so the rest of the chain was never tried. Live: chain = [commandcode,
+# openai-codex, openrouter x2]; a commandcode failure killed title generation while openai-codex was
+# healthy. Upstream's ordered re-walk (``_next_fallback_after_quarantine``, #106367) only advances past a
+# candidate that was QUARANTINED (capacity error / dead credential); any other candidate error still
+# escapes and an empty reply still "serves". The ladder's provider-fallback rung drives this walk instead.
+
+
+def _fallback_response_is_empty(response: Any) -> bool:
+    """True when a fallback reply carries neither text content nor tool calls.
+
+    ``_validate_llm_response`` only checks the ``choices[0].message`` shape, so a reasoning model that spends
+    its whole ``max_tokens`` budget thinking comes back "valid" with an empty ``content`` (live: commandcode
+    deepseek-v4.1-flash). Callers read ``message.content``, so to them that reply is a failure. Anything but
+    a ``choices`` list counts as content: this may only skip a reply that is provably empty.
+    """
+    choices = response.get("choices") if isinstance(response, dict) else getattr(response, "choices", None)
+    if not isinstance(choices, (list, tuple)) or not choices:
+        return False
+    first = choices[0]
+    msg = first.get("message") if isinstance(first, dict) else getattr(first, "message", None)
+    if msg is None:
+        return True
+    if isinstance(msg, str):
+        return not msg.strip()
+    if _message_field(msg, "tool_calls") or _message_field(msg, "function_call"):
+        return False
+    content = _message_field(msg, "content")
+    if content is None:
+        return True
+    if isinstance(content, str):
+        return not content.strip()
+    if isinstance(content, list):
+        return not any(
+            (part if isinstance(part, str) else str(_message_field(part, "text") or "")).strip()
+            for part in content
+        )
+    return False
+
+
+def _aux_fallback_blocked(main_runtime: Optional[dict[str, Any]] = None) -> bool:
+    """local patch 2026-10-21 nsfw-aux-nofallback: True when the active session's main runtime is an
+    endpoint listed in ``auxiliary.no_fallback_base_urls`` (substring match, e.g. the local PC router).
+    Such a session's aux calls fail closed instead of walking the fallback chains to a cloud provider.
+    Context-local runtime only (never the compat mirror, which may hold another session's endpoint);
+    ``main_runtime``, a caller's explicit runtime, is checked as well (either one blocks)."""
+    try:
+        bases = [str(runtime.get("base_url") or "").strip().lower()
+                 for runtime in (_RUNTIME_MAIN_CONTEXT.get(), main_runtime) if isinstance(runtime, dict)]
+        bases = [base for base in bases if base]
+        if not bases:
+            return False
+        from hermes_cli.config import load_config_readonly
+        markers = ((load_config_readonly() or {}).get("auxiliary") or {}).get("no_fallback_base_urls") or []
+        markers = [str(m).strip().lower() for m in markers if str(m).strip()]
+        return any(marker in base for marker in markers for base in bases)
+    except Exception:
+        return False
+
+
+class _FallbackWalk:
+    """One walk over an auxiliary call's fallback candidates.
+
+    Candidates come in order: every remaining ``fallback_chain`` entry (the failed primary/model and
+    anything already tried are skipped), then the candidates the caller's ``later_layer`` yields (a
+    generator, driven lazily: for auto every viable main-chain entry, Patch #22), then, only if some
+    candidate was quarantined (``_call_fallback_candidate_*`` returned None: stale credential or a capacity
+    error, #106367), ``stale_layer`` picks — each pick must be new, so the layer stops as soon as it hands
+    back a tried one. ``tried_labels`` and ``tried_lanes`` (label, model, base_url) span all of it, so a
+    candidate never runs twice; ``tried_destinations`` holds the backends run so far, so the main-chain
+    layer can skip an entry the configured chain already covered.
+
+    A candidate that raises, returns ``None`` (already quarantined and logged by
+    ``_call_fallback_candidate_*``) or returns an empty reply has failed and the walk moves on.
+    Interrupts are never swallowed: they stop the walk.
+    """
+
+    def __init__(
+        self,
+        task: Optional[str],
+        failed_provider: Optional[str],
+        *,
+        reason: str,
+        failed_model: Optional[str],
+        failed_base_url: str = "",
+        failure_scope: Any = None,
+        later_layer: Optional[Callable[[], Iterator[tuple[Optional[Any], Optional[str], str]]]] = None,
+        stale_layer: Optional[Callable[[], tuple[Optional[Any], Optional[str], str]]] = None,
+        main_runtime: Optional[dict[str, Any]] = None,
+    ) -> None:
+        self.task = task
+        self.main_runtime = main_runtime
+        self.failed_provider = failed_provider or "auto"
+        self.reason = reason
+        self.failed_model = failed_model
+        self.failed_base_url = failed_base_url or ""
+        self.failure_scope = failure_scope
+        self.tried_labels: set[str] = set()
+        self.tried_lanes: set[tuple[str, Optional[str], str]] = set()
+        self.tried_destinations: set[_FallbackDestination] = set()
+        self._later_layer = later_layer
+        self._stale_layer = stale_layer
+        self._saw_stale_credential = False
+
+    def candidates(self) -> Iterator[tuple[Any, Optional[str], str]]:
+        if _aux_fallback_blocked(self.main_runtime):  # nsfw-aux-nofallback
+            logger.info("Auxiliary %s: fallback blocked (no_fallback_base_urls); failing closed", self.task or "call")
+            return
+        while True:
+            candidate = _try_configured_fallback_chain(
+                self.task, self.failed_provider, reason=self.reason, failed_model=self.failed_model,
+                failed_base_url=self.failed_base_url, failure_scope=self.failure_scope,
+                skip_lanes=self.tried_lanes,
+            )
+            if not self._claim(candidate):
+                break
+            yield candidate
+        if self._later_layer is not None:
+            for candidate in self._later_layer():
+                if not self._claim(candidate):
+                    break
+                yield candidate
+        if self._stale_layer is not None:
+            while self._saw_stale_credential:
+                self._saw_stale_credential = False
+                candidate = self._stale_layer()
+                if not self._claim(candidate, by_label=True):
+                    break
+                yield candidate
+
+    def _claim(
+        self, candidate: Optional[tuple[Optional[Any], Optional[str], str]], *, by_label: bool = False,
+    ) -> bool:
+        """Record ``candidate`` as tried; False when it is empty or already ran.
+
+        A chain pick is identified by its lane (label, model, base_url): the selectors may hand two
+        different lanes the same bare label (e.g. two ``custom`` endpoints). A stale-layer (discovery) pick
+        is labelled by bare provider, so it is also refused when that provider already ran under any lane
+        (``by_label``), and the bare-provider lane of every pick is recorded so the discovery selector's own
+        ``skip_lanes`` check passes over a backend this walk already sent the request to."""
+        if not candidate:
+            return False
+        fb_client, fb_model, fb_label = candidate
+        if fb_client is None:
+            return False
+        base_url = str(getattr(fb_client, "base_url", "") or "")
+        lane = (fb_label, fb_model, base_url)
+        if lane in self.tried_lanes or (by_label and fb_label in self.tried_labels):
+            return False
+        self.tried_lanes.add(lane)
+        self.tried_lanes.add((_fallback_provider_from_label(fb_label), fb_model, base_url))
+        self.tried_labels.add(fb_label)
+        if fb_label.startswith("fallback_providers["):
+            # A stale-layer (discovery) pick is labelled by bare provider; keep a main-chain pick
+            # blocking it, as the bare-provider label every main-chain pick carried before Patch #22 did.
+            self.tried_labels.add(_fallback_provider_from_label(fb_label))
+        destination = getattr(fb_client, "_hermes_fallback_destination", None)
+        if isinstance(destination, _FallbackDestination):
+            self.tried_destinations.add(destination)
+        return True
+
+    def serves(self, fb_resp: Optional[Any], fb_label: str, *, is_async: bool = False) -> bool:
+        """Whether ``fb_resp`` answers the call; otherwise record why not."""
+        if fb_resp is None:
+            # Quarantined by ``_call_fallback_candidate_*`` (warning logged there): a dead
+            # credential or a capacity error. Arms the stale layer's discovery pick.
+            self._saw_stale_credential = True
+            self._log_failure(fb_label, "was quarantined (see the warning above)", is_async)
+            return False
+        if _fallback_response_is_empty(fb_resp):
+            self._log_failure(fb_label, "returned no content", is_async)
+            return False
+        return True
+
+    def failed(self, fb_label: str, candidate_err: Exception, *, is_async: bool = False) -> None:
+        self._log_failure(fb_label, f"failed ({type(candidate_err).__name__}: {candidate_err})", is_async)
+
+    def _log_failure(self, fb_label: str, what: str, is_async: bool) -> None:
+        logger.info(
+            "Auxiliary %s%s: %s fallback candidate %s %s; trying the next candidate",
+            self.task or "call", " (async)" if is_async else "", self.reason, fb_label, what,
+        )
+
+
+def _classified_fallback_walk(
+    task: Optional[str],
+    resolved_provider: Optional[str],
+    *,
+    reason: str,
+    failed_model: Optional[str],
+    is_auto: bool,
+    failed_base_url: str = "",
+    failure_scope: Any = None,
+    main_runtime: Optional[dict[str, Any]] = None,
+    task_chain_only: bool = False,
+) -> _FallbackWalk:
+    """The walk for a failure ``aux_errors.fallback_label`` claimed (#26882, #26803).
+
+    Order: the task's ``fallback_chain``; then for auto every viable main fallback_providers entry in order
+    (or, when that has nothing, the discovery chain), for an explicit provider the main-agent model; then
+    the discovery chain once more if a candidate was quarantined.
+
+    ``task_chain_only`` (an auth error from an explicit provider whose task has its own chain) stops at
+    the task's ``fallback_chain`` — the user never opted that task into discovery or the main model.
+
+    Patch #22 (clawbro-local, 2026-09-30): the auto layer used to take only the FIRST viable main-chain
+    entry. Live: goal_judge (auto, no chain) hit Anthropic 429 -> fallback_providers[0] openai-codex 429
+    -> raised, while three of fallback_providers[1..4] were healthy.
+    """
+    later_layer = stale_layer = None
+    if not task_chain_only:
+        if is_auto:
+            def later_layer():
+                while True:
+                    candidate = _try_main_fallback_chain(
+                        task, resolved_provider or "auto", reason=reason,
+                        failed_model=failed_model, failed_base_url=failed_base_url,
+                        failure_scope=failure_scope,
+                        skip_labels=walk.tried_labels,
+                        skip_destinations=walk.tried_destinations)
+                    if not candidate or candidate[0] is None:
+                        break
+                    yield candidate
+                # Discovery only when the main chain had nothing viable, not
+                # when its entries ran here or in the configured chain.
+                if not any(label.startswith("fallback_providers[") for label in walk.tried_labels):
+                    yield _try_payment_fallback(
+                        resolved_provider, task, reason=reason, failed_base_url=failed_base_url,
+                        failure_scope=failure_scope, main_runtime=main_runtime, skip_lanes=walk.tried_lanes)
+        else:
+            def later_layer():
+                yield _try_main_agent_model_fallback(
+                    resolved_provider, task, reason=reason, failed_model=failed_model,
+                    failed_base_url=failed_base_url, failure_scope=failure_scope)
+
+        def stale_layer():
+            # Upstream's label for the post-quarantine pick (``_next_fallback_after_quarantine``):
+            # a None candidate is a dead credential OR a capacity quarantine (#106367).
+            return _try_payment_fallback(
+                resolved_provider, task, reason="fallback candidate unavailable",
+                failed_base_url=failed_base_url, failure_scope=failure_scope,
+                main_runtime=main_runtime, skip_lanes=walk.tried_lanes)
+    walk = _FallbackWalk(
+        task, resolved_provider, reason=reason, failed_model=failed_model, failed_base_url=failed_base_url,
+        failure_scope=failure_scope, later_layer=later_layer, stale_layer=stale_layer, main_runtime=main_runtime,
+    )
+    return walk
+
+
+def _walk_fallback(walk: _FallbackWalk, route: Any, messages: Optional[list], first_err: Any = None):
+    """Recovery-ladder rung driving ``walk`` (generator, sync and async alike): yields one ``"fallback"``
+    step per candidate and returns the first usable response, or None when every candidate failed. The
+    driver performs the step (``_call_fallback_candidate_sync`` / ``_async``) and throws its error back in.
+    Candidates overwrite ``route_info``; on exhaustion the PRIMARY error is raised, so its route is restored.
+    ``messages``: the request's, for a guard that must keep a candidate's failure from walking on."""
+    primary_route = dict(route.route_info) if route.route_info is not None else None
+    for fb_client, fb_model, fb_label in walk.candidates():
+        _record_route_info(route.route_info, _fallback_provider_from_label(fb_label), fb_model)
+        try:
+            fb_resp = yield _LadderStep("fallback", (fb_client, fb_model, fb_label))
+        except Exception as candidate_err:
+            if _is_interrupt_error(candidate_err):
+                raise
+            walk.failed(fb_label, candidate_err, is_async=route.async_mode)
+            continue
+        if walk.serves(fb_resp, fb_label, is_async=route.async_mode):
+            if route.route_info is not None:  # tell the caller its own route failed, not only where it landed
+                route.route_info.update(failed_model=route.final_model or "", failure=f"{walk.reason}: {first_err}",
+                                        fallback_label=fb_label)
+            return fb_resp
+    if primary_route is not None and route.route_info is not None:
+        route.route_info.update(primary_route)
+    return None
+
+
+def _unclassified_fallback_walk(
+    task: Optional[str],
+    resolved_provider: Optional[str],
+    failed_model: Optional[str],
+    *,
+    failed_base_url: str = "",
+    main_runtime: Optional[dict[str, Any]] = None,
+) -> _FallbackWalk:
+    """The walk for an error no failure label claimed: the configured chain only."""
+    return _FallbackWalk(
+        task, resolved_provider, reason=_UNCLASSIFIED_FALLBACK_REASON, failed_model=failed_model,
+        failed_base_url=failed_base_url, main_runtime=main_runtime,
+    )
+
+
+# NOTE (2026-10-02): the "Session-scoped chain-only route" patch (aux-route-scope, 2026-09-30) was
+# deliberately REVERTED — see agent/aux_route_scope.py history and docs. It existed only to move #nsfw
+# vision off the channel's main model onto the auxiliary vision fallback_chain. Decision: vision stays on
+# the main model in every channel, including #nsfw. Do not re-add without a new decision from Arsenii.
 
 
 def _fallback_entry_api_key(entry: dict[str, Any]) -> Optional[str]:
@@ -4269,10 +4624,21 @@ def _resolve_fallback_entry(entry: dict[str, Any]) -> tuple[Optional[Any], Optio
 def _try_main_fallback_chain(
     task: Optional[str], failed_provider: str = "", reason: str = "error", *,
     failed_model: Optional[str] = None, failed_base_url: str = "", failure_scope: Any = None, skip_lanes=(),
+    skip_labels: Optional[set[str]] = None,
+    skip_destinations: Optional[set[_FallbackDestination]] = None,
 ) -> tuple[Optional[Any], Optional[str], str]:
     """Top-level main-agent fallback chain for a ``provider: auto`` auxiliary call: auto tasks honour the
     user's main fallback policy before the built-in discovery chain; read via ``get_fallback_chain`` so
-    ``fallback_providers`` and legacy ``fallback_model`` keep the main agent's order."""
+    ``fallback_providers`` and legacy ``fallback_model`` keep the main agent's order.
+
+    Without ``skip_labels`` this returns the first viable entry, labelled by its bare provider name (what
+    auto-route resolution expects). A fallback walk passes ``skip_labels`` to use it as a cursor (Patch #22,
+    clawbro-local): entries whose ``fallback_providers[<index>](<provider>)`` label is in the set are passed
+    over, and the pick comes back under that indexed label, so each call advances by one entry even when
+    two entries share a provider. It also passes ``skip_destinations``, the backends the walk already ran,
+    so an entry that duplicates a tried ``fallback_chain`` entry is not sent a second, identical request;
+    that entry's label is added to ``skip_labels``.
+    """
     try:
         from hermes_cli.config import load_config_readonly
         from hermes_cli.fallback_config import get_fallback_chain
@@ -4284,6 +4650,18 @@ def _try_main_fallback_chain(
         return None, None, ""
     skip = _failed_backend_skip(
         failed_provider, failed_model, failed_base_url=failed_base_url, failure_scope=failure_scope)
+    if (failed_provider or "").strip().lower() in {"", "auto"}:
+        # clawbro-local (Patch #22 contract): an auto route's failed primary IS the main provider, but it
+        # arrives labelled "auto", which matches no entry, so a main-provider entry would be sent the
+        # request that just failed. Apply the same scoped predicate to the main provider.
+        main_provider = (_read_main_provider() or "").strip()
+        if main_provider and main_provider.lower() != "auto":
+            failed_skip = skip
+            main_skip = _failed_backend_skip(
+                main_provider, failed_model, failed_base_url=failed_base_url, failure_scope=failure_scope)
+
+            def skip(provider: str, model: Optional[str], base_url: str = "") -> bool:
+                return failed_skip(provider, model, base_url) or main_skip(provider, model, base_url)
     tried: list[str] = []
     min_ctx = _task_minimum_context_length(task)
     for i, entry in enumerate(chain):
@@ -4295,6 +4673,8 @@ def _try_main_fallback_chain(
             continue
         fb_norm = fb_provider.lower()
         label = f"fallback_providers[{i}]({fb_provider})"
+        if skip_labels is not None and label in skip_labels:
+            continue
         fb_base_url = _custom_health_base_url(fb_provider, entry.get("base_url"))
         if fb_norm == "auto" or skip(fb_provider, fb_model, fb_base_url):
             tried.append(f"{label} (skipped)")
@@ -4309,6 +4689,13 @@ def _try_main_fallback_chain(
             logger.debug("Auxiliary %s: main fallback %s failed to resolve: %s", task or "call", label, exc)
             fb_client, resolved_model = None, None
         if fb_client is not None and _fallback_lane(fb_client, resolved_model or fb_model, fb_provider) not in skip_lanes:
+            if skip_destinations and getattr(fb_client, "_hermes_fallback_destination", None) in skip_destinations:
+                # Covered, not unviable: recording it tells the walk the main chain had something, so it
+                # must not drop to discovery.
+                if skip_labels is not None:
+                    skip_labels.add(label)
+                tried.append(f"{label} (already tried)")
+                continue
             too_small = _context_too_small(
                 entry, fb_provider, resolved_model or fb_model, min_ctx, task=task, label=label,
             )
@@ -4317,7 +4704,11 @@ def _try_main_fallback_chain(
                 continue
             logger.info("Auxiliary %s: %s on %s — main fallback chain to %s (%s)",
                         task or "call", reason, failed_provider or "auto", label, resolved_model or fb_model)
-            return fb_client, resolved_model or fb_model, fb_provider
+            return (
+                fb_client,
+                resolved_model or fb_model,
+                label if skip_labels is not None else fb_provider,
+            )
         tried.append(label)
     if tried:
         logger.debug("Auxiliary %s: main fallback chain exhausted (tried: %s)", task or "call", ", ".join(tried))
@@ -4470,6 +4861,10 @@ def _resolve_auto_route(
     routed = _try_main_provider_route(main_provider, main_model, base_url, api_key, api_mode)
     if routed is not None:
         return routed
+    if _aux_fallback_blocked(runtime):  # nsfw-aux-nofallback: no plan-time hop to a cloud chain either
+        logger.info("Auxiliary %s: main provider unavailable and fallback blocked (no_fallback_base_urls); "
+                    "failing closed", task or "call")
+        return None, None, ""
     if task:
         fb_client, fb_model, fb_label = _try_configured_fallback_chain(
             task, main_provider or "auto", reason="main provider unavailable")
@@ -7408,6 +7803,27 @@ def _param_rung_accepts(failure: aux_errors.Failure) -> bool:
     return failure.rejects_parameter or aux_errors.ladder_accepts(failure, rung_spent=True)
 
 
+def _rung_falls_through(
+    task: Optional[str], what: str, accept: Callable[[aux_errors.Failure], bool], *, is_async: bool = False,
+) -> Callable[[aux_errors.Failure], bool]:
+    """Patch #20 accept predicate for a "retry once" rung (clawbro-local, 2026-09-24).
+
+    Upstream's per-rung predicates (``_param_rung_accepts``, ``aux_errors.ladder_accepts``) re-raise a retry
+    error no later rung acts on, which skips the whole fallback decision — including the task's configured
+    ``fallback_chain`` (the unclassified rung). Wrapped here, a retry failure ``accept`` refuses also narrows
+    ``first_err`` and falls through; every fall-through is logged by ``_note_retry_rung_failure``. An
+    interrupt is never accepted: the user stopped this call and no other provider may be tried; upstream's
+    other terminal answers (a policy refusal, a hook that declined fallback) still re-raise as upstream does."""
+    def _accept(failure: aux_errors.Failure) -> bool:
+        if _is_interrupt_error(failure.error):
+            return False
+        if not accept(failure) and _failure_ends_recovery(failure):
+            return False
+        _note_retry_rung_failure(task, what, failure.error, is_async=is_async)
+        return True
+    return _accept
+
+
 # Immutable route context shared by the recovery rungs.
 class _LadderRoute(NamedTuple):
     client: Any
@@ -7424,6 +7840,9 @@ class _LadderRoute(NamedTuple):
     main_runtime: Optional[dict[str, Any]]
     route_info: Optional[dict[str, str]]
     timeout: Optional[float]
+    # clawbro-local (Patch #21): the request's messages, so the fallback walk can keep a private PC image
+    # out of the cloud chain. Defaulted, so 14-field construction still works.
+    messages: Optional[list] = None
 
 
 def _without_temperature(kwargs: dict) -> Optional[dict]:
@@ -7482,6 +7901,16 @@ class _ParameterRepair(NamedTuple):
     repairs: tuple  # the strips that changed the request (any: provider fallback may take a request-shape failure)
 
 
+# What each parameter rung's retry did, for ``_note_retry_rung_failure`` (Patch #20).
+_PARAM_RUNG_WHAT: dict[Callable[..., Any], str] = {
+    _without_temperature: "dropping temperature",
+    _without_structured_output_format: "dropping the structured-output field",
+    with_reasoning_floor: "raising reasoning to the floor effort",
+    _without_reasoning_fields: "dropping the reasoning field",
+    _without_max_tokens: "dropping max_tokens",
+}
+
+
 def _ladder_parameter_rungs(
     first_err: aux_errors.Failure, route: _LadderRoute, kwargs: dict[str, Any], max_tokens: Optional[int],
 ):
@@ -7502,8 +7931,12 @@ def _ladder_parameter_rungs(
         retry_kwargs = strip(kwargs)
         logger.info("Auxiliary %s%s: %s: %s", task or "call", tag, message, first_err.error)
         rejection = first_err.error
+        # Patch #20: any non-interrupt retry failure narrows first_err; the next parameter
+        # rung still matches on it, and an unmatched one reaches the fallback decision.
         resp, first_err = yield from _rung(
-            _LadderStep("call", (client, retry_kwargs)), _param_rung_accepts, route)
+            _LadderStep("call", (client, retry_kwargs)),
+            _rung_falls_through(task, _PARAM_RUNG_WHAT.get(strip, "a parameter strip"), _param_rung_accepts,
+                                is_async=route.async_mode), route)
         if first_err is None:
             if remember is not None:
                 # Same key _build_call_kwargs looks up (base_info or resolved_base_url), so the
@@ -7551,7 +7984,10 @@ def _ladder_nous_rungs(
                            "retrying with refreshed recommendation %r",
                            task or "call", tag, kwargs.get("model"), healed_model)
             kwargs["model"] = healed_model
-            resp, first_err = yield from _rung(_LadderStep("call", (client, kwargs)), lambda _f: True, route)
+            resp, first_err = yield from _rung(
+                _LadderStep("call", (client, kwargs)),
+                _rung_falls_through(task, "the stale-model self-heal", lambda _f: True, is_async=route.async_mode),
+                route)
             if first_err is None:
                 return resp, None
     # Auth refresh parity with the main agent.
@@ -7561,14 +7997,18 @@ def _ladder_nous_rungs(
             route, kwargs,
             "Auxiliary %s%s: refreshed Nous runtime credentials after paid account check, retrying")
         if step is not None:
-            resp, first_err = yield from _rung(step, accept, route)
+            resp, first_err = yield from _rung(
+                step, _rung_falls_through(task, "the Nous paid-access refresh", accept, is_async=route.async_mode),
+                route)
             if first_err is None:
                 return resp, None
     if aux_errors.auth_refresh(first_err.verdict) and client_is_nous:
         step = _refreshed_nous_step(
             route, kwargs, "Auxiliary %s%s: refreshed Nous runtime credentials after 401, retrying")
         if step is not None:
-            resp, first_err = yield from _rung(step, accept, route)
+            resp, first_err = yield from _rung(
+                step, _rung_falls_through(task, "the Nous 401 credential refresh", accept, is_async=route.async_mode),
+                route)
             if first_err is None:
                 return resp, None
     return None, first_err
@@ -7622,13 +8062,14 @@ def _ladder_credential_rungs(
             step = _LadderStep(
                 "retry_same_provider",
                 (auth_refresh_provider, route.resolved_model or route.final_model, repairs))
-            resp, first_err = yield from _rung(step, accept, route)
+            resp, first_err = yield from _rung(step, _rung_falls_through(
+                task, f"refreshing {auth_refresh_provider} credentials", accept, is_async=route.async_mode), route)
             if first_err is None:
                 return resp, None
             # ``first_err`` is now the retry's own failure, not the original auth error: the
             # pool gate below and the ladder tail's eviction check both read this narrowed
-            # value. An unclaimed failure (e.g. a 500) re-raised out of ``_rung`` above
-            # instead, since the provider-fallback rung only acts on ``aux_errors.fallback_label``.
+            # value. Patch #20: an unclaimed failure (e.g. a 500) also narrows and falls
+            # through, so the provider-fallback rung (or the unclassified rung) decides.
     pool_provider = _failure_pool(route, first_err)[0]
     # Gate on the narrowed error: a connection failure from the retry above arrives here
     # unaccepted on purpose (a fresh key cannot fix an unreachable endpoint), so rotation
@@ -7637,14 +8078,18 @@ def _ladder_credential_rungs(
         # No backoff retry for a payment/quota error: the same exhausted key stays refused.
         if aux_errors.same_key_retry(first_err.verdict):
             from agent.auxiliary_rate_limit_backoff import rate_limit_retry_rungs
-            resp, first_err = yield from rate_limit_retry_rungs(first_err, route, kwargs, accept)
+            # Patch #20: a same-key retry error that is no longer a key problem falls through too;
+            # ``_recover_failure_pool`` then rotates nothing for it (not ``should_rotate_credential``).
+            resp, first_err = yield from rate_limit_retry_rungs(first_err, route, kwargs, _rung_falls_through(
+                task, "the same-key rate-limit retry", accept, is_async=route.async_mode))
             if first_err is None:
                 return resp, None
         if _recover_failure_pool(route, first_err):
             logger.info("Auxiliary %s%s: recovered %s via credential-pool rotation after %s",
                         task or "call", tag, pool_provider, type(first_err.error).__name__)
             step = _LadderStep("retry_same_provider", (resolved_provider, route.resolved_model, repairs))
-            resp, first_err = yield from _rung(step, accept, route)
+            resp, first_err = yield from _rung(step, _rung_falls_through(
+                task, "credential-pool rotation", accept, is_async=route.async_mode), route)
             if first_err is None:
                 return resp, None
             # Rotated key also hit a wall: mark it now so concurrent processes skip it, then fall back.
@@ -7661,6 +8106,8 @@ def _next_fallback_after_quarantine(
     capacity error): remaining configured entries (task chain, then main chain on auto) before the
     discovery chain, past this walk's ``skip_lanes``. ``task_chain_only`` (explicit-provider auth error)
     stops at the task chain — the user never opted that task into discovery or the main model."""
+    if _aux_fallback_blocked(route.main_runtime):  # nsfw-aux-nofallback
+        return None, None, ""
     walk = dict(reason="fallback candidate unavailable", failed_base_url=route.base_info,
                 failure_scope=failure_scope, skip_lanes=skip_lanes)
     fb = _try_configured_fallback_chain(task, resolved_provider or "auto", failed_model=failed_model, **walk)
@@ -7688,7 +8135,28 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
     explicit_auth_with_task_chain = (
         reason == aux_errors.AUTH_ERROR and not is_auto and has_task_fallback_chain
     )
-    if reason is None or not (is_auto or is_capacity_error or explicit_auth_with_task_chain):
+    if reason is None:
+        # Patch #21 (clawbro-local, 2026-09-24) — unclassified rung: no failure label claimed this error,
+        # but a task that carries its own ``fallback_chain`` was told "if this fails, try these", so walk
+        # that chain (and only that chain) before raising. Never for an interrupt, a policy refusal or a
+        # hook that declined fallback (``_failure_ends_recovery``). Logged under its own reason: each one
+        # means the classifier is missing a pattern.
+        if not has_task_fallback_chain or _failure_ends_recovery(failure):
+            return None
+        logger.warning(
+            "Auxiliary %s%s: %s on %s (%s) — no failure predicate matched; trying the "
+            "configured fallback_chain. The classifier is missing a pattern for this response.",
+            task or "call", tag, _UNCLASSIFIED_FALLBACK_REASON, resolved_provider, first_err)
+        resp = yield from _walk_fallback(
+            _unclassified_fallback_walk(task, resolved_provider, route.final_model, failed_base_url=route.base_info,
+                                        main_runtime=route.main_runtime),
+            route, route.messages, first_err)
+        if resp is None:
+            logger.warning(
+                "Auxiliary %s%s: %s on %s and the configured fallback_chain is exhausted. Raising original error.",
+                task or "call", tag, _UNCLASSIFIED_FALLBACK_REASON, resolved_provider)
+        return resp
+    if not (is_auto or is_capacity_error or explicit_auth_with_task_chain):
         return None
     if reason == "payment error":
         # Mark the concrete backend (not the "auto" label) that sent the failed request unhealthy, so later aux
@@ -7720,49 +8188,23 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
         if reason == "payment error" and _custom_health_base_url(resolved_provider, route.base_info)
         else None
     )
-    fb_client, fb_model, fb_label = _try_configured_fallback_chain(
-        task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
-        failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
-    if fb_client is None and is_auto:
-        fb_client, fb_model, fb_label = _try_main_fallback_chain(
-            task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
-            failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
-        if fb_client is None:
-            fb_client, fb_model, fb_label = _try_payment_fallback(
-                resolved_provider, task, reason=reason, failed_base_url=route.base_info,
-                failure_scope=_chain_failure_scope, main_runtime=route.main_runtime)
-    elif fb_client is None and not explicit_auth_with_task_chain:
-        fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
-            resolved_provider, task, reason=reason, failed_model=_chain_failed_model,
-            failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
-    # Ordered walk: a candidate that returns None was quarantined (dead credential or a capacity error such as
-    # a quota 429), so re-walking the CONFIGURED chains first lands on the next entry, then discovery where the
-    # selection policy allows it (#106367). The selectors pass over tried lanes, so an entry whose refresh moved
-    # its quarantine to another model cannot hide later ones; bounded: ≤1 try per lane, a repeat ends the walk.
-    # Candidates overwrite route_info; on exhaustion the PRIMARY error is raised, so restore its route.
-    tried_lanes: set = set()
-    primary_route = dict(route.route_info) if route.route_info is not None else None
-    while fb_client is not None:
-        lane = _fallback_lane(fb_client, fb_model, fb_label)
-        if lane in tried_lanes:
-            break
-        tried_lanes.add(lane)
-        _record_route_info(route.route_info, _fallback_provider_from_label(fb_label), fb_model)
-        fb_resp = yield _LadderStep("fallback", (fb_client, fb_model, fb_label))
-        if fb_resp is not None:
-            if route.route_info is not None:  # tell the caller its own route failed, not only where it landed
-                route.route_info.update(failed_model=route.final_model or "", failure=f"{reason}: {first_err}",
-                                        fallback_label=fb_label)
-            return fb_resp
-        fb_client, fb_model, fb_label = _next_fallback_after_quarantine(
-            task, resolved_provider, is_auto, route, _chain_failed_model, _chain_failure_scope,
-            task_chain_only=explicit_auth_with_task_chain, skip_lanes=tried_lanes)
+    # Patch #21/#22 (clawbro-local): one ordered walk over every candidate — the task's fallback_chain,
+    # then (auto) every viable main fallback_providers entry or the discovery chain, (explicit) the
+    # main-agent model, then discovery once more if a candidate was quarantined. Unlike upstream's
+    # quarantine-only re-walk (``_next_fallback_after_quarantine``, kept for callers), a candidate that
+    # RAISES or returns an EMPTY reply also moves the walk on; interrupts stop it, and a main-chain entry
+    # the task chain already sent to is skipped. ``_walk_fallback`` restores the primary route_info.
+    walk = _classified_fallback_walk(
+        task, resolved_provider, reason=reason, failed_model=_chain_failed_model, is_auto=is_auto,
+        failed_base_url=route.base_info, failure_scope=_chain_failure_scope,
+        main_runtime=route.main_runtime, task_chain_only=explicit_auth_with_task_chain)
+    fb_resp = yield from _walk_fallback(walk, route, route.messages, first_err)
+    if fb_resp is not None:
+        return fb_resp
     # All fallback layers exhausted: one user-visible warning (#26882), then the caller re-raises.
     logger.warning("Auxiliary %s%s: %s on %s and all fallbacks exhausted "
                    "(fallback_chain + main agent model). Raising the primary error.",
                    task or "call", tag, reason, resolved_provider)
-    if primary_route is not None and route.route_info is not None:
-        route.route_info.update(primary_route)
     return None
 
 
@@ -7781,11 +8223,17 @@ def _aux_recovery_ladder(
     route = _LadderRoute(
         client, task, tag, async_mode, base_info, resolved_provider, resolved_model,
         resolved_base_url, resolved_api_key, resolved_api_mode, final_model, main_runtime, route_info,
-        kwargs.get("timeout"))
-    resp, first_err, kwargs, repairs = yield from _ladder_parameter_rungs(
-        _failure(route, first_err), route, kwargs, max_tokens)
+        kwargs.get("timeout"), kwargs.get("messages"))
+    original_err = _failure(route, first_err)
+    resp, first_err, kwargs, repairs = yield from _ladder_parameter_rungs(original_err, route, kwargs, max_tokens)
     if first_err is None:
         return resp
+    # Surfaced on exhaustion: a parameter strip's retry error is only a by-product (the caller's request
+    # was rejected for the original reason), so the ORIGINAL error object is raised (Patch #20); a
+    # credential event's retry error is the actionable one (e.g. a 404 "requires credits" after a healed
+    # 401), so it replaces it.
+    surface_err = original_err
+    before_credential_rungs = first_err
     client_is_nous = (resolved_provider == "nous"
                       or base_url_host_matches(base_info, "inference-api.nousresearch.com"))
     resp, first_err = yield from _ladder_nous_rungs(first_err, route, kwargs, client_is_nous, repairs)
@@ -7794,6 +8242,8 @@ def _aux_recovery_ladder(
     resp, first_err = yield from _ladder_credential_rungs(first_err, route, kwargs, client_is_nous, repairs)
     if first_err is None:
         return resp
+    if first_err is not before_credential_rungs:
+        surface_err = first_err
     resp = yield from _ladder_provider_fallback(first_err, route, rung_spent=bool(repairs))
     if resp is not None:
         return resp
@@ -7811,9 +8261,10 @@ def _aux_recovery_ladder(
             logger.debug("Auxiliary%s: cache eviction after connection error failed",
                          tag, exc_info=True)
     # The narrowed error is the actionable one (e.g. a 404 "requires credits" from the
-    # retry after a healed 401), so surface it rather than the original.
-    _note_relay_auxiliary_error(first_err.error, first_err)
-    raise first_err.error
+    # retry after a healed 401), so surface it rather than the original — unless only a
+    # parameter-strip retry narrowed it (see ``surface_err`` above).
+    _note_relay_auxiliary_error(surface_err.error, surface_err)
+    raise surface_err.error
 
 
 def _drive_ladder(ladder, perform: Callable[[_LadderStep], Any]) -> Any:
@@ -8070,6 +8521,13 @@ def _call_llm_impl(
             failure = _primary_failure(req, exc)
             if not aux_errors.same_provider_retry(failure.verdict):
                 break
+    # Patch #20 (clawbro-local, 2026-09-24) — rung contract: every "retry once" rung of the recovery
+    # ladder either returns a response or narrows the failure and falls through (``_rung_falls_through``),
+    # so the provider-fallback rung classifies it and the unclassified rung can still use the task's
+    # fallback_chain. The only early exit is an interrupt: the user stopped this call, so no other
+    # provider is tried and no rung runs.
+    if _is_interrupt_error(failure.error):
+        raise failure.error
 
     def _perform(step: _LadderStep) -> Any:
         kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
@@ -8216,6 +8674,10 @@ async def _async_call_llm_impl(
         if exc is None:
             return resp
         failure = _primary_failure(req, exc)
+    # Patch #20 (clawbro-local, 2026-09-24): same rung contract as call_llm(); an interrupt never
+    # reaches the recovery ladder.
+    if _is_interrupt_error(failure.error):
+        raise failure.error
 
     async def _perform(step: _LadderStep) -> Any:
         kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
