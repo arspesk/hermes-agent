@@ -81,6 +81,79 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
         from gateway.run import _float_env
         return _float_env("HERMES_SESSION_STALL_TIMEOUT", 300)
 
+    def _pending_session_heal_timeout_seconds(self) -> float:
+        """Seconds a session may sit claimed-but-un-promoted; 0 disables.
+
+        Default 600s is deliberately far above any legitimate setup time
+        (agent construction, memory load, MCP handshakes) so this only ever
+        fires on a genuinely wedged init, never on a slow one.
+        """
+        from gateway.run import _float_env
+        return _float_env("HERMES_PENDING_SESSION_HEAL_TIMEOUT", 600)
+
+    async def _heal_stuck_pending_sessions(self, timeout_seconds: float) -> int:
+        """Release sessions wedged at ``initializing`` (pending sentinel).
+
+        A session claims its turn slot with ``_AGENT_PENDING_SENTINEL`` while
+        the real agent is constructed.  If that setup dies without ever
+        promoting the sentinel, the slot stays claimed forever: the session
+        reports ``last_activity=initializing``, every subsequent message is
+        queued behind a turn that can never start, and the stale-eviction
+        sweep deliberately skips sentinels (it cannot distinguish wedged from
+        mid-setup).  The only recovery was a full gateway restart — which is
+        how one stuck session escalated into a process-wide bounce on
+        2026-09-16.
+
+        This closes the gap with a generous wall-clock floor: a sentinel
+        older than ``timeout_seconds`` is released so the NEXT message heals
+        the routing and starts a fresh turn, no restart required.  Returns
+        the number of sessions healed.
+        """
+        from gateway.run import _AGENT_PENDING_SENTINEL
+        if timeout_seconds <= 0:
+            return 0
+        healed = 0
+        now = time.time()
+        for session_key, agent in list(getattr(self, "_running_agents", {}).items()):
+            if agent is not _AGENT_PENDING_SENTINEL:
+                continue
+            state = self._peek_session_state(session_key)
+            started_ts = state.turn.started_ts if state else 0
+            if not started_ts:
+                continue
+            age = now - started_ts
+            if age < timeout_seconds:
+                continue
+            # Re-read immediately before releasing: the sentinel may have been
+            # promoted to a real agent while we iterated, and releasing then
+            # would pull the slot out from under a live turn.
+            fresh = self._peek_session_state(session_key)
+            if fresh is None or fresh.turn.agent is not _AGENT_PENDING_SENTINEL:
+                continue
+            logger.warning(
+                "Healing stuck pending session %s — claimed %.0fs ago "
+                "(timeout=%.0fs) and never promoted to a real agent; "
+                "releasing the turn slot so the next message can start "
+                "(agent.pending_session_heal_timeout)",
+                session_key,
+                age,
+                timeout_seconds,
+            )
+            try:
+                self._invalidate_session_run_generation(
+                    session_key,
+                    reason="pending_session_heal",
+                )
+                self._release_running_agent_state(session_key)
+                healed += 1
+            except Exception as exc:
+                logger.warning(
+                    "Failed to heal stuck pending session %s: %s",
+                    session_key,
+                    exc,
+                )
+        return healed
+
     def _session_activity_for_stall(self, session_key: str) -> Optional[dict]:
         """Stall-progress snapshot from ``AIAgent.get_activity_summary()`` only; no other clocks.
 
@@ -249,4 +322,13 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
                     await self._check_session_stalls(timeout)
             except Exception as exc:
                 logger.debug("Session stall watcher error: %s", exc)
+            try:
+                # Separate try block: a stall-notify failure must not skip
+                # the heal sweep, which is the only non-restart recovery for
+                # a session wedged at "initializing".
+                heal_timeout = self._pending_session_heal_timeout_seconds()
+                if heal_timeout > 0:
+                    await self._heal_stuck_pending_sessions(heal_timeout)
+            except Exception as exc:
+                logger.debug("Pending-session heal sweep error: %s", exc)
             await _interruptible_sleep(self, max(1, int(float(interval))))

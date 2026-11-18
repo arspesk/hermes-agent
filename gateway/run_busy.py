@@ -109,6 +109,41 @@ class GatewayBusySessionMixin:
         mode = busy_input_mode or self._busy_input_mode
         return self._restart_requested and mode in {"queue", "steer"}
 
+    def _claim_drain_notice(self, session_key: Optional[str]) -> bool:
+        """Return True the FIRST time a session is notified this drain episode.
+
+        The drain notice is informational ("your message is queued, the
+        gateway is coming back").  Repeating it per inbound event turns a
+        single unclean shutdown into a spam burst, because queued and
+        retried platform events for the same session all land in the drain
+        window and each one previously produced its own reply.
+
+        The latch is per drain episode: ``_reset_drain_notices`` clears it
+        whenever ``_draining`` goes back to False, so the next genuine
+        restart notifies every session again exactly once.  Events with no
+        resolvable session key are always allowed through (they cannot be
+        deduped safely and are rare).
+        """
+        if not session_key:
+            return True
+        notified = getattr(self, "_drain_notified_sessions", None)
+        if notified is None:
+            notified = set()
+            self._drain_notified_sessions = notified
+        if session_key in notified:
+            logger.debug(
+                "Suppressing duplicate drain notice for session %s", session_key
+            )
+            return False
+        notified.add(session_key)
+        return True
+
+    def _reset_drain_notices(self) -> None:
+        """Clear the per-episode drain-notice latch."""
+        notified = getattr(self, "_drain_notified_sessions", None)
+        if notified:
+            notified.clear()
+
     def _overflow_queue(self, session_key: str):
         """The session's FIFO overflow list, or None when no session state exists yet."""
         state = self._peek_session_state(session_key)
@@ -642,11 +677,24 @@ class GatewayBusySessionMixin:
         adapter = self._delivery_adapter_for(event.source)
         if not adapter:
             return
-        if self._queue_during_drain_enabled(effective_mode):
+        queued_during_drain = self._queue_during_drain_enabled(effective_mode)
+        if queued_during_drain:
             self._queue_or_replace_pending_event(session_key, event)
             message = t("gateway.busy.drain_queued", action=self._status_action_gerund())
         else:
             message = t("gateway.busy.drain_rejected", action=self._status_action_gerund())
+
+        # Dedup ONLY when the event was actually queued.  Then the notice
+        # is redundant reassurance ("still queued, still coming back") and
+        # suppressing it loses nothing — that is the spam shape from
+        # 2026-09-16, where one session's replayed events produced ~10
+        # identical lines.  When the event is DROPPED instead, the notice
+        # is the only signal the user's message died, so it must always
+        # be delivered; silently swallowing it would trade a spam bug for
+        # a lost-message bug.
+        if queued_during_drain and not self._claim_drain_notice(session_key):
+            return
+
         await self._send_busy_reply(event, adapter, message)
 
     # Bare-word approval replies → (verb, args) for the synthesized slash command. English words

@@ -1930,6 +1930,10 @@ _AGENT_ENV_BRIDGE = {
     "gateway_timeout_warning": "HERMES_AGENT_TIMEOUT_WARNING",
     "gateway_notify_interval": "HERMES_AGENT_NOTIFY_INTERVAL",
     "session_stall_timeout": "HERMES_SESSION_STALL_TIMEOUT",
+    # Internal bridge only — config.yaml (agent.pending_session_heal_timeout)
+    # is the documented, user-facing setting.  How long a session may sit
+    # claimed but un-promoted ("initializing") before it is released.
+    "pending_session_heal_timeout": "HERMES_PENDING_SESSION_HEAL_TIMEOUT",
     "restart_drain_timeout": "HERMES_RESTART_DRAIN_TIMEOUT",
     "cron_drain_timeout": "HERMES_CRON_DRAIN_TIMEOUT",
     "gateway_auto_continue_freshness": "HERMES_AUTO_CONTINUE_FRESHNESS",

@@ -54,6 +54,14 @@ class GatewayRuntimeInitMixin:
         self._shutdown_event = asyncio.Event()
         self._exit_reason: Optional[str] = None
         self._exit_code: Optional[int] = None
+        # Sessions already told "gateway is restarting/shutting down" during
+        # the CURRENT drain episode.  Without this latch every inbound event
+        # seen while draining gets its own notice, so one session whose
+        # queued/retried events replay during an unclean shutdown window
+        # spams the chat with N identical "⏳ Gateway restarting" lines
+        # (2026-09-16: ~10 duplicates in one Discord thread).  Cleared when
+        # the drain flag is lowered so a FUTURE restart notifies again.
+        self._drain_notified_sessions: set[str] = set()
         self._profile_failed_platforms: Dict[str, Dict[Platform, asyncio.Task]] = {}
         self._profile_bot_platforms: Dict[str, set[Platform]] = {}
         self._systemd_watchdog = None

@@ -855,6 +855,12 @@ class GatewayInboundMixin(
             queue_during_drain = self._queue_during_drain_enabled(effective_busy_input_mode)
             if queue_during_drain:
                 self._queue_or_replace_pending_event(_quick_key, event)
+                # Same rule as the async busy path: dedup only a QUEUED
+                # event's redundant notice.  A dropped event keeps its
+                # notice unconditionally — it is the user's only signal
+                # that the message did not survive.
+                if not self._claim_drain_notice(_quick_key):
+                    return None
             return (
                 t("gateway.busy.drain_queued", action=self._status_action_gerund())
                 if queue_during_drain

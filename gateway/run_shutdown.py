@@ -297,6 +297,60 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             return 0
         return sum(1 for future in list(workers) if not future.done())
 
+    def _describe_shutdown_blockers(self, limit: int = 12) -> dict[str, Any]:
+        """Name the work still holding shutdown open.
+
+        The shutdown watchdog previously reported only COUNTS ("2 active
+        agents"), which is unactionable once the process is gone: the
+        2026-09-16 SIGTERM→SIGKILL left no record of which session refused
+        to unwind.  This returns identities plus each agent's own activity
+        description so the watchdog dump and the drain-timeout warning say
+        WHAT to go look at.
+
+        Best-effort and fully defensive — it runs on the shutdown path and
+        inside a watchdog thread, so it must never raise or block.
+        """
+        from gateway.run import _AGENT_PENDING_SENTINEL
+        blockers: dict[str, Any] = {}
+        try:
+            sessions = []
+            for _sk, _agent in list(getattr(self, "_running_agents", {}).items())[:limit]:
+                entry: dict[str, Any] = {"session": _sk}
+                if _agent is _AGENT_PENDING_SENTINEL:
+                    # Never promoted to a real agent — this is the
+                    # "stuck at initializing" shape (see _heal_stuck_pending_sessions).
+                    entry["state"] = "pending_sentinel"
+                else:
+                    entry["state"] = "running"
+                    try:
+                        summary = _agent.get_activity_summary()
+                        if isinstance(summary, dict):
+                            entry["last_activity"] = (
+                                summary.get("last_activity_desc")
+                                or summary.get("last_activity_description")
+                            )
+                            entry["idle_s"] = summary.get("idle_seconds")
+                    except Exception:
+                        entry["last_activity"] = "unavailable"
+                sessions.append(entry)
+            if sessions:
+                blockers["agents"] = sessions
+        except Exception:
+            blockers["agents"] = "unavailable"
+        for _label, _fn in (
+            ("cron_jobs", getattr(self, "_active_cron_job_count", None)),
+            ("api_runs", getattr(self, "_active_api_run_count", None)),
+            ("deferred_workers", getattr(self, "_active_deferred_agent_worker_count", None)),
+        ):
+            try:
+                if callable(_fn):
+                    count = _fn()
+                    if count:
+                        blockers[_label] = count
+            except Exception:
+                continue
+        return blockers
+
     def _track_deferred_agent_worker(self, future: asyncio.Future, agent: Any) -> None:
         """Expose an executor worker to drain/interrupt until it really exits."""
         workers = getattr(self, "_deferred_agent_workers", None)
@@ -873,6 +927,30 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         from gateway.run import _AGENT_PENDING_SENTINEL, _INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN, request_hard_interrupt
         for session_key, agent in list(self._running_agents.items()):
             if agent is _AGENT_PENDING_SENTINEL:
+                # A sentinel has no agent to interrupt, but it DOES keep
+                # _running_agents non-empty — so the post-interrupt settle
+                # loop waits out its entire window on work that can never
+                # unwind, burning the drain budget and pushing the process
+                # into the SIGTERM→SIGKILL path (2026-09-16).  A session
+                # still un-promoted at interrupt time is never going to
+                # start: release it so the settle loop can exit early.
+                logger.warning(
+                    "Releasing un-promoted pending session %s during %s — "
+                    "agent never started; it cannot be interrupted and would "
+                    "otherwise block the shutdown settle window",
+                    session_key,
+                    reason,
+                )
+                try:
+                    _release = getattr(self, "_release_running_agent_state", None)
+                    if callable(_release):
+                        _release(session_key)
+                except Exception as exc:
+                    logger.debug(
+                        "Failed to release pending sentinel for %s: %s",
+                        session_key,
+                        exc,
+                    )
                 continue
             with _log_suppressed(logging.DEBUG, "Failed interrupting agent during shutdown: %s"):
                 request_hard_interrupt(agent, reason, tool_reason=_INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN)
@@ -1811,11 +1889,15 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
     async def _stop_interrupt_remaining_work(self, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Drain timed out: mark resume_pending, interrupt, settle, kill tool subprocesses, notify cron."""
         from gateway.run import GatewayRunner
+        _describe_blockers = getattr(
+            self, "_describe_shutdown_blockers", lambda: "unavailable"
+        )
         logger.warning(
             "Gateway drain timed out after %.1fs with %d active agent(s), "
             "%d in-flight cron job(s), %d api_server run(s), and %d deferred agent worker(s); "
-            "interrupting remaining work.", ctx.drain_elapsed, self._running_agent_count(),
+            "interrupting remaining work. blockers=%s", ctx.drain_elapsed, self._running_agent_count(),
             self._active_cron_job_count(), self._active_api_run_count(), ctx.deferred_count(),
+            _describe_blockers(),
         )
         # Mark resume_pending BEFORE interrupting so the next message auto-resumes (stuck sessions
         # still escalate via .restart_failure_counts). CURRENT _running_agents, not the drain snapshot.
@@ -2047,6 +2129,15 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             self._exit_code = GATEWAY_SERVICE_RESTART_EXIT_CODE
             self._exit_reason = self._exit_reason or "Gateway restart requested"
         self._draining = False
+        # Re-arm the drain-notice latch so the NEXT restart/shutdown
+        # episode notifies every session once again.
+        # getattr-guard: shutdown-path tests drive this body from bare
+        # doubles that are not GatewayRunner instances and so do not
+        # pick up the class-level helpers (same convention as
+        # _active_deferred_agent_worker_count above).
+        _reset_notices = getattr(self, "_reset_drain_notices", None)
+        if callable(_reset_notices):
+            _reset_notices()
         # Terminal gateway_state: "stopped", or "running" on an UNEXPECTED signal (docker restart,
         # OOM) — container_boot.py only auto-starts gateways last seen "running".
         if getattr(self, "_signal_initiated_shutdown", False) and not self._restart_requested:
@@ -2084,6 +2175,15 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             "active_cron_jobs": self._active_cron_job_count(),
             "active_api_runs": self._active_api_run_count(),
             "active_deferred_agent_workers": ctx.deferred_count(),
+            # Counts alone told us "something is still running" but
+            # never WHICH session, so an unclean SIGTERM→SIGKILL was
+            # undiagnosable after the fact (2026-09-16).  Identify the
+            # blockers so the watchdog dump names them.
+            # getattr-guard: shutdown-path doubles are not
+            # GatewayRunner instances.
+            "blockers": getattr(
+                self, "_describe_shutdown_blockers", lambda: "unavailable"
+            )(),
             "restart_drain_timeout": self._restart_drain_timeout,
             "effective_drain_timeout": effective_stop_drain_timeout(self),
             "launchd_exit_timeout_s": getattr(self, "_launchd_exit_timeout_s", None),
