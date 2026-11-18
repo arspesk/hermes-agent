@@ -942,6 +942,7 @@ gateway:
     empty: "Nog niks om te verfyn nie — die gesprek is leeg."
     start_failed: "/refine kon nie begin nie: {error}"
     focus_suffix: " (fokus: {focus})"
+    ephemeral: "/refine is off in an ephemeral channel: nothing here is saved to memory or skills."
     started: "⚗ Hierdie gesprek word in die agtergrond nagesien{focus_suffix} — enige geheue-/vaardigheidsopdaterings sal gerapporteer word wanneer dit klaar is."
   review:
     unavailable: "Nasien onbeskikbaar (geen sessie nie)."

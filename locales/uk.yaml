@@ -942,6 +942,7 @@ gateway:
     empty: "Поки нема що опрацьовувати — розмова порожня."
     start_failed: "Не вдалося запустити /refine: {error}"
     focus_suffix: " (фокус: {focus})"
+    ephemeral: "/refine is off in an ephemeral channel: nothing here is saved to memory or skills."
     started: "⚗ Переглядаю цю розмову у фоні{focus_suffix} — про всі оновлення пам'яті чи навичок повідомлю після завершення."
   review:
     unavailable: "/review недоступний (немає сеансу)."

@@ -184,6 +184,10 @@ class GatewayGoalCommandsMixin:
         """Handle /refine — run the memory/skill review fork on demand, in a daemon thread against a
         snapshot of the cached AIAgent's conversation (live session and prompt cache untouched)."""
         args = (event.get_command_args() or "").strip()
+        # local patch 2026-09-24 nsfw-v2 (row 74): an ephemeral channel keeps no memory and runs no background
+        # review, and /refine is a memory/skill review: refuse before any agent (resident or cold) is built.
+        if self._source_is_ephemeral(event.source):
+            return t("gateway.refine.ephemeral")
         quick_key, agent, error = self._idle_cached_agent_or_error(event, "refine")
         snapshot = list(getattr(agent, "_session_messages", None) or [])
         session_id = None

@@ -942,6 +942,7 @@ gateway:
     empty: "Henüz iyileştirilecek bir şey yok — konuşma boş."
     start_failed: "/refine başlatılamadı: {error}"
     focus_suffix: " (odak: {focus})"
+    ephemeral: "/refine is off in an ephemeral channel: nothing here is saved to memory or skills."
     started: "⚗ Bu konuşma arka planda inceleniyor{focus_suffix} — bellek/skill güncellemeleri tamamlandığında bildirilecek."
   review:
     unavailable: "İnceleme kullanılamıyor (oturum yok)."

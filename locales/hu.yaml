@@ -956,6 +956,7 @@ gateway:
     empty: "Még nincs mit finomítani — a beszélgetés üres."
     start_failed: "A /refine nem indult el: {error}"
     focus_suffix: " (fókusz: {focus})"
+    ephemeral: "/refine is off in an ephemeral channel: nothing here is saved to memory or skills."
     started: "⚗ A beszélgetés áttekintése a háttérben{focus_suffix} — a memória-/skillfrissítésekről a végén beszámolok."
   review:
     unavailable: "Az áttekintés nem érhető el (nincs munkamenet)."

@@ -942,6 +942,7 @@ gateway:
     empty: "暂无可精炼的内容——对话为空。"
     start_failed: "/refine 启动失败：{error}"
     focus_suffix: " （重点：{focus}）"
+    ephemeral: "/refine is off in an ephemeral channel: nothing here is saved to memory or skills."
     started: "⚗ 正在后台回顾本次对话{focus_suffix}——完成后将汇报所有记忆/技能更新。"
   review:
     unavailable: "审查不可用（没有会话）。"

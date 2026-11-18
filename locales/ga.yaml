@@ -942,6 +942,7 @@ gateway:
     empty: "Níl aon rud le mínchóiriú fós — tá an comhrá folamh."
     start_failed: "Theip ar /refine tosú: {error}"
     focus_suffix: " (fócas: {focus})"
+    ephemeral: "/refine is off in an ephemeral channel: nothing here is saved to memory or skills."
     started: "⚗ Ag athbhreithniú an chomhrá seo sa chúlra{focus_suffix} — tuairisceofar aon nuashonrú cuimhne/scile nuair a bheidh sé déanta."
   review:
     unavailable: "Níl athbhreithniú ar fáil (gan seisiún)."

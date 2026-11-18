@@ -96,7 +96,12 @@ def _side_agent(authority, policy, live, task_id, **overrides):
     config = policy.config(authority)
     from gateway.session_worker_construct import session_routing
     pr = session_routing(authority, policy)
+    # local patch 2026-10-21 nsfw-nofallback / 2026-09-24 nsfw-v2: the side agent follows the live session's
+    # channel override like its turns do (no fallback chain; ephemeral: no memory, no background review).
+    fallback_for_source = getattr(runner, '_fallback_for_source', None)
     refresh_fallback = getattr(runner, '_refresh_fallback_model', None)
+    is_ephemeral = getattr(runner, '_source_is_ephemeral', None)
+    ephemeral = bool(is_ephemeral(live.source)) if callable(is_ephemeral) else False
     kwargs = dict(
         model=model, **{key: runtime.get(key) for key in _RUNTIME_KEYS if key in runtime},
         **_checkpoint_agent_kwargs(config),
@@ -111,9 +116,10 @@ def _side_agent(authority, policy, live, task_id, **overrides):
         provider_data_collection=pr.get('data_collection'),
         # Its own session in the owning profile's store, like the sidecar's ``bg_*`` rows.
         session_id=task_id, platform=policy.platform, session_db=authority.db,
-        fallback_model=refresh_fallback() if callable(refresh_fallback) else None,
-        load_soul_identity=not policy.ignore_rules, skip_memory=policy.ignore_rules,
-        side_agent=True)
+        fallback_model=(fallback_for_source(live.source) if callable(fallback_for_source)
+                        else refresh_fallback() if callable(refresh_fallback) else None),
+        load_soul_identity=not policy.ignore_rules, skip_memory=policy.ignore_rules or ephemeral,
+        skip_background_review=ephemeral, side_agent=True)
     kwargs.update(overrides)
     return AIAgent(**kwargs)
 

@@ -1126,6 +1126,7 @@ gateway:
     empty: "Rien à affiner pour l'instant — la conversation est vide."
     start_failed: "Échec du démarrage de /refine : {error}"
     focus_suffix: " (focus : {focus})"
+    ephemeral: "/refine is off in an ephemeral channel: nothing here is saved to memory or skills."
     started: "⚗ Revue de cette conversation en arrière-plan{focus_suffix} — toute mise à jour de mémoire/skill sera signalée une fois terminée."
   review:
     unavailable: "Revue indisponible (aucune session)."

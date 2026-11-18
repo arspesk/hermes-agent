@@ -942,6 +942,7 @@ gateway:
     empty: "Nada para refinar ainda — a conversa está vazia."
     start_failed: "Falha ao iniciar /refine: {error}"
     focus_suffix: " (foco: {focus})"
+    ephemeral: "/refine is off in an ephemeral channel: nothing here is saved to memory or skills."
     started: "⚗ Revisando esta conversa em segundo plano{focus_suffix} — qualquer atualização de memória/skill será relatada ao concluir."
   review:
     unavailable: "Revisão indisponível (sem sessão)."

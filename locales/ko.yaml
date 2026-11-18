@@ -942,6 +942,7 @@ gateway:
     empty: "아직 다듬을 내용이 없어요 — 대화가 비어 있어요."
     start_failed: "/refine 시작 실패: {error}"
     focus_suffix: " (초점: {focus})"
+    ephemeral: "/refine is off in an ephemeral channel: nothing here is saved to memory or skills."
     started: "⚗ 백그라운드에서 이 대화를 검토하고 있어요{focus_suffix} — 메모리/스킬 업데이트가 있으면 완료 후 알려 드릴게요."
   review:
     unavailable: "리뷰를 사용할 수 없어요 (세션 없음)."

@@ -942,6 +942,7 @@ gateway:
     empty: "لا شيء لتحسينه بعد — المحادثة فارغة."
     start_failed: "فشل بدء /refine: {error}"
     focus_suffix: " (التركيز: {focus})"
+    ephemeral: "/refine is off in an ephemeral channel: nothing here is saved to memory or skills."
     started: "⚗ جارٍ مراجعة هذه المحادثة في الخلفية{focus_suffix} — سيُبلَّغ عن أي تحديثات للذاكرة أو المهارات عند الانتهاء."
   review:
     unavailable: "المراجعة غير متاحة (لا توجد جلسة)."

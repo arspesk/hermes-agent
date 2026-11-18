@@ -975,6 +975,7 @@ gateway:
     empty: "Nothing to refine yet — the conversation is empty."
     start_failed: "/refine failed to start: {error}"
     focus_suffix: " (focus: {focus})"
+    ephemeral: "/refine is off in an ephemeral channel: nothing here is saved to memory or skills."
     started: "⚗ Reviewing this conversation in the background{focus_suffix} — any memory/skill updates will be reported when done."
 
   review:

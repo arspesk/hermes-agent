@@ -942,6 +942,7 @@ gateway:
     empty: "まだリファインするものがありません — 会話が空です。"
     start_failed: "/refine の開始に失敗しました: {error}"
     focus_suffix: " (フォーカス: {focus})"
+    ephemeral: "/refine is off in an ephemeral channel: nothing here is saved to memory or skills."
     started: "⚗ この会話をバックグラウンドでレビューしています{focus_suffix} — メモリ/スキルの更新があれば完了時に報告します。"
   review:
     unavailable: "レビューは利用できません (セッションなし)。"
