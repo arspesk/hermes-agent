@@ -7,6 +7,7 @@ Env: FIRECRAWL_API_KEY, FIRECRAWL_API_URL (self-hosted), FIRECRAWL_GATEWAY_URL /
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import logging
 import os
 import re
@@ -345,6 +346,36 @@ def _looks_not_found(title: Any, content: str) -> bool:
             and bool(_NOT_FOUND_RE.search(f"{title or ''}\n{(content or '')[:600]}")))
 
 
+# clawbro-local 2026-11-18 (group W): hosts whose pages Firecrawl reads as a "successful" JS shell (e.g. Q4 Inc.
+# investor sites: the event list is drawn client-side, the shell has over 500 visible chars, so the thin-page
+# fallback never fires). ``web.chrome_first_hosts`` is a list of ``host`` or ``host/path`` fnmatch patterns
+# (case-insensitive; ``*`` also crosses dots and slashes; no path part = any path). A matching URL goes straight
+# to the Chrome bridge; if Chrome cannot read it, the normal Firecrawl scrape still runs. Empty by default.
+def _chrome_first_patterns() -> list[str]:
+    try:
+        from tools.web_tools import _load_web_config
+        raw = _load_web_config().get("chrome_first_hosts")
+    except Exception:
+        return []
+    return [p.strip().lower() for p in raw if isinstance(p, str) and p.strip()] if isinstance(raw, (list, tuple)) else []
+
+
+def _is_chrome_first(url: str) -> bool:
+    patterns = _chrome_first_patterns()
+    if not patterns or not _chrome_fallback_enabled():
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    host, path = (parts.hostname or "").lower(), (parts.path or "/").lower()
+    for pattern in patterns:
+        host_pat, slash, path_pat = pattern.partition("/")
+        if fnmatch.fnmatchcase(host, host_pat) and (not slash or fnmatch.fnmatchcase(path, "/" + path_pat)):
+            return True
+    return False
+
+
 def _chrome_fallback(url: str, format: Optional[str], reason: str) -> tuple[Optional[dict[str, Any]], str, bool]:
     """``(page, "", False)`` with the Chrome-rendered page for a URL Firecrawl could not read, or
     ``(None, why, gone)`` when the bridge is down or Chrome did no better (the caller then keeps Firecrawl's
@@ -417,6 +448,12 @@ async def _scrape_one(url: str, formats: list[str], format: Optional[str]) -> di
     if blocked := check_website_access(url):
         logger.info("Blocked web_extract for %s by rule %s", blocked["host"], blocked["rule"])
         return _error_entry(url, blocked["message"], blocked=blocked)
+    from tools.interrupt import is_interrupted
+    if _is_chrome_first(url) and not is_interrupted():
+        page, why, _gone = await asyncio.to_thread(_chrome_fallback, url, format, "chrome-first host")
+        if page is not None:
+            return page
+        logger.info("Chrome-first read failed for %s (%s); trying Firecrawl", url, why)
     try:
         logger.info("Firecrawl scraping: %s", url)
         try:
