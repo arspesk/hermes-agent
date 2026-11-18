@@ -26,6 +26,87 @@ _jitter_lock = threading.Lock()
 _ZAI_CODING_OVERLOAD_LONG_BACKOFF = (30.0, 60.0, 90.0, 120.0)
 _ZAI_CODING_OVERLOAD_SHORT_ATTEMPTS = 3
 
+# ── Cross-session rate-limit circuit breaker ────────────────────────────
+# Per-session backoff is correct in isolation but blind to siblings: every
+# concurrent session retries its own 429 on its own schedule against the
+# SAME shared account quota, so one busy (or wedged, retry-looping) session
+# can crowd every other session off the provider.  A 429 on any session
+# records a short process-wide cooldown per (provider, model); other
+# sessions consult it and wait out the remainder BEFORE spending an attempt.
+# Keyed per provider+model so a rate limit on one model never throttles a
+# different one.  Deliberately small and in-memory — this smooths retry
+# storms, it is not a quota accountant.
+_RATE_LIMIT_COOLDOWNS: dict[tuple[str, str], float] = {}
+_RATE_LIMIT_LOCK = threading.Lock()
+
+# Never hold a sibling longer than this off another session's 429 — a stale
+# or absurd Retry-After must not wedge unrelated traffic.
+_RATE_LIMIT_COOLDOWN_MAX_SECONDS = 120.0
+# Entries older than this are swept so the dict cannot grow unbounded in a
+# long-lived gateway process.
+_RATE_LIMIT_COOLDOWN_TTL_SECONDS = 900.0
+
+
+def _cooldown_key(base_url: str | None, model: str | None) -> tuple[str, str]:
+    return ((base_url or "").lower(), (model or "").lower())
+
+
+def _sweep_expired_cooldowns(now: float) -> None:
+    """Drop long-expired entries. Caller must hold ``_RATE_LIMIT_LOCK``."""
+    if len(_RATE_LIMIT_COOLDOWNS) < 32:
+        return
+    cutoff = now - _RATE_LIMIT_COOLDOWN_TTL_SECONDS
+    for key in [k for k, v in _RATE_LIMIT_COOLDOWNS.items() if v < cutoff]:
+        _RATE_LIMIT_COOLDOWNS.pop(key, None)
+
+
+def record_rate_limit_cooldown(
+    *,
+    base_url: str | None,
+    model: str | None,
+    wait_seconds: float,
+) -> None:
+    """Publish a rate-limit cooldown other sessions should respect.
+
+    Called when a session hits a 429.  ``wait_seconds`` is that session's own
+    computed backoff; siblings will wait out whatever remains of it rather
+    than firing their own request into a known-limited window.
+    """
+    if wait_seconds <= 0:
+        return
+    now = time.time()
+    until = now + min(float(wait_seconds), _RATE_LIMIT_COOLDOWN_MAX_SECONDS)
+    key = _cooldown_key(base_url, model)
+    with _RATE_LIMIT_LOCK:
+        _sweep_expired_cooldowns(now)
+        # Never shorten an existing, longer cooldown.
+        if until > _RATE_LIMIT_COOLDOWNS.get(key, 0.0):
+            _RATE_LIMIT_COOLDOWNS[key] = until
+
+
+def rate_limit_cooldown_remaining(
+    *,
+    base_url: str | None,
+    model: str | None,
+) -> float:
+    """Seconds remaining on a sibling-published cooldown (0.0 if clear)."""
+    key = _cooldown_key(base_url, model)
+    with _RATE_LIMIT_LOCK:
+        until = _RATE_LIMIT_COOLDOWNS.get(key)
+        if until is None:
+            return 0.0
+        remaining = until - time.time()
+        if remaining <= 0:
+            _RATE_LIMIT_COOLDOWNS.pop(key, None)
+            return 0.0
+    return min(remaining, _RATE_LIMIT_COOLDOWN_MAX_SECONDS)
+
+
+def clear_rate_limit_cooldowns() -> None:
+    """Drop all cooldowns (test hook / explicit reset)."""
+    with _RATE_LIMIT_LOCK:
+        _RATE_LIMIT_COOLDOWNS.clear()
+
 
 def parse_retry_after_seconds(value_or_headers: Any) -> Optional[float]:
     """Parse a ``Retry-After`` value (numeric / HTTP-date) or a headers mapping (both casings tried) into

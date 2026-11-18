@@ -43,6 +43,26 @@ from utils import base_url_host_matches
 logger = logging.getLogger("agent.conversation_loop")
 
 
+# A provider-requested pause longer than 30 seconds is no longer an interactive
+# retry.  When another provider is configured, prefer it over parking the
+# conversation.  Short throttles still retain credential-pool recovery and
+# same-provider retries.
+_LONG_RATE_LIMIT_RETRY_AFTER_SECONDS = 30.0
+
+
+def _prefer_fallback_over_long_retry(agent: Any, api_error: Exception, classified: Any) -> bool:
+    """True for a rate limit whose provider-declared wait exceeds the interactive ceiling while
+    a fallback is still pending: skip credential-pool recovery and fail over eagerly."""
+    from agent.retry_utils import provider_retry_after_seconds
+
+    if classified.reason != FailoverReason.rate_limit:
+        return False
+    if not agent._fallback_index < len(agent._fallback_chain):
+        return False
+    _retry_after_seconds = provider_retry_after_seconds(api_error)
+    return _retry_after_seconds is not None and _retry_after_seconds > _LONG_RATE_LIMIT_RETRY_AFTER_SECONDS
+
+
 def _runtime_uses_ascii_encoding() -> bool:
     """Return whether the process genuinely needs an ASCII-only request fallback."""
     encoding = locale.getpreferredencoding(False).strip().lower().replace("_", "-")
@@ -696,13 +716,17 @@ def recover_after_classification(
             _vlines(agent, "🔐 Nous paid access verified — refreshed runtime credentials and retrying request...")
             return True, False
 
-    recovered_with_pool, _retry.has_retried_429 = agent._recover_with_credential_pool(
-        status_code=status_code, has_retried_429=_retry.has_retried_429,
-        classified_reason=classified.reason, error_context=_pool_error_context(agent, classified, error_context),
-        billing_unverified=classified.billing_unverified,
-    )
-    if recovered_with_pool:
-        return True, recovered_with_pool
+    # A long provider-requested wait with a fallback pending skips pool recovery: the
+    # eager failover in route_classified_error takes it instead.
+    recovered_with_pool = False
+    if not _prefer_fallback_over_long_retry(agent, api_error, classified):
+        recovered_with_pool, _retry.has_retried_429 = agent._recover_with_credential_pool(
+            status_code=status_code, has_retried_429=_retry.has_retried_429,
+            classified_reason=classified.reason, error_context=_pool_error_context(agent, classified, error_context),
+            billing_unverified=classified.billing_unverified,
+        )
+        if recovered_with_pool:
+            return True, recovered_with_pool
 
     # Shrink oversized native image parts in-place and retry once.
     if classified.reason == FailoverReason.image_too_large and not _retry.image_shrink_retry_attempted:
@@ -1498,7 +1522,7 @@ def compute_error_backoff(
     # ``adaptive_rate_limit_backoff`` (incl. the run_agent conftest fast-backoff fixture) intercept.
     from agent.retry_utils import (
         LIVE_RETRY_WAIT_CAP_S, RETRY_AFTER_CAP_S, adaptive_rate_limit_backoff, jittered_backoff,
-        provider_retry_after_seconds,
+        provider_retry_after_seconds, rate_limit_cooldown_remaining, record_rate_limit_cooldown,
     )
     from hermes_cli.anon_auth import on_free_model
 
@@ -1510,12 +1534,38 @@ def compute_error_backoff(
     if _retry_after is not None:
         _retry_after = min(_retry_after, RETRY_AFTER_CAP_S)
     wait_time = _retry_after if _retry_after is not None else jittered_backoff(retry_count, base_delay=2.0, max_delay=60.0)
+    # Respect a cooldown published by a CONCURRENT session that
+    # already hit a 429 on this provider+model.  Without this each
+    # session backs off only on its own clock and they collectively
+    # keep hammering a quota that is already exhausted.  Extend
+    # (never shorten) this session's wait to cover the remainder.
+    try:
+        _sibling_cooldown = rate_limit_cooldown_remaining(base_url=str(base_url), model=model)
+    except Exception:
+        _sibling_cooldown = 0.0
+    if _sibling_cooldown > wait_time:
+        logger.info(
+            "Extending backoff %.1fs -> %.1fs for %s: a concurrent "
+            "session is already rate-limited on this provider+model",
+            wait_time, _sibling_cooldown, agent._client_log_context(),
+        )
+        wait_time = _sibling_cooldown
     _backoff_policy = None
     _adaptive = is_rate_limited or is_zai_coding_overload
     if _adaptive and _retry_after is None:
         wait_time, _backoff_policy = adaptive_rate_limit_backoff(
             retry_count, base_url=str(base_url), model=model, error=api_error, default_wait=wait_time,
         )
+    if _adaptive:
+        # Publish this 429 so CONCURRENT sessions on the same
+        # provider+model wait it out instead of each firing their
+        # own request into a window we already know is limited
+        # (one busy session could otherwise crowd out every
+        # sibling on the shared account quota).
+        try:
+            record_rate_limit_cooldown(base_url=str(base_url), model=model, wait_seconds=wait_time)
+        except Exception:
+            pass
     _reset = reset_hint(api_error) if _adaptive else ""
     _free_busy = is_rate_limited and on_free_model(agent, base_url)
     _wait_reason = ("The free model is busy" if _free_busy
@@ -1950,7 +2000,8 @@ def route_classified_error(
         # Fixes #11314.
         _is_upstream = classified.reason == FailoverReason.upstream_rate_limit
         pool_may_recover = (
-            False if _is_upstream else _ra()._pool_may_recover_from_rate_limit(agent._credential_pool)
+            False if (_is_upstream or _prefer_fallback_over_long_retry(agent, api_error, classified))
+            else _ra()._pool_may_recover_from_rate_limit(agent._credential_pool)
         )
         if not pool_may_recover:
             agent._buffer_diagnostic_status(_eager_fallback_status(classified, _is_upstream, _is_transport_failure))

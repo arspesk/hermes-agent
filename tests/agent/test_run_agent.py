@@ -1716,6 +1716,18 @@ class TestExecuteToolCalls:
         assert "Rate limit reached" not in output
 
 
+@pytest.fixture(autouse=True)
+def _clear_sibling_rate_limit_cooldowns():
+    """clawbro-local: the sibling rate-limit cooldown (agent.retry_utils) is
+    process-global. A 429 test records up to 120 s for its (base_url, model),
+    which would otherwise stretch a later test's retry wait in this module."""
+    from agent.retry_utils import clear_rate_limit_cooldowns
+
+    clear_rate_limit_cooldowns()
+    yield
+    clear_rate_limit_cooldowns()
+
+
 class TestRetryAfterCap:
     """The loop honors provider cooldowns up to a 600-second ceiling.
 
@@ -1781,6 +1793,97 @@ class TestRetryAfterCap:
         error = self._retryable_error(429, {"retry-after": "300"})
         status, _ = self._drive_once(agent, error, "Waiting")
         assert "Waiting 300.0s" in status
+
+    @pytest.mark.parametrize("provider", ["anthropic", "openrouter", "custom"])
+    def test_long_retry_after_prefers_fallback_for_every_provider(
+        self, agent, provider
+    ):
+        """A multi-credential pool must not park a turn for minutes when a
+        fallback provider is ready, regardless of which provider returned the
+        rate limit."""
+
+        class _RateLimitError(Exception):
+            status_code = 429
+            response = SimpleNamespace(headers={"retry-after": "300"})
+
+            def __str__(self):
+                return "Error code: 429 - Rate limit exceeded."
+
+        responses = [_RateLimitError(), _mock_response(content="Recovered")]
+
+        def _fake_api_call(api_kwargs):
+            result = responses.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        pool = MagicMock()
+        pool.entries.return_value = [MagicMock(), MagicMock()]
+        pool.has_available.return_value = True
+        agent.provider = provider
+        agent._credential_pool = pool
+        agent._fallback_chain = [{"provider": "openai", "model": "fallback"}]
+        agent._fallback_index = 0
+        agent._interruptible_api_call = _fake_api_call
+        agent._persist_session = lambda *args, **kwargs: None
+        agent._save_trajectory = lambda *args, **kwargs: None
+
+        with (
+            patch.object(agent, "_recover_with_credential_pool") as recover_pool,
+            patch.object(agent, "_try_activate_fallback", return_value=True) as activate,
+            patch("run_agent.time.sleep") as sleep,
+        ):
+            result = agent.run_conversation("hello")
+
+        assert result["completed"] is True
+        assert result["final_response"] == "Recovered"
+        recover_pool.assert_not_called()
+        # v0.22.0 also forwards the provider's ``reset_at`` to the fallback switch.
+        activate.assert_called_once()
+        assert activate.call_args.kwargs["reason"] == FailoverReason.rate_limit
+        sleep.assert_not_called()
+
+    @pytest.mark.parametrize("retry_after", ["15", "30"])
+    def test_short_retry_after_preserves_credential_pool_recovery(
+        self, agent, retry_after
+    ):
+        class _RateLimitError(Exception):
+            status_code = 429
+            response = SimpleNamespace(headers={"retry-after": retry_after})
+
+            def __str__(self):
+                return "Error code: 429 - Rate limit exceeded."
+
+        responses = [_RateLimitError(), _mock_response(content="Recovered")]
+
+        def _fake_api_call(api_kwargs):
+            result = responses.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        agent._fallback_chain = [{"provider": "openai", "model": "fallback"}]
+        agent._fallback_index = 0
+        agent._interruptible_api_call = _fake_api_call
+        agent._persist_session = lambda *args, **kwargs: None
+        agent._save_trajectory = lambda *args, **kwargs: None
+
+        with (
+            patch.object(
+                agent,
+                "_recover_with_credential_pool",
+                side_effect=[(True, False)],
+            ) as recover_pool,
+            patch.object(agent, "_try_activate_fallback") as activate,
+            patch("run_agent.time.sleep") as sleep,
+        ):
+            result = agent.run_conversation("hello")
+
+        assert result["completed"] is True
+        assert result["final_response"] == "Recovered"
+        recover_pool.assert_called_once()
+        activate.assert_not_called()
+        sleep.assert_not_called()
 
     @pytest.mark.parametrize(
         ("headers", "body", "expected_wait", "expected_surface"),
