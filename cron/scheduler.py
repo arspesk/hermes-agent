@@ -500,6 +500,24 @@ def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str]:
         ) from exc
 
 
+def _resolve_cron_turn_limit(cfg: dict) -> int:
+    """Resolve the cron-only agent turn ceiling.
+
+    ``cron.max_turns`` lets scheduled work use a smaller hard budget than
+    interactive conversations. When unset, preserve the legacy fallback to
+    ``agent.max_turns`` / top-level ``max_turns``.
+    """
+    from hermes_cli.config import resolve_turn_limit
+
+    cron_cfg = (cfg or {}).get("cron") or {}
+    raw = cron_cfg.get("max_turns")
+    if raw is None:
+        raw = ((cfg or {}).get("agent") or {}).get("max_turns")
+    if raw is None:
+        raw = (cfg or {}).get("max_turns")
+    return resolve_turn_limit(raw)
+
+
 def _resolve_job_reasoning_config(job: dict, cfg: dict, model: str) -> dict | None:
     """Effective reasoning config for a cron run. A per-job ``reasoning_effort`` pin beats global
     and per-model config and is model-independent by design (also governs an auth-fallback swap);
@@ -2457,11 +2475,8 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     setup.prefill_messages = _load_prefill_messages(_cfg, job_id)
 
     # resolve_turn_limit() honors none/unlimited (sys.maxsize) and explicit 0 / null.
-    from hermes_cli.config import resolve_turn_limit as _resolve_turn_limit
-    _mt = _cfg.get("agent", {}).get("max_turns")
-    if _mt is None:
-        _mt = _cfg.get("max_turns")
-    setup.max_iterations = _resolve_turn_limit(_mt)
+    # clawbro-local: cron.max_turns (cron-only ceiling) wins, else agent.max_turns / max_turns.
+    setup.max_iterations = _resolve_cron_turn_limit(_cfg)
 
     # Runtime backstop (CWE-200/522): fail closed BEFORE resolution on a provider/base_url pair
     # that would ship a stored credential off-host; hand-written jobs bypass create-time checks.
@@ -2526,7 +2541,11 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         # Project context files only with a configured workdir; SOUL.md always.
         skip_context_files=not bool(workdir),
         load_soul_identity=True,
-        skip_memory=False,
+        # Cron memory is configurable independently from interactive
+        # turns. Default True preserves existing jobs that deliberately
+        # use memory; cost-sensitive installations can disable the large
+        # memory prompt for unattended runs via cron.memory_enabled.
+        skip_memory=not bool((_cfg.get("cron") or {}).get("memory_enabled", True)),
         skip_background_review=True,  # Cron has no human-in-the-loop need for skill/memory review forks (~30K tok/event)
         platform="cron",
         session_id=session_id,

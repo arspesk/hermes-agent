@@ -18,6 +18,7 @@ from cron.scheduler import (
     _merge_mcp_into_per_job_toolsets,
     _run_cron_cleanup_with_timeout,
     _resolve_cron_enabled_toolsets,
+    _resolve_cron_turn_limit,
     _resolve_delivery_target,
     _summarize_cron_failure_for_delivery,
 )
@@ -190,6 +191,16 @@ class TestPerJobToolsetMcpMerge:
         assert _resolve_cron_enabled_toolsets(
             {"enabled_toolsets": ["nonexistent_ts"]}, {"platform_toolsets": "oops", "mcp_servers": {}}
         ) == ["nonexistent_ts"]
+
+class TestCronTurnLimit:
+    def test_cron_override_wins_without_changing_interactive_limit(self):
+        cfg = {"agent": {"max_turns": 400}, "cron": {"max_turns": 40}}
+        assert _resolve_cron_turn_limit(cfg) == 40
+
+    def test_unset_cron_limit_preserves_agent_fallback(self):
+        cfg = {"agent": {"max_turns": 75}, "cron": {"max_turns": None}}
+        assert _resolve_cron_turn_limit(cfg) == 75
+
 
 class TestResolveOrigin:
 
@@ -706,6 +717,22 @@ class TestRunJobSessionPersistence:
         assert "memory" not in (kwargs["disabled_toolsets"] or []), (
             "memory toolset must not be policy-denied in cron"
         )
+
+    def test_run_job_can_disable_memory_for_cost_control(self, tmp_path):
+        """cron.memory_enabled=false omits memory from unattended prompts."""
+        (tmp_path / "config.yaml").write_text(
+            "cron:\n  memory_enabled: false\n",
+            encoding="utf-8",
+        )
+        job = {
+            "id": "memory-disabled-job",
+            "name": "test",
+            "prompt": "self-contained scheduled task",
+        }
+        with self._run_job_patches(tmp_path) as (fake_db, mock_agent_cls):
+            run_job(job)
+
+        assert mock_agent_cls.call_args.kwargs["skip_memory"] is True
 
     def test_tick_skips_due_jobs_while_dispatch_is_paused(self, tmp_path):
         """The drain gate runs before advancing a due job's schedule."""
