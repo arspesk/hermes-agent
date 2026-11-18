@@ -58,9 +58,13 @@ def test_home_keyed_caches_serve_each_profile_its_own_config(tmp_path, monkeypat
     main = {"model": {"provider": "openai", "model": "gpt-4o"}}
     a = _make_home(tmp_path / "A", {**main,
                                     "auxiliary": {"vision": {"provider": "auto"}, "summary": {"max_concurrency": 2}}})
+    # clawbro-local (v0.22 merge): an auxiliary.vision block alone no longer claims computer-use captures of a
+    # vision-capable acting model (2026-09-20 capture-route policy); B also pins the capture route so the
+    # per-profile config read below still discriminates A from B.
     b = _make_home(tmp_path / "A" / "profiles" / "B", {**main,
                                                        "auxiliary": {"vision": {"provider": "openai", "model": "gpt-4o-mini"},
-                                                                     "summary": {"max_concurrency": 7}}})
+                                                                     "summary": {"max_concurrency": 7}},
+                                                       "computer_use": {"vision_route": "auxiliary"}})
     monkeypatch.setenv("HERMES_HOME", str(a))
     (a / "cache" / "image_token_costs.json").write_text(json.dumps({"m@gw.example": 1000}), encoding="utf-8")
     (b / "cache" / "image_token_costs.json").write_text(json.dumps({"m@gw.example": 3000}), encoding="utf-8")

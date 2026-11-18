@@ -9,6 +9,8 @@ def reset_backend() -> None:
     """Stop every cached backend and forget per-session capture state."""
     tool._shutdown_backend_atexit()
     tool._reset_screenshot_dedup()
+    tool._observations.reset_stores()  # hermes-local: observation contract state is per process
+    tool._app_profiles.breaker().reset()
 
 
 def noop_stub(name: str, *params: str, result: Any = None) -> Any:

@@ -365,11 +365,18 @@ class CuaDriverBackend(_CaptureMixin, _InputMixin, ComputerUseBackend):
         # re-resolving to a different element. Cleared whenever a fresh capture overwrites the snapshot
         # context.
         self._snapshot_tokens: dict[int, str] = {}
+        # The snapshot identity those tokens belong to (cua-driver's
+        # `structuredContent.snapshot_id`, e.g. "s0000003c"). cua-driver
+        # accepts EITHER `element_token` OR `snapshot_id` + `element_index`
+        # for a targeted action; without one of them it refuses a bare index
+        # with `snapshot_id_required`. Cleared with the token map.
+        self._snapshot_id: Optional[str] = None
 
     def _set_active_target(self, target: dict[str, Any]) -> None:
         self._active_pid = target["pid"]
         self._active_window_id = target["window_id"]
         self._snapshot_tokens = {}  # prior snapshot's tokens: disarm before any capture so an exception can't pair them
+        self._snapshot_id = None
         self._last_target = {"pid": self._active_pid, "window_id": self._active_window_id}
 
     def bring_to_front(self, *, pid: int, window_id: Optional[int] = None) -> ActionResult:
@@ -394,6 +401,178 @@ class CuaDriverBackend(_CaptureMixin, _InputMixin, ComputerUseBackend):
         payload.setdefault("session", self._session_id)
         return self._session.call_tool(name, payload, timeout=timeout)
 
+    # ── Internal ───────────────────────────────────────────────────
+    def _maybe_attach_element_token(self, tool: str, args: dict[str, Any]) -> None:
+        """Surface 6: when the wrapper is about to call a token-capable
+        tool with `element_index`, look up the matching `element_token`
+        from the last snapshot and attach it. cua-driver-rs's contract
+        for combined args is documented in trycua/cua#1961:
+
+          "element_token takes precedence over element_index when both
+           supplied. Returns an explicit 'stale' error if the snapshot
+           has been superseded."
+
+        Gating (2026-09-20, live cua-driver 0.23.2): the capability claim
+        alone is NOT a usable gate. The MCP SDK drops cua-driver's
+        non-standard per-tool `capabilities` metadata, so
+        `supports_capability("accessibility.element_tokens")` is False for
+        EVERY tool even though the live `click` schema accepts both
+        `element_token` and `snapshot_id`. Gating on it therefore sent a
+        bare `element_index` and the driver refused every element-targeted
+        action with:
+
+          "click: bare element_index is not accepted; pass element_token,
+           or snapshot_id together with element_index"  (snapshot_id_required)
+
+        — i.e. clicking by element index, the wrapper's primary targeting
+        path, was broken end to end. The live `inputSchema` is the
+        authoritative source: it survives SDK validation and answers the
+        only question that matters (will this driver accept the field?).
+        Capability metadata stays as a fallback for drivers whose schema
+        discovery failed. When no token is known, fall back to the driver's
+        other accepted form — `snapshot_id` alongside `element_index`.
+        Drivers that predate both surfaces expose neither property, so
+        nothing is sent and behaviour is unchanged.
+        """
+        idx = args.get("element_index")
+        if not isinstance(idx, int):
+            return
+        token = self._snapshot_tokens.get(idx)
+        if token and (
+            self._schema_accepts(tool, "element_token")
+            or self._session.supports_capability(
+                "accessibility.element_tokens", tool=tool
+            )
+        ):
+            args["element_token"] = token
+            return
+        # getattr: tests (and any caller that builds a backend without running
+        # __init__) may not carry the attribute; a missing snapshot identity
+        # simply means nothing extra is attached.
+        snapshot_id = getattr(self, "_snapshot_id", None)
+        if snapshot_id and self._schema_accepts(tool, "snapshot_id"):
+            args["snapshot_id"] = snapshot_id
+
+    def _schema_accepts(self, tool: str, prop: str) -> bool:
+        """True when the live tool schema advertises *prop*.
+
+        Guarded: a session object without schema introspection (older
+        wrapper, or a test double) answers "no" rather than raising, so a
+        missing capability degrades instead of failing the capture.
+        Only a real ``True`` counts (fails closed, like
+        ``_CuaDriverSession.supports_input_property`` itself): a bare
+        ``MagicMock`` session must not read as "advertises everything" and
+        flip the vision capture lane.
+        """
+        probe = getattr(self._session, "supports_input_property", None)
+        if not callable(probe):
+            return False
+        try:
+            return probe(tool, prop) is True
+        except Exception:  # pragma: no cover - defensive
+            return False
+
+    @staticmethod
+    def _capture_transform(sc: Optional[dict[str, Any]]):
+        """Extract the driver's own (screenshot_scale, window_bounds).
+
+        cua-driver publishes both on every get_window_state result. Hermes
+        ignored them until 2026-09-20 and estimated the scale from element
+        extents instead — that estimate read 2.78 on a window whose real
+        scale was 2.0, and it was handed to the model as click guidance.
+        Returns (None, None) when the driver did not report them.
+        """
+        if not isinstance(sc, dict):
+            return None, None
+        scale = sc.get("screenshot_scale")
+        try:
+            scale = float(scale) if scale is not None else None
+        except (TypeError, ValueError):
+            scale = None
+        bounds = sc.get("window_bounds")
+        rect = None
+        if isinstance(bounds, dict):
+            try:
+                rect = (float(bounds["x"]), float(bounds["y"]),
+                        float(bounds["width"]), float(bounds["height"]))
+            except (KeyError, TypeError, ValueError):
+                rect = None
+        return scale, rect
+
+    # ── Visible agent cursor ───────────────────────────────────────
+    def set_agent_cursor(self, enabled: bool) -> ActionResult:
+        """Toggle cua-driver's on-screen agent cursor for this session.
+
+        The overlay shows where actions land without moving the user's real
+        pointer — useful when a human is watching, costly when nobody is.
+        Measured on macOS 27 / cua-driver 0.28.2 while enabled: ~53% of a
+        core in the driver and WindowServer roughly tripled (6.8% -> 21.3%).
+        Teardown is clean — releasing the session returns both to idle — so
+        this is a per-session choice, not a permanent one.
+        """
+        out = self.call_tool("set_agent_cursor_enabled", {"enabled": bool(enabled)})
+        if out.get("isError"):
+            return ActionResult(
+                ok=False, action="cursor", code="agent_cursor_failed",
+                message=str(out.get("data") or "cua-driver refused the cursor toggle"),
+            )
+        state = "shown" if enabled else "hidden"
+        return ActionResult(
+            ok=True, action="cursor", verified=True, effect="confirmed",
+            message=f"agent cursor {state}",
+            meta={"enabled": bool(enabled)},
+        )
+
+    def agent_cursor_enabled(self) -> Optional[bool]:
+        """Return the driver's current agent-cursor state, or None.
+
+        cua-driver 0.28.2 has a bug here: `get_agent_cursor_state` returns
+        structured content that violates its OWN advertised output schema,
+        so every call comes back as an error (`tool_output_invalid`) even
+        though the tool ran. The real state rides along inside
+        `invalid_output`, so read it from there rather than reporting
+        "unknown" for a working driver.
+        """
+        try:
+            out = self.call_tool("get_agent_cursor_state", {})
+        except Exception:
+            return None
+        sc = out.get("structuredContent")
+        if not isinstance(sc, dict):
+            return None
+        if "enabled" in sc:
+            return bool(sc["enabled"])
+        invalid = sc.get("invalid_output")
+        if isinstance(invalid, dict) and "enabled" in invalid:
+            return bool(invalid["enabled"])
+        return None
+
+    def _maybe_attach_window_target(self, tool: str, args: dict[str, Any]) -> None:
+        """Name the exact window for input actions when the target is known.
+
+        Live finding 2026-09-20: an action with neither an element nor a
+        coordinate (e.g. ``scroll(direction="down")``) carried only ``pid``,
+        and cua-driver refuses that whenever the process owns more than one
+        eligible top-level window:
+
+          "pid 11293 owns more than one eligible top-level window; provide
+           window_id."   (code: ambiguous_window_target)
+
+        TextEdit with a document plus its ghost window is enough to trigger
+        it. The wrapper already knows which window the last capture targeted
+        — ``_active_window_id`` — so it names it. A stale id produces the
+        driver's explicit "not a live window" error, which is strictly
+        better than an action landing on a sibling window.
+        """
+        if args.get("window_id") is not None:
+            return
+        window_id = self._active_window_id
+        if window_id is None:
+            return
+        if not self._schema_accepts(tool, "window_id"):
+            return
+        args["window_id"] = window_id
+
     def _action(self, name: str, args: dict[str, Any], *, inject_session: bool = True) -> ActionResult:
         # Attach the snapshot's `element_token` to an `element_index` call so a superseded snapshot yields an explicit
         # 'stale' error. Two ways to establish support, the live input schema first: cua-driver 0.21+ stopped
@@ -401,11 +580,12 @@ class CuaDriverBackend(_CaptureMixin, _InputMixin, ComputerUseBackend):
         # bare `element_index` (`snapshot_id_required`) — gating on the capability alone broke EVERY element click and
         # left only pixel clicks working. The capability check stays so older drivers that shipped the vocabulary keep
         # working; drivers advertising neither (`additionalProperties: false`) must never see the property.
-        idx = args.get("element_index")
-        token = self._snapshot_tokens.get(idx) if isinstance(idx, int) else None
-        if token and (self._session.supports_input_property(name, "element_token")
-                      or self._session.supports_capability("accessibility.element_tokens", tool=name)):
-            args["element_token"] = token
+        # clawbro-local 2026-09-20: the same gate lives in _maybe_attach_element_token, which also falls back to the
+        # driver's other accepted form (snapshot_id + element_index) when no token is known.
+        self._maybe_attach_element_token(name, args)
+        # Name the window the sticky target points at, so a multi-window app
+        # cannot make the driver guess (or refuse).
+        self._maybe_attach_window_target(name, args)
         if inject_session:  # setdefault preserves any explicit session a caller already supplied
             args.setdefault("session", self._session_id)
         try:

@@ -55,6 +55,16 @@ class CaptureResult:
     # ``max_elements`` the backend asked the driver's AX walk to stop at (0 = unbounded / not applicable);
     # ``len(elements) >= ax_max_elements > 0`` means the tree may be truncated.
     ax_max_elements: int = 0
+    # The driver's OWN coordinate transform for this capture, when it
+    # reported one (cua-driver publishes `screenshot_scale` and
+    # `window_bounds` in get_window_state's structuredContent).
+    # screenshot_x = (native_x - window_bounds.x) * screenshot_scale
+    # Before 2026-09-20 Hermes ignored both and estimated the scale from
+    # element extents instead — on Calculator that estimate read 2.78
+    # against a true scale of 2.0, and it was printed to the model as click
+    # guidance. Prefer these; the estimate is the fallback.
+    screenshot_scale: Optional[float] = None
+    window_bounds: Optional[tuple[float, float, float, float]] = None  # x, y, w, h
 
 
 @dataclass
@@ -140,6 +150,20 @@ class ComputerUseBackend(ABC):
 
     @abstractmethod
     def set_value(self, value: str, element: Optional[int] = None) -> ActionResult: ...  # e.g. AXPopUpButton selection
+
+    # ── Visible agent cursor ────────────────────────────────────────
+    def set_agent_cursor(self, enabled: bool) -> ActionResult:
+        """Show or hide the driver's on-screen agent cursor.
+
+        The overlay draws where actions land WITHOUT moving the user's real
+        pointer. Backends that have no such overlay report it as refused
+        rather than pretending it worked.
+        """
+        return ActionResult(
+            ok=False, action="cursor",
+            message="this backend has no agent-cursor overlay",
+            code="agent_cursor_unsupported",
+        )
 
     def wait(self, seconds: float) -> ActionResult:  # default implementation
         time.sleep(max(0.0, min(seconds, 30.0)))

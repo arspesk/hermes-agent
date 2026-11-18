@@ -263,14 +263,36 @@ class _CaptureMixin:
         (tree DISCARDED here). Before discovery ran we still try ``screenshot`` first and fall back, so the path
         self-heals on any driver version."""
         png_b64, image_mime_type, window_title = None, None, ""
-        if self._session._has_tool("screenshot") or not self._session.capabilities_discovered:
+        # cua-driver 0.24.0 (trycua/cua#3516) added
+        # `include_accessibility_tree` to get_window_state: skip the AX
+        # walk entirely ("the expensive part, up to 20 s") and return the
+        # screenshot PLUS window metadata (bounds, scale, app, title).
+        # That is strictly better than both older branches — the
+        # `screenshot` tool returns no metadata, and a bare
+        # get_window_state walks the tree, which is what takes canvas
+        # apps like Freeform down. Prefer it whenever the live schema
+        # advertises it.
+        capture_only = self._schema_accepts(
+            "get_window_state", "include_accessibility_tree"
+        )
+        if (not capture_only) and (self._session._has_tool("screenshot")
+                                   or not self._session.capabilities_discovered):
             png_b64, image_mime_type = _image_from_tool_result(self._call_capture_tool("screenshot", {
                 "window_id": self._active_window_id, "format": "jpeg", "quality": 85, "session": self._session_id}))
         if not png_b64:
             # "Unknown tool: screenshot" or an empty image part -> get_window_state. The title is cheap
             # and useful; `elements` stays empty by contract.
-            gws_out = self._call_capture_tool("get_window_state", self._gws_args())
-            (png_b64, image_mime_type), (_, window_title) = _image_from_tool_result(gws_out), _tree_and_title(gws_out)
+            gws_args = self._gws_args()
+            if capture_only:
+                gws_args["include_accessibility_tree"] = False
+            gws_out = self._call_capture_tool("get_window_state", gws_args)
+            _sc = gws_out.get("structuredContent") or {}
+            self._capture_xform = self._capture_transform(_sc)
+            if capture_only:
+                # The capture-only path still names the window it grabbed.
+                window_title = str(_sc.get("window_title") or "") or window_title
+            (png_b64, image_mime_type), (_, tree_title) = _image_from_tool_result(gws_out), _tree_and_title(gws_out)
+            window_title = tree_title or window_title
         if not png_b64:
             cli_out = self._cli_refetch(
                 "get_window_state", self._gws_args(), 30.0, "vision screenshot",
@@ -300,6 +322,17 @@ class _CaptureMixin:
                     else _parse_elements_from_tree(tree) if tree else [])
         # Tokens are tied to this snapshot: overwrite the whole map (and clear it when the new capture carries none).
         self._snapshot_tokens = {e.index: e.element_token for e in elements if e.element_token}
+        # The driver's own coordinate transform for this capture (preferred over Hermes's element-extent estimate).
+        self._capture_xform = self._capture_transform(gws_out.get("structuredContent"))
+        # Capture identity for this snapshot. Element tokens embed it
+        # ("s0000003c:14"), but the driver also publishes it directly —
+        # prefer the published value and fall back to the token prefix.
+        sc_snapshot = (gws_out.get("structuredContent") or {}).get("snapshot_id")
+        if isinstance(sc_snapshot, str) and sc_snapshot.strip():
+            self._snapshot_id = sc_snapshot.strip()
+        else:
+            first = next(iter(self._snapshot_tokens.values()), "")
+            self._snapshot_id = first.split(":", 1)[0] if ":" in first else None
         return *_image_from_tool_result(gws_out), elements, window_title
 
     def capture(self, mode: str = "som", app: Optional[str] = None, pid: Optional[int] = None,
@@ -323,12 +356,17 @@ class _CaptureMixin:
         # to the frontmost window.
         if app or not self._last_app:
             self._last_app = app_name or app or ""
+        # The driver's OWN (screenshot_scale, window_bounds) for this capture, when it reports one; set by the
+        # capture lane below.
+        self._capture_xform = (None, None)
         png_b64, image_mime_type, elements, window_title = (
             self._capture_vision() if mode == "vision" else self._capture_window_state())
+        screenshot_scale, window_bounds = self._capture_xform
         png_bytes_len, width, height = _png_metrics(png_b64, 0, 0) if png_b64 else (0, 0, 0)
         return CaptureResult(mode=mode, width=width, height=height, png_b64=png_b64, elements=elements, app=app_name,
                              window_title=window_title, png_bytes_len=png_bytes_len, image_mime_type=image_mime_type,
-                             ax_max_elements=0 if mode == "vision" else self._gws_args().get("max_elements", 0))
+                             ax_max_elements=0 if mode == "vision" else self._gws_args().get("max_elements", 0),
+                             screenshot_scale=screenshot_scale, window_bounds=window_bounds)
 
     def _capture_full_screen(self, mode: str) -> CaptureResult:
         """Composited PrtScn-style grab via `get_desktop_state` (the shell window would only show wallpaper + icons).

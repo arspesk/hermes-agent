@@ -205,13 +205,14 @@ class TestCaptureResponseRoutedToAuxVision:
 
 
 # ---------------------------------------------------------------------------
-# _should_route_through_aux_vision: end-to-end with real config plumbing
+# capture vision route: end-to-end with real config plumbing
 # ---------------------------------------------------------------------------
 
 class TestRoutingDecisionWiring:
-    """Verify _should_route_through_aux_vision wires the right config + helper."""
+    """Verify the capture route wires the right config + helper."""
 
-    def test_explicit_aux_vision_in_config_routes_to_aux(self):
+    def test_unknown_main_model_capability_routes_to_aux(self):
+        """Fail closed: an image we cannot prove the model reads goes to aux."""
         from tools.computer_use import tool as cu_tool
 
         cfg = {
@@ -230,17 +231,65 @@ class TestRoutingDecisionWiring:
              patch("hermes_cli.config.load_config_readonly", return_value=cfg):
             assert cu_tool._should_route_through_aux_vision() is True
 
+    def test_explicit_aux_vision_no_longer_hijacks_a_vision_capable_model(self):
+        """A configured auxiliary.vision must not blind the acting model.
+
+        Before 2026-09-20 any explicit ``auxiliary.vision`` block routed
+        EVERY capture through that model, so a vision-capable main model
+        was handed prose about a screenshot it was being asked to click on.
+        """
+        from tools.computer_use import tool as cu_tool
+
+        cfg = {
+            "model": {
+                "default": "claude-sonnet-5",
+                "provider": "anthropic",
+                "supports_vision": True,
+            },
+            "auxiliary": {
+                "vision": {
+                    "provider": "opencode-go",
+                    "model": "deepseek-v4.1-flash",
+                }
+            },
+        }
+        with patch("agent.auxiliary_client._read_main_provider",
+                   return_value="anthropic"), \
+             patch("agent.auxiliary_client._read_main_model",
+                   return_value="claude-sonnet-5"), \
+             patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+            assert cu_tool._should_route_through_aux_vision() is False
+
+    def test_config_vision_route_auxiliary_restores_old_behaviour(self):
+        from tools.computer_use import tool as cu_tool
+
+        cfg = {
+            "model": {
+                "default": "claude-sonnet-5",
+                "provider": "anthropic",
+                "supports_vision": True,
+            },
+            "computer_use": {"vision_route": "auxiliary"},
+        }
+        with patch("agent.auxiliary_client._read_main_provider",
+                   return_value="anthropic"), \
+             patch("agent.auxiliary_client._read_main_model",
+                   return_value="claude-sonnet-5"), \
+             patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+            assert cu_tool._should_route_through_aux_vision() is True
 
     def test_helper_decision_exception_is_swallowed(self):
+        """A policy bug must not strip the screenshot — fail open to main."""
         from tools.computer_use import tool as cu_tool
+        from tools.computer_use import vision_routing as vr_mod
 
         with patch("agent.auxiliary_client._read_main_provider",
                    return_value="openrouter"), \
              patch("agent.auxiliary_client._read_main_model",
                    return_value="x"), \
              patch("hermes_cli.config.load_config_readonly", return_value={}), \
-             patch("tools.vision_tools._native_tool_result_images",
-                   side_effect=ValueError("policy bug")):
+             patch.object(vr_mod, "resolve_capture_vision_route",
+                          side_effect=ValueError("policy bug")):
             assert cu_tool._should_route_through_aux_vision() is False
 
 
@@ -260,8 +309,15 @@ class TestRouteDecision:
     """True = pre-analyse via auxiliary.vision, False = the multimodal envelope (#115248)."""
 
     def test_explicit_aux_backend_wins_over_a_vision_main_model(self):
-        """#24015: a configured auxiliary.vision backend is the de-facto image route in auto mode."""
+        """#24015: a configured auxiliary.vision backend is the de-facto image route in auto mode.
+
+        clawbro-local 2026-09-20 (kept through the v0.22 merge): NOT for computer-use captures. A vision-capable
+        acting model keeps the real pixels in ``auto``; ``computer_use.vision_route: auxiliary`` restores the
+        upstream lane. See tests/computer_use/test_computer_use_vision_route.py.
+        """
         cfg = {"auxiliary": {"vision": {"provider": "openrouter", "model": "google/gemini-2.5-flash"}}}
+        assert _route("anthropic", "claude-opus-4-5", cfg, catalog=True, provider_takes_media=True) is False
+        cfg["computer_use"] = {"vision_route": "auxiliary"}
         assert _route("anthropic", "claude-opus-4-5", cfg, catalog=True, provider_takes_media=True) is True
 
     def test_vision_main_model_without_aux_backend_stays_native(self):

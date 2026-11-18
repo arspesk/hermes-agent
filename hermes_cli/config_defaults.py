@@ -65,6 +65,9 @@ DEFAULT_CONFIG = {
         # Turn cap. null = unlimited (default; caps caused silent mid-task truncation). Positive int
         # caps; "none"/"unlimited"/"inf"/0/-1 also mean unlimited (resolve_turn_limit).
         "max_turns": None,
+        # Preserve legacy cron memory behavior by default. Disable to keep
+        # unattended prompts self-contained and reduce repeated input tokens.
+        "memory_enabled": True,
         # Optional one-time model-visible checkpoint warning before a finite turn cap is exhausted.
         # null = off; set a ratio strictly between 0 and 1 (for example, 0.75).
         "budget_warning_ratio": None,
@@ -227,6 +230,17 @@ DEFAULT_CONFIG = {
         # (kills the turn) and gateway_notify_interval. 0 = disable.
         # See #76354.
         "session_stall_timeout": 300,
+        # How long (seconds) a session may sit with its turn slot CLAIMED but
+        # never promoted to a real agent — the "stuck at initializing" shape.
+        # Setup normally takes well under a second; if it dies mid-way the
+        # slot stays claimed forever, every later message queues behind a turn
+        # that can never start, and the stale-agent sweep deliberately skips
+        # these (it cannot tell wedged from mid-setup). Before this existed a
+        # full gateway restart was the only recovery, which is how one stuck
+        # session escalated into a process-wide bounce (2026-09-16). The
+        # watcher releases the slot so the NEXT message heals the routing.
+        # Keep it far above any legitimate setup time. 0 = disable.
+        "pending_session_heal_timeout": 600,
         # Transcript-sanitiser heal escalation: after this many pre-send heal passes within a
         # 10-minute window, log one ERROR and queue a ONE-TIME out-of-band notice pointing at /debug
         # share or `hermes doctor` (status channel only; prompt cache untouched). 0 = no escalation
@@ -1743,6 +1757,10 @@ DEFAULT_CONFIG = {
     },
 
     "cron": {
+        # Optional hard ceiling for scheduled-agent turns. None preserves the
+        # legacy fallback to agent.max_turns; users can set a smaller cron-only
+        # budget without constraining interactive conversations.
+        "max_turns": None,
         "catch_up_missed": True,  # False skips recurring misses beyond the local grace window.
         # Let cron-spawned agents use the cronjob toolset (the "cron-librarian" pattern). Off by
         # default: policy-denied in cron context to prevent unattended scheduling loops. Jobs
@@ -2503,6 +2521,33 @@ DEFAULT_CONFIG = {
         # capture_after mode: som = screenshot + overlays; ax = elements only, no PNG (faster);
         # vision = pixels only.
         "capture_after_mode": "som",
+        # Where a captured screenshot goes.
+        #   auto (default) — to the acting model whenever its provider can
+        #     carry an image inside a tool result; to auxiliary.vision
+        #     otherwise. A configured auxiliary.vision block no longer
+        #     hijacks captures: prose about a screenshot is a fallback for
+        #     text-only models, not a substitute for the pixels a
+        #     vision-capable model is being asked to click on.
+        #   main — always hand the acting model the real screenshot.
+        #   auxiliary — always pre-analyse via auxiliary.vision (cheaper,
+        #     no spatial detail; the pre-2026-09-20 behaviour).
+        "vision_route": "auto",
+        # How strictly spatial actions must name the capture they were
+        # reasoned from (`observation_id`).
+        #   warn (default) — validate when supplied, allow unbound actions.
+        #   require — refuse any click/drag/scroll/set_value without one.
+        #   off — never validate (pre-observation behaviour).
+        # A supplied-but-superseded observation is always refused, in warn
+        # and require alike; that refusal is the point of the contract.
+        "observation_binding": "warn",
+        # Per-app capability profiles, merged over the built-ins (Freeform
+        # ships vision-only). Each entry accepts:
+        #   default_capture: som | vision
+        #   allow_ax_inspection: bool
+        #   drag_delivery: any | foreground
+        #   verify_after_action: bool
+        # e.g. {"com.figma.Desktop": {"default_capture": "vision"}}
+        "app_profiles": {},
         # Bound cua-driver's accessibility-tree WALK on every capture (get_window_state max_elements).
         # _DEFAULT_MAX_ELEMENTS in tools/computer_use/tool.py caps the SURFACED element list at 100 and
         # spills the rest to a cache file, so an unbounded walk pays for nodes the model never sees:

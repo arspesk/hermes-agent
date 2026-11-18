@@ -23,6 +23,8 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from hermes_dir_acl import make_user_dir
 
 from agent.image_eviction_policy import image_dimensions_from_bytes
+from tools.computer_use import app_profiles as _app_profiles
+from tools.computer_use import observations as _observations
 from tools.computer_use.backend import ActionResult, CaptureResult, ComputerUseBackend, UIElement
 
 logger = logging.getLogger(__name__)
@@ -398,13 +400,63 @@ def _do_scroll(backend, action, args, **delivery):
 def _do_capture(backend, action, args, fence=lambda: None, session_id=None, **_):
     if (mode := str(args.get("mode", "som"))) not in {"som", "vision", "ax"}:
         return json.dumps({"error": f"bad mode {mode!r}; use som|vision|ax"})
+    # Canvas-app profile + accessibility circuit breaker. A profiled app
+    # (or one whose AX queries already proved hazardous) captures pixels
+    # instead of walking a tree that is sparse at best and has coincided
+    # with app crashes at worst.
+    requested_mode = mode
+    capture_note: Optional[str] = None
+    target_app = args.get("app")
+    if not isinstance(target_app, str) or not target_app.strip():
+        fallback_app = getattr(backend, "_last_app", None)
+        target_app = fallback_app if isinstance(fallback_app, str) else None
+    target_pid = args.get("pid") if isinstance(args.get("pid"), int) else None
+    try:
+        mode, capture_note, profile_refusal = _app_profiles.resolve_capture_mode(
+            requested_mode,
+            app=target_app,
+            pid=target_pid,
+            allow_ax=bool(args.get("allow_ax")),
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("computer_use: capture-mode policy failed: %s", exc)
+        mode, capture_note, profile_refusal = requested_mode, None, None
+    if profile_refusal is not None:
+        return json.dumps(profile_refusal)
     # pid/window_id forwarded only when given so older backends keep their defaults.
-    cap = backend.capture(mode=mode, app=args.get("app"), **{k: args[k] for k in ("pid", "window_id") if args.get(k) is not None})
+    try:
+        cap = backend.capture(mode=mode, app=args.get("app"), **{k: args[k] for k in ("pid", "window_id") if args.get(k) is not None})
+    except Exception as exc:
+        # An accessibility traversal that times out or takes the app down
+        # is evidence, not just an error: feed it to the breaker so the
+        # next capture of this target stops walking the tree.
+        if mode in {"som", "ax"}:
+            _note_ax_failure(target_app, target_pid, exc)
+        raise
     fence()
-    return _capture_response(cap, session_id=session_id)
+    return _capture_response(cap, session_id=session_id, vision_route=args.get("vision_route"),
+                             backend=backend, capture_note=capture_note)
 
 def _do_listing(backend, action, args, key, **_):
     return json.dumps({key: (items := getattr(backend, action)()), "count": len(items)})
+
+def _do_cursor(backend, action, args, **_):
+    if "enabled" not in args:
+        return json.dumps({
+            "error": "cursor requires `enabled` (true to show, false to hide)",
+            "code": "cursor_requires_enabled",
+        })
+    enabled = bool(args.get("enabled"))
+    res = backend.set_agent_cursor(enabled)
+    payload = _action_payload(res)
+    if res.ok and enabled:
+        payload["note"] = (
+            "The agent cursor is now visible. It does not move the user's "
+            "real pointer, but it does cost CPU while shown — hide it "
+            "again with action='cursor', enabled=false when the person "
+            "no longer needs to watch."
+        )
+    return json.dumps(payload)
 
 def _summarize_click(action: str, args: dict[str, Any], fg: str) -> str:
     where = (f" element #{args['element']}" if args.get("element") is not None
@@ -441,6 +493,9 @@ _ACTIONS: dict[str, _ActionSpec] = {
     "wait": _ActionSpec(lambda backend, action, args, **_: _text_response(backend.wait(float(args.get("seconds", 1.0))))),
     "list_apps": _ActionSpec(partial(_do_listing, key="apps")),
     "list_windows": _ActionSpec(partial(_do_listing, key="windows")),
+    # `cursor` only toggles the driver's own overlay: it moves nothing,
+    # clicks nothing, and is reversible with the same call.
+    "cursor": _ActionSpec(_do_cursor),
 }
 # Native input actions deliver to the backend's sticky target; `app=` is NOT a targeting parameter (guard in _dispatch).
 _INPUT_ACTIONS = frozenset(a for a, s in _ACTIONS.items() if s.input)
@@ -471,10 +526,16 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: dict[str, Any], fe
     # delivery_mode / bring_to_front thread through every input action (background → foreground ladder); input
     # handlers forward their kwargs to the backend verbatim, so the lease fence and the dedup session key ride
     # only on read handlers (delivery kwargs would leak into backend input calls, and vice versa).
+    # Observation binding: a spatial action is validated against the capture it claims BEFORE any input is
+    # emitted — a superseded observation is refused, never silently re-aimed (see _bind_input_action).
+    observation_id, refusal = _bind_input_action(backend, action, args) if spec.input else (None, None)
+    if refusal is not None:
+        return refusal
     res = spec.handler(backend, action, args, **(dict(delivery_mode=args.get("delivery_mode"), bring_to_front=bool(args.get("bring_to_front")))
                                                  if spec.input else dict(fence=fence, session_id=session_id)))
-    return res if isinstance(res, (str, dict)) else _maybe_follow_capture(backend, res, bool(args.get("capture_after")), fence,
-                                                                         session_id=session_id)
+    return res if isinstance(res, (str, dict)) else _maybe_follow_capture(
+        backend, res, bool(args.get("capture_after")), fence, session_id=session_id, observation_id=observation_id,
+        requested_delivery=None if action == "set_value" else args.get("delivery_mode"))
 
 # ── Response shaping ────────────────────────────────────────────────────────
 def _classify_action_result(res: ActionResult) -> dict[str, Any]:
@@ -524,16 +585,81 @@ def _classify_action_result(res: ActionResult) -> dict[str, Any]:
 def _present(**fields: Any) -> dict[str, Any]:
     return {k: v for k, v in fields.items() if v}  # only the truthy optional fields, in the given order
 
-def _action_payload(res: ActionResult) -> dict[str, Any]:
+def _action_receipt(
+    res: ActionResult,
+    *,
+    observation_id: Optional[str] = None,
+    requested_delivery: Optional[str] = None,
+) -> dict[str, Any]:
+    """Normalise what actually happened into a four-value receipt.
+
+    ``ok`` is transport success and has never been proof of effect. The
+    receipt states the evidence level in one vocabulary the model can act
+    on without re-deriving it from four optional driver fields:
+
+      verified   — the driver read the effect back.
+      dispatched — input was emitted; the effect is unproven.
+      refused    — the route was unsupported, stale, or unsafe.
+      unknown    — it may have happened; there is no reliable oracle.
+
+    ``dispatched`` is deliberately never collapsed into success.
+    """
+    if not res.ok or res.code is not None:
+        effect = "refused"
+    elif res.verified is True or res.effect == "confirmed":
+        effect = "verified"
+    elif res.effect == "unverifiable":
+        effect = "dispatched"
+    else:
+        effect = "unknown"
+
+    # The delivery rung appears either as a top-level `path` or inside the
+    # driver's structured `meta` (live cua-driver 0.23.2 reports
+    # meta={"route": "accessibility", "delivery": {"mode": "background"}}),
+    # so read both rather than labelling a known route "unknown".
+    meta = res.meta if isinstance(res.meta, dict) else {}
+    path = str(res.path or meta.get("route") or "").lower()
+    if "ax" in path or "accessibility" in path:
+        route = "accessibility"
+    elif any(tag in path for tag in ("pixel", "px", "cgevent", "xtest", "sendinput")):
+        route = "pixel"
+    else:
+        route = "unknown"
+
+    meta_delivery = meta.get("delivery")
+    if isinstance(meta_delivery, dict):
+        meta_delivery = meta_delivery.get("mode")
+
+    receipt: dict[str, Any] = {
+        "effect": effect,
+        "delivery": str(
+            res.delivery_mode or meta_delivery or requested_delivery or "background"
+        ).lower(),
+        "route": route,
+    }
+    if observation_id:
+        receipt["observation_id"] = observation_id
+    elif res.action not in {"wait", "list_apps", "list_windows"}:
+        # Say it plainly rather than letting an unbound action look bound.
+        receipt["observation_id"] = None
+        receipt["binding"] = "unbound"
+    if res.code:
+        receipt["reason"] = res.code
+    return receipt
+
+def _action_payload(res: ActionResult, *, observation_id: Optional[str] = None,
+                    requested_delivery: Optional[str] = None) -> dict[str, Any]:
     # cua-driver's structured verdict fields only when returned (None = old driver). ok is transport success;
     # effect/escalation are the semantic verdict.
     return {"ok": res.ok, "action": res.action, **_present(message=res.message),
             **{k: v for k in ("verified", "effect", "escalation", "path", "degraded", "delivery_mode", "code")
                if (v := getattr(res, k)) is not None}, **_present(meta=res.meta),
-            "verdict": _classify_action_result(res)}
+            "verdict": _classify_action_result(res),
+            "receipt": _action_receipt(res, observation_id=observation_id, requested_delivery=requested_delivery)}
 
-def _text_response(res: ActionResult) -> str:
-    return json.dumps(_action_payload(res))
+def _text_response(res: ActionResult, *, observation_id: Optional[str] = None,
+                   requested_delivery: Optional[str] = None) -> str:
+    return json.dumps(_action_payload(res, observation_id=observation_id, requested_delivery=requested_delivery))
 
 # AX `elements` cap: dense UIs publish 500+ nodes (one capture would exhaust context); the full tree spills to a file.
 _DEFAULT_MAX_ELEMENTS = 100
@@ -570,11 +696,28 @@ def _format_elements(elements: list[UIElement], max_lines: int = 40) -> list[str
            + (f" [{e.app}]" if e.app else "") for e in elements[:max_lines]]
     return out + ([f"  ... +{len(elements) - max_lines} more (call capture with app= to narrow)"] if len(elements) > max_lines else [])
 
-def _bounds_hints(elements: list[UIElement], image_width: int, image_height: int) -> tuple[Optional[float], Optional[str]]:
+def _bounds_hints(elements: list[UIElement], image_width: int, image_height: int, *,
+                  screenshot_scale: Optional[float] = None,
+                  window_bounds: Optional[tuple[float, float, float, float]] = None,
+                  ) -> tuple[Optional[float], Optional[str]]:
     """(scale, note) when element bounds live in a different coordinate space than the screenshot, else (None, None).
     On HiDPI displays AX bounds are native while the screenshot is downscaled, so coordinate= clicks read off the
     screenshot miss by the scale factor. 5% slack: window chrome can hang a few px past the captured frame without
-    implying a different space. Scale heuristic: larger axis ratio wins."""
+    implying a different space. Scale heuristic: larger axis ratio wins.
+
+    Corrected 2026-09-20 after live testing against cua-driver 0.23.2 on
+    macOS: this note used to tell the model that ``coordinate=`` expects the
+    NATIVE space and to derive click points from element bounds. Measured on
+    Calculator, the opposite is true — a click at the native centre of a
+    button did not land, the same button's position read off the screenshot
+    did, and the driver echoed back its own transform ("Double-clicked at
+    (899.2, 368.8)" for a screenshot point of (901, 493)). cua-driver maps
+    screenshot pixels into the window when it is given a window_id. The note
+    now says which space each number lives in and how to convert bounds into
+    the clickable space. With the driver's own transform (``screenshot_scale``
+    + ``window_bounds``) the note gives the exact conversion and the scale is
+    None: the estimate is strictly worse and must not appear beside the real
+    value; a model reading both has no way to tell which to trust."""
     if not elements or image_width <= 0 or image_height <= 0:
         return None, None
     max_x = max_y = 0
@@ -586,9 +729,26 @@ def _bounds_hints(elements: list[UIElement], image_width: int, image_height: int
         max_x, max_y = max(max_x, int(x) + int(w)), max(max_y, int(y) + int(h))
     if max_x <= image_width * 1.05 and max_y <= image_height * 1.05:
         return None, None
-    note = (f"element bounds are in native desktop coordinates (extend to ~{max_x}x{max_y}), "
-            f"NOT screenshot pixels ({image_width}x{image_height}). coordinate= clicks expect the native "
-            "space — derive click points from element bounds, or scale screenshot positions up accordingly")
+    if screenshot_scale and window_bounds:
+        # The driver's own transform — exact, no estimation.
+        wx, wy = window_bounds[0], window_bounds[1]
+        return None, (
+            f"two coordinate spaces here: element bounds are native desktop "
+            f"coordinates (extend to ~{max_x}x{max_y}), the screenshot is "
+            f"{image_width}x{image_height} pixels. `coordinate=` is read in "
+            f"SCREENSHOT pixels. Exact conversion: screenshot_xy = "
+            f"(native_xy - [{wx:g}, {wy:g}]) * {screenshot_scale:g}. "
+            "Clicking by `element` avoids the conversion entirely"
+        )
+    note = (
+        f"two coordinate spaces here: element bounds are native desktop "
+        f"coordinates (extend to ~{max_x}x{max_y}), the screenshot is "
+        f"{image_width}x{image_height} pixels. `coordinate=` is read in "
+        "SCREENSHOT pixels — take click points off the image you were shown "
+        "(top-left origin), not from the bounds above. To turn a bound into "
+        "a click point, subtract the window origin and divide by the scale "
+        "below. Clicking by `element` avoids the conversion entirely"
+    )
     return round(max(max_x / image_width, max_y / image_height), 2), note
 
 
@@ -599,7 +759,9 @@ def _capture_view(cap: CaptureResult, max_elements: int) -> SimpleNamespace:
     with contextlib.suppress(Exception):  # (width, height) of the inline PNG/JPEG screenshot, else the backend's
         dims = image_dimensions_from_bytes(base64.b64decode(cap.png_b64, validate=False)) if cap.png_b64 else None
     width, height = dims or (cap.width, cap.height)
-    scale, note = _bounds_hints(visible, width, height)
+    # The driver's exact screenshot<->window transform, when it reported one, replaces the estimated scale.
+    scale, note = _bounds_hints(visible, width, height, screenshot_scale=getattr(cap, "screenshot_scale", None),
+                                window_bounds=getattr(cap, "window_bounds", None))
     # Capped labels / capped element array: spill the complete tree for on-demand reads.
     lost_detail = len(cap.elements) > len(visible) or any(len(e.label) > _MAX_ELEMENT_LABEL_CHARS for e in visible)
     too_small = bool(dims) and min(dims) < _MIN_PROVIDER_IMAGE_DIMENSION
@@ -622,6 +784,8 @@ def _capture_summary_lines(v: SimpleNamespace) -> list[str]:
                                            f"{v.bounds_scale} ≈ native coordinate)" if v.bounds_scale else ""),
         v.screenshot_path and f"shareable screenshot saved to {v.screenshot_path}",
         v.cap.note,
+        getattr(v, "capture_note", None),  # app-profile / AX-breaker capture-mode decision
+        (obs := getattr(v, "observation", None)) is not None and _observation_note(obs),
         v.elements_file and (f"{'' if v.ax_capped else 'full '}element tree with untruncated labels "
                              f"saved to {v.elements_file} — read_file/search_files it if you need dropped label "
                              "text or elements beyond the cap"),
@@ -646,15 +810,260 @@ def _text_capture_payload(v: SimpleNamespace, summary: str, extra: Optional[dict
         **(extra or {}),
         **_present(truncated_elements=v.truncated, elements_file=v.elements_file, screenshot_path=v.screenshot_path,
                    bounds_scale=v.bounds_scale),
+        **(obs.describe() if (obs := getattr(v, "observation", None)) is not None else {}),
     })
 
 def _capture_digest(cap: CaptureResult) -> str:
     return hashlib.sha256((str(cap.image_mime_type or "") + ":").encode("utf-8")
                           + (cap.png_b64 or "").encode("ascii", "ignore")).hexdigest()
 
+# ---------------------------------------------------------------------------
+# Observation contract (capture identity → bindable spatial actions)
+# ---------------------------------------------------------------------------
+
+def _record_observation(
+    backend: Optional[ComputerUseBackend],
+    cap: CaptureResult,
+    *,
+    width: int,
+    height: int,
+    bounds_scale: Optional[float],
+    elements: list[UIElement],
+) -> Optional[Any]:
+    """Mint and store the observation describing *cap*.
+
+    Never raises: an observation is an aid to the model, and failing to
+    mint one must not fail the capture itself.
+    """
+    try:
+        store = _observations.store_for(backend)
+        pid = window_id = None
+        target = getattr(backend, "_last_target", None) if backend is not None else None
+        if isinstance(target, dict):
+            pid = target.get("pid")
+            window_id = target.get("window_id")
+        tokens: dict[int, str] = {}
+        raw_tokens = (
+            getattr(backend, "_snapshot_tokens", None) if backend is not None else None
+        )
+        if isinstance(raw_tokens, dict):
+            for idx, token in raw_tokens.items():
+                try:
+                    if token:
+                        tokens[int(idx)] = str(token)
+                except (TypeError, ValueError):
+                    continue
+        has_image = bool(cap.png_b64) and cap.mode != "ax"
+        snapshot_id = (
+            getattr(backend, "_snapshot_id", None) if backend is not None else None
+        )
+        return store.record(
+            mode=cap.mode,
+            app=cap.app,
+            window_title=cap.window_title,
+            pid=pid,
+            window_id=window_id,
+            snapshot_id=snapshot_id if isinstance(snapshot_id, str) else None,
+            image_size=(int(width), int(height)) if has_image and width and height else None,
+            bounds_scale=bounds_scale,
+            screenshot_scale=getattr(cap, "screenshot_scale", None),
+            window_bounds=getattr(cap, "window_bounds", None),
+            element_tokens=tokens,
+            element_indexes=[e.index for e in elements],
+            element_count=len(cap.elements),
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("computer_use: observation minting failed: %s", exc)
+        return None
+
+
+def _observation_note(obs: Any) -> str:
+    """The capture-summary note naming *obs* (rendered ``  (...)`` like every other note)."""
+    bits = [f"observation_id={obs.observation_id}"]
+    if obs.image_size:
+        bits.append(
+            f"coordinates are {obs.coordinate_space} in this "
+            f"{obs.image_size[0]}x{obs.image_size[1]} image"
+        )
+    return (
+        "; ".join(bits) + " — pass observation_id on the next "
+        "click/drag/scroll/set_value to bind it to THIS capture. A "
+        "superseded observation is refused, never silently re-aimed."
+    )
+
+
+def _observation_summary_line(obs: Any) -> str:
+    return f"  ({_observation_note(obs)})"
+
+
+def _merge_observation_fields(
+    routed: str, obs: Optional[Any], *, vision_route_reason: str = "",
+) -> str:
+    """Splice observation identity into an aux-vision JSON response."""
+    if obs is None and not vision_route_reason:
+        return routed
+    try:
+        data = json.loads(routed)
+        if not isinstance(data, dict):
+            return routed
+    except (TypeError, json.JSONDecodeError):
+        return routed
+    if obs is not None:
+        data.update(obs.describe())
+    data["vision_route"] = "auxiliary"
+    if vision_route_reason:
+        data["vision_route_reason"] = vision_route_reason
+    return json.dumps(data)
+
+
+def _note_ax_failure(
+    app: Optional[str], pid: Optional[int], evidence: Any,
+) -> Optional[str]:
+    """Feed an accessibility failure signal to the circuit breaker."""
+    try:
+        return _app_profiles.breaker().record_signal(app, str(evidence), pid=pid)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("computer_use: AX breaker signal failed: %s", exc)
+        return None
+
+
+def _bind_action(
+    backend: ComputerUseBackend,
+    action: str,
+    args: dict[str, Any],
+    *,
+    element: Optional[int] = None,
+    coordinate: Optional[Any] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Validate a spatial action against the observation it claims.
+
+    Returns ``(observation_id, refusal_json)``. ``refusal_json`` is a
+    ready-to-return tool response when the binding cannot be honoured —
+    the action must NOT run in that case.
+    """
+    observation_id = args.get("observation_id")
+    try:
+        store = _observations.store_for(backend)
+        obs, refusal = _observations.validate_action_binding(
+            store,
+            action=action,
+            observation_id=observation_id,
+            element=element,
+            coordinate=coordinate,
+            coordinate_space=args.get("coordinate_space"),
+            mode=_observations.binding_mode(),
+            backend=backend,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("computer_use: observation binding check failed: %s", exc)
+        return (str(observation_id) if observation_id else None), None
+    if refusal is not None:
+        return None, json.dumps(refusal)
+    return (obs.observation_id if obs is not None else None), None
+
+
+def _bind_input_action(
+    backend: ComputerUseBackend, action: str, args: dict[str, Any],
+) -> tuple[Optional[str], Optional[str]]:
+    """Per-action observation binding for the table-driven ``_dispatch``.
+
+    clawbro-local (v0.22 merge): the per-branch ``_bind_action`` calls of the
+    old if-chain dispatcher, re-homed when upstream made dispatch table-driven.
+
+    Returns ``(observation_id, refusal_json)``; the input handler must NOT
+    run when ``refusal_json`` is set. A malformed request (drag without
+    endpoints, set_value without a value) is left to the handler so its own
+    error still comes first.
+    """
+    if action in {"click", "double_click", "right_click", "middle_click", "scroll"}:
+        return _bind_action(
+            backend, action, args,
+            element=args.get("element"), coordinate=args.get("coordinate"),
+        )
+    if action == "drag":
+        if ((args.get("from_element") is None or args.get("to_element") is None)
+                and not (args.get("from_coordinate") and args.get("to_coordinate"))):
+            return None, None
+        # Canvas apps that only accept foreground drags refuse here instead
+        # of escalating silently — foreground delivery is a visible focus
+        # change with its own approval scope, so the model must re-issue it.
+        drag_app = args.get("app")
+        if not isinstance(drag_app, str) or not drag_app.strip():
+            fallback_app = getattr(backend, "_last_app", None)
+            drag_app = fallback_app if isinstance(fallback_app, str) else None
+        try:
+            drag_refusal = _app_profiles.check_drag_delivery(drag_app, args.get("delivery_mode"))
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("computer_use: drag-delivery policy failed: %s", exc)
+            drag_refusal = None
+        if drag_refusal is not None:
+            return None, json.dumps(drag_refusal)
+        observation_id, refusal = _bind_action(
+            backend, action, args,
+            element=args.get("from_element"),
+            coordinate=args.get("from_coordinate"),
+        )
+        if refusal is not None:
+            return None, refusal
+        _, refusal = _bind_action(
+            backend, action, args,
+            element=args.get("to_element"),
+            coordinate=args.get("to_coordinate"),
+        )
+        if refusal is not None:
+            return None, refusal
+        return observation_id, None
+    if action == "set_value":
+        if args.get("value") is None:
+            return None, None
+        return _bind_action(backend, action, args, element=args.get("element"))
+    if action in {"type", "key"}:
+        # Keyboard input is not spatial, so it is never *required* to carry an
+        # observation — but when the model names one, honour the binding: a
+        # superseded observation means the window it reasoned about is gone.
+        if args.get("observation_id"):
+            return _bind_action(backend, action, args)
+        return None, None
+    return None, None
+
+
+def _capture_mode_for_target(
+    backend: Optional[ComputerUseBackend], requested: str,
+) -> tuple[str, Optional[str]]:
+    """Resolve a follow-up capture's mode against the target's AX policy."""
+    app = getattr(backend, "_last_app", None) if backend is not None else None
+    if not isinstance(app, str):
+        app = None
+    pid = None
+    target = getattr(backend, "_last_target", None) if backend is not None else None
+    if isinstance(target, dict):
+        raw_pid = target.get("pid")
+        pid = raw_pid if isinstance(raw_pid, int) else None
+    try:
+        mode, note, refusal = _app_profiles.resolve_capture_mode(
+            requested, app=app, pid=pid,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("computer_use: capture-mode policy failed: %s", exc)
+        return requested, None
+    if refusal is not None:
+        # An AX-only follow-up that policy forbids degrades to pixels rather
+        # than failing the action that already ran.
+        return "vision", str(refusal.get("error") or "")
+    return mode, note
+
+
 def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEMENTS,
-                      session_id: Optional[str] = None) -> Any:
+                      session_id: Optional[str] = None, *, vision_route: Optional[str] = None,
+                      backend: Optional[ComputerUseBackend] = None, capture_note: Optional[str] = None) -> Any:
     v = _capture_view(cap, max_elements)
+    # Mint the observation for this capture BEFORE any response is shaped:
+    # every spatial action the model takes next can name it, and the
+    # element→token map / coordinate space it records are what make a stale
+    # action refusable instead of silently re-targeted.
+    v.capture_note = capture_note
+    v.observation = _record_observation(backend, cap, width=v.width, height=v.height,
+                                        bounds_scale=v.bounds_scale, elements=v.visible)
     lines = _capture_summary_lines(v)
     summary, extra = "\n".join(lines), None  # multimodal/aux paths use this; text paths append notes and rebuild
     if v.has_image and session_id and _screenshot_dedup_check(
@@ -668,13 +1077,26 @@ def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEME
     elif v.has_image:
         # Hand the screenshot to auxiliary.vision (text-only result) when the main model may not consume images
         # natively; returning the multimodal envelope unconditionally tripped HTTP 404/400 at the provider.
-        if not _should_route_through_aux_vision():  # envelope carrying the screenshot (not the elements array, so no truncation note)
+        # Route the screenshot. `vision_route` (per call) beats
+        # `computer_use.vision_route` (config), which defaults to `auto` —
+        # and `auto` now prefers handing the real pixels to the acting
+        # model. Prose from a second model is a fallback for routes that
+        # cannot carry an image, not the default perception path.
+        if vision_route:
+            _route, _route_reason = _resolve_capture_vision_route(vision_route)
+            _use_aux = _route == "auxiliary"
+        else:
+            _use_aux = _should_route_through_aux_vision()
+            _route_reason = "config_default"
+        if not _use_aux:  # envelope carrying the screenshot (not the elements array, so no truncation note)
             return {
                 "_multimodal": True,
                 "content": [{"type": "text", "text": summary},
                             {"type": "image_url", "image_url": {"url": f"data:{_capture_image_format(cap)[0]};base64,{cap.png_b64}"}}],
                 "text_summary": summary,
                 "meta": {"mode": cap.mode, "width": v.width, "height": v.height, "elements": v.total, "png_bytes": cap.png_bytes_len,
+                         "vision_route": "main", "vision_route_reason": _route_reason,
+                         **(v.observation.describe() if v.observation is not None else {}),
                          **_present(screenshot_path=v.screenshot_path, elements_file=v.elements_file, bounds_scale=v.bounds_scale)},
             }
         # Decide whether to hand the screenshot to the auxiliary.vision pipeline (text-only result) or keep
@@ -685,7 +1107,7 @@ def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEME
             cap, summary, visible_elements=v.visible, truncated_elements=v.truncated,
             elements_file=v.elements_file, screenshot_path=v.screenshot_path)
         if routed is not None:
-            return routed
+            return _merge_observation_fields(routed, v.observation, vision_route_reason=_route_reason)
         # Aux routing requested but failed (vision node down, empty analysis...): the multimodal envelope could
         # now break with a provider error, so degrade to text.
         lines.append("  (vision unavailable: the auxiliary vision model could not be reached; screenshot "
@@ -697,21 +1119,49 @@ def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEME
     return _text_capture_payload(v, "\n".join(lines), extra)
 
 def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_capture: bool,
-                          fence: Callable[[], None] = lambda: None, session_id: Optional[str] = None) -> Any:
+                          fence: Callable[[], None] = lambda: None, session_id: Optional[str] = None, *,
+                          observation_id: Optional[str] = None, requested_delivery: Optional[str] = None) -> Any:
+    # A failed action is evidence too: an accessibility route that timed out
+    # or took the app down feeds the circuit breaker before anything else.
+    if not res.ok:
+        app = getattr(backend, "_last_app", None)
+        target = getattr(backend, "_last_target", None)
+        pid = target.get("pid") if isinstance(target, dict) else None
+        _note_ax_failure(
+            app if isinstance(app, str) else None,
+            pid if isinstance(pid, int) else None,
+            f"{res.code or ''} {res.message or ''}",
+        )
+    # The profile may demand a post-action capture even when the caller did
+    # not ask: on a canvas app the screenshot is the only postcondition
+    # oracle there is.
+    if not do_capture:
+        try:
+            app = getattr(backend, "_last_app", None)
+            prof = _app_profiles.profile_for(app if isinstance(app, str) else None)
+            do_capture = bool(prof and prof.verify_after_action and res.ok)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("computer_use: verify-after-action policy failed: %s", exc)
     # No follow-up capture after a failed action: a normal-looking screenshot would suggest success.
     if not do_capture or not res.ok:
-        return _text_response(res)
+        return _text_response(res, observation_id=observation_id, requested_delivery=requested_delivery)
     try:
         # Recapture the exact window when known: on Linux several unrelated windows may share an app name, so
         # app-only recapture can switch targets.
         exact = {k: (getattr(backend, "_last_target", None) or {}).get(k) for k in ("pid", "window_id")}
-        cap = backend.capture(mode=_capture_after_mode(), **(exact if None not in exact.values()
-                                                            else {"app": getattr(backend, "_last_app", None)}))
+        mode, capture_note = _capture_mode_for_target(backend, _capture_after_mode())
+        cap = backend.capture(mode=mode, **(exact if None not in exact.values()
+                                            else {"app": getattr(backend, "_last_app", None)}))
     except Exception as e:
         logger.warning("follow-up capture failed: %s", e)
-        return _text_response(res)
+        app = getattr(backend, "_last_app", None)
+        _note_ax_failure(app if isinstance(app, str) else None, None, e)
+        return _text_response(res, observation_id=observation_id, requested_delivery=requested_delivery)
     fence()  # a frame taken after a takeover never reaches the dedup cache nor the model
-    resp, payload = _capture_response(cap, session_id=session_id), _action_payload(res)
+    # The follow-up capture mints a NEW observation, and the action payload keeps the one it acted on — so
+    # the model can see that the id it must quote next has changed.
+    resp = _capture_response(cap, session_id=session_id, backend=backend, capture_note=capture_note)
+    payload = _action_payload(res, observation_id=observation_id, requested_delivery=requested_delivery)
     if isinstance(resp, dict) and resp.get("_multimodal"):
         # Keep the evidence/verdict contract visible alongside the image — it governs whether input may repeat.
         resp["content"][0]["text"] = resp["text_summary"] = json.dumps(payload) + "\n\n" + resp["text_summary"]
@@ -845,24 +1295,59 @@ def _shrink_capture_for_vision(raw: bytes, ext: str, max_dim: int = _MAX_VISION_
         logger.debug("computer_use: vision downscale skipped: %s", exc)
         return raw, None
 
-def _should_route_through_aux_vision() -> bool:
-    """True when ``_capture_response`` should hand the PNG to aux vision. Any failure returns False (fail open) so a
-    broken config never silently drops the screenshot for vision-capable main models. Decided per capture (the
-    config read is the signature-cached ``load_config_readonly``), so ``/model``, a profile switch or an
-    ``image_input_mode`` edit applies to the next screenshot instead of a stale verdict."""
-    stage = "import"
+def _resolve_capture_vision_route(
+    requested: Optional[str] = None,
+) -> tuple[str, str]:
+    """Decide where a captured screenshot goes: the acting model or aux vision.
+
+    Returns ``(route, reason)`` — route is ``"main"`` (multimodal envelope
+    carrying the real screenshot) or ``"auxiliary"`` (aux vision model
+    pre-analyses it and the acting model receives prose).
+
+    ``requested`` is the per-call ``vision_route`` argument (``auto`` |
+    ``main`` | ``auxiliary``); when omitted, ``computer_use.vision_route``
+    decides, defaulting to ``auto``.
+
+    Decided per capture (the config read is the signature-cached
+    ``load_config_readonly``), so ``/model``, a profile switch or an
+    ``image_input_mode`` / ``vision_route`` edit applies to the next
+    screenshot instead of a stale verdict.
+
+    Any failure (config import, runtime override missing) resolves to
+    ``main`` so a broken config can never silently strip the screenshot
+    from a vision-capable model — the failure mode the whole feature
+    exists to prevent.
+    """
+    asked = str(requested or "").strip().lower()
     try:
         from agent.auxiliary_client import _read_main_model, _read_main_provider
         from hermes_cli.config import load_config_readonly
-        from tools.vision_tools import _native_tool_result_images
-        stage = "decision"
-        provider, model = _read_main_provider() or "", _read_main_model() or ""
-        # The shared native-tool-result gate (vision_analyze, browser screenshots, MCP images use it too), so a
-        # screenshot takes the same lane whichever tool produced it; anything it cannot vouch for goes to aux.
-        return not _native_tool_result_images(provider, model, load_config_readonly())
+        from tools.computer_use.vision_routing import resolve_capture_vision_route
     except Exception as exc:  # pragma: no cover - defensive
-        logger.debug("computer_use: aux-vision routing %s failed: %s", stage, exc)
-        return False
+        logger.debug("computer_use: vision-route import failed: %s", exc)
+        return "main", "routing_unavailable"
+    try:
+        provider = _read_main_provider() or ""
+        model = _read_main_model() or ""
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("computer_use: vision-route config read failed: %s", exc)
+        return "main", "routing_unavailable"
+    try:
+        decision = resolve_capture_vision_route(provider, model, load_config_readonly(), asked or None)
+        route, reason = str(decision[0]), str(decision[1])
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("computer_use: vision-route decision failed: %s", exc)
+        return "main", "routing_unavailable"
+    return route, reason
+
+def _should_route_through_aux_vision() -> bool:
+    """True when the default (no per-call override) route is aux vision.
+
+    Kept as the zero-argument boolean seam the capture path has always
+    used; the policy behind it now lives in
+    ``vision_routing.resolve_capture_vision_route``.
+    """
+    return _resolve_capture_vision_route()[0] == "auxiliary"
 
 def _capture_after_mode() -> str:
     """Mode for ``capture_after`` follow-ups. Default ``som`` (screenshot)."""

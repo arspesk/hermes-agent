@@ -32,12 +32,58 @@ _PROPERTIES: dict[str, Any] = {
             "list_apps",
             "list_windows",
             "focus_app",
+            "cursor",
         ],
         "description": (
             "Which action to perform. `capture` is free (no side effects). All other actions "
             "require approval unless auto-approved. Use `set_value` for select/popup elements and "
             "sliders — it selects the matching option directly without opening the native menu (no "
             "focus steal)."
+        ),
+    },
+    # ── observation binding / perception ──────────────────
+    "observation_id": {
+        "type": "string",
+        "description": (
+            "The `observation_id` returned by the capture you are "
+            "acting on. Binds this click/drag/scroll/set_value to "
+            "that exact capture: if a newer capture has superseded "
+            "it, or the target window changed, the action is REFUSED "
+            "and you re-capture — it is never silently re-aimed at "
+            "whatever is on screen now. Always pass it."
+        ),
+    },
+    "coordinate_space": {
+        "type": "string",
+        "enum": ["screenshot_pixels"],
+        "description": (
+            "Optional assertion about the space `coordinate` is "
+            "expressed in. Coordinates are always read off the "
+            "screenshot you were shown (top-left origin); pass this "
+            "to have the mismatch caught instead of clicking the "
+            "wrong place."
+        ),
+    },
+    "vision_route": {
+        "type": "string",
+        "enum": ["auto", "main", "auxiliary"],
+        "description": (
+            "For action='capture'. `auto` (default) returns the real "
+            "screenshot to you whenever your model can receive "
+            "images, falling back to an auxiliary vision model's "
+            "description otherwise. `main` demands the actual "
+            "pixels; `auxiliary` asks for the text description "
+            "instead (cheaper, no spatial detail)."
+        ),
+    },
+    "allow_ax": {
+        "type": "boolean",
+        "description": (
+            "For action='capture'. Override a capability profile or "
+            "an open accessibility circuit breaker that has disabled "
+            "AX traversal for this app (canvas apps like Freeform). "
+            "Only set this when you accept that the AX query may "
+            "hang or destabilise the app."
         ),
     },
     "mode": {
@@ -148,6 +194,20 @@ _PROPERTIES: dict[str, Any] = {
         ),
     },
     "seconds": {"type": "number", "description": "wait: seconds to pause (max 30)."},
+    # ── cursor ─────────────────────────────────────────────
+    "enabled": {
+        "type": "boolean",
+        "description": (
+            "For action='cursor': true shows the on-screen agent "
+            "cursor, false hides it. The overlay marks where your "
+            "actions land WITHOUT moving the user's real pointer — "
+            "turn it on when someone is watching (demo, hand-off, "
+            "debugging a misaimed click) and off again afterwards. "
+            "It costs real CPU while visible (~half a core plus "
+            "roughly triple the window-server load on macOS), so do "
+            "not leave it on for unattended or long-running work."
+        ),
+    },
     "raise_window": {
         "type": "boolean",
         "description": (
@@ -196,7 +256,9 @@ COMPUTER_USE_SCHEMA: dict[str, Any] = {
         "approval). Each result carries a `verdict` with the next step; follow it — never repeat "
         "confirmed input, and re-capture to verify an unverifiable one before retrying. Workflow: "
         "action='capture' (mode='som' gives numbered element overlays), then click by `element` "
-        "index; re-capture after state-changing actions (or pass capture_after=true). Image "
+        "index; re-capture after state-changing actions (or pass capture_after=true). Every capture "
+        "returns an `observation_id` — pass it back on the action you take from that capture; a "
+        "superseded observation is refused rather than re-aimed. Image "
         "captures include a shareable `screenshot_path`; deliver it via the platform's MEDIA "
         "syntax when the user asks to see it — not for captures used only for control."
     ),
