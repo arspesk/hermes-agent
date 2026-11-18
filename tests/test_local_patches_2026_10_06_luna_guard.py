@@ -329,7 +329,70 @@ class TestCliSelectionState:
         assert cli._model_explicitly_selected is False
 
 
-# 3. `hermes -z` one-shot: removed in v0.23 (upstream dropped the one-shot agent); no test.
+# 3. `hermes -z` one-shot. v0.23 runs it through the gateway (a LOCAL launch-policy session):
+#    `hermes -z -m X --provider Y` rides session.create as request_json {model, provider}, and the
+#    turn's route comes from `_resolve_policy_agent_runtime`. That is where the flag is decided.
+# ---------------------------------------------------------------------------
+
+
+class TestOneshot:
+    @staticmethod
+    def _policy(request, model):
+        from gateway.session_policy import LocalSessionPolicy
+
+        return LocalSessionPolicy(
+            source="oneshot", platform="local", cwd="/tmp", model=model, toolsets=(),
+            config_json=json.dumps({"model": {"provider": request.get("provider") or "anthropic"}}),
+            request_json=json.dumps(request), terminal_json="{}",
+        )
+
+    @staticmethod
+    def _route(policy, fallback_entry=None, resolved_model=None):
+        from gateway.run_turn_prepare import _resolve_policy_agent_runtime
+
+        runtime = {
+            "provider": "openai-codex", "api_key": "k", "api_mode": "codex_responses",
+            "base_url": "https://chatgpt.com/backend-api/codex",
+        }
+        with patch("gateway.session_authorities.active_authority", return_value=None), \
+             patch("gateway.session_policy.route_launch_key", return_value=None), \
+             patch("gateway.session_worker_construct.route_runtime",
+                   return_value=(runtime, fallback_entry)):
+            model, kwargs = _resolve_policy_agent_runtime(
+                SimpleNamespace(), policy, record_notice=False)
+        agent = SimpleNamespace(
+            provider=kwargs["provider"], model=model, _fallback_chain=[dict(e) for e in FALLBACK_CHAIN],
+            _fallback_activated=False, _fallback_index=0,
+            model_explicitly_selected=bool(kwargs.get("model_explicitly_selected")),
+        )
+        return _enforce_provider_model_consistency(agent), agent.model
+
+    def test_explicit_model_survives(self):
+        policy = self._policy({"model": "gpt-6-luna", "provider": "openai-codex"}, "gpt-6-luna")
+        assert self._route(policy) == ("explicit-selection", "gpt-6-luna")
+
+    def test_env_model_counts_as_explicit(self, monkeypatch):
+        # The -z launch no longer reads HERMES_INFERENCE_MODEL: nothing in hermes_cli/gateway_chat*,
+        # session.create or the policy resolves it (the only readers left set it for the --tui
+        # backend). The flag therefore stays False and the env var cannot bypass the guard.
+        monkeypatch.setenv("HERMES_INFERENCE_MODEL", "gpt-6-luna")
+        policy = self._policy({"provider": "openai-codex"}, "claude-opus-5-5")
+        assert self._route(policy) == ("corrected", CODEX_CHAIN_MODEL)
+
+    def test_provider_only_is_still_repaired(self):
+        policy = self._policy({"provider": "openai-codex"}, "claude-opus-5-5")
+        assert self._route(policy) == ("corrected", CODEX_CHAIN_MODEL)
+
+    def test_chain_picked_pair_is_not_explicit(self):
+        # Resolution walked the fallback chain: that pair is the chain's, not the user's.
+        policy = self._policy({"model": "gpt-6-luna", "provider": "openai-codex"}, "gpt-6-luna")
+        entry = {"provider": "openai-codex", "model": CODEX_CHAIN_MODEL}
+        verdict, model = self._route(policy, fallback_entry=entry)
+        assert verdict != "explicit-selection"
+        assert model == CODEX_CHAIN_MODEL
+
+
+# ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
 # 4. delegate_task children (real AIAgent construction, real guard).

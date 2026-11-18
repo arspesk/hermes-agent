@@ -68,7 +68,12 @@ def _resolve_policy_agent_runtime(runner, policy, *, fallback=True, record_notic
         if record_notice:
             runner._pre_agent_fallback_notice = notice
         return fallback_entry['model'], _runtime_agent_kwargs(runtime)
-    return model, _runtime_agent_kwargs(runtime)
+    # local patch 2026-10-06 luna guard: a ``-m`` on the launch (``hermes -z -m X``, ``chat -m X``) rides the
+    # creation request and is the caller's choice; the profile's default is not. Only the former may bypass
+    # agent_init's (provider, model) consistency guard. A chain-picked pair (above) never counts.
+    kwargs = _runtime_agent_kwargs(runtime)
+    kwargs["model_explicitly_selected"] = bool(str(json.loads(policy.request_json).get('model') or '').strip())
+    return model, kwargs
 
 
 def _recover_or_remember_model(runner, skey, model):
