@@ -176,13 +176,30 @@ def _custom_provider_model_matches(agent_model: str, entry: dict[str, Any]) -> b
     return (not provider_model and not catalog) or provider_model == agent_model_norm
 
 
-def _custom_provider_extra_body_for_agent(
-    *, provider: str, model: str, base_url: str, custom_providers: list[dict[str, Any]]
+def _custom_provider_entry_for_agent(
+    *, provider: str, model: str, base_url: str, custom_providers: list[dict[str, Any]],
+    has_setting: Callable[[dict[str, Any]], bool],
 ) -> Optional[dict[str, Any]]:
+    """Return the ``custom_providers`` entry serving the active route.
+
+    Matched by provider key, base_url, and model — an entry pinned to a model
+    only matches that model (or its ``models`` catalog); an unpinned entry is
+    the fallback for any model at that endpoint. Only entries for which
+    ``has_setting(entry)`` is true are considered, so a per-setting lookup
+    (``extra_body``, ``reasoning_echo``) skips entries that don't carry it.
+
+    ``provider`` is ``custom`` (runtime resolution of any named custom
+    provider), ``custom:<name>``, or the bare ``<name>`` a fallback entry was
+    written with (``try_activate_fallback`` keeps the entry's literal
+    provider string) — the bare form only matches an entry of that name.
+    """
     provider_norm = (provider or "").strip().lower()
-    if provider_norm != "custom" and not provider_norm.startswith("custom:"):
+    if provider_norm == "custom" or provider_norm.startswith("custom:"):
+        provider_key_filter = provider_norm.partition(":")[2].strip()
+    elif provider_norm:
+        provider_key_filter = _normalize_custom_provider_name(provider_norm)
+    else:
         return None
-    provider_key_filter = provider_norm.partition(":")[2].strip()
     target_url = _normalized_custom_base_url(base_url)
     if not target_url:
         return None
@@ -194,20 +211,60 @@ def _custom_provider_extra_body_for_agent(
         entry_keys = {
             str(entry.get("provider_key", "") or "").strip().lower(),
             str(entry.get("name", "") or "").strip().lower(),
+            _normalize_custom_provider_name(entry.get("name")),
         }
         if provider_key_filter and provider_key_filter not in entry_keys:
             continue
         if _normalized_custom_base_url(entry.get("base_url")) != target_url:
             continue
-        extra_body = entry.get("extra_body")
-        if not isinstance(extra_body, dict) or not extra_body:
+        if not has_setting(entry):
             continue
         if str(entry.get("model", "") or "").strip():
             if _custom_provider_model_matches(model, entry):
-                return dict(extra_body)
+                return entry
         elif fallback is None:
-            fallback = dict(extra_body)
+            fallback = entry
     return fallback
+
+
+def _custom_provider_extra_body_for_agent(
+    *, provider: str, model: str, base_url: str, custom_providers: list[dict[str, Any]]
+) -> Optional[dict[str, Any]]:
+    entry = _custom_provider_entry_for_agent(
+        provider=provider, model=model, base_url=base_url, custom_providers=custom_providers,
+        has_setting=lambda e: isinstance(e.get("extra_body"), dict) and bool(e.get("extra_body")),
+    )
+    return dict(entry["extra_body"]) if entry is not None else None
+
+
+# Default bound for per-provider reasoning replay: only the newest N assistant
+# turns carry their ``reasoning_content`` on the wire. Local thinking models
+# (llama.cpp / Qwen-family templates) run 98K-131K windows, so unbounded replay
+# of every step's thinking would crowd out the transcript.
+DEFAULT_REASONING_ECHO_MAX_TURNS = 10
+
+
+def _custom_provider_reasoning_echo_for_agent(
+    *, provider: str, model: str, base_url: str, custom_providers: list[dict[str, Any]]
+) -> Optional[tuple[bool, Optional[int]]]:
+    """Resolve a ``custom_providers`` entry's ``reasoning_echo`` for a route.
+
+    Returns ``None`` when no matching entry sets ``reasoning_echo`` (the
+    caller keeps its own default), else ``(enabled, max_turns)`` where
+    ``max_turns`` is the replay window (``None`` when disabled).
+    """
+    entry = _custom_provider_entry_for_agent(
+        provider=provider, model=model, base_url=base_url, custom_providers=custom_providers,
+        has_setting=lambda e: isinstance(e.get("reasoning_echo"), bool),
+    )
+    if entry is None:
+        return None
+    if not entry["reasoning_echo"]:
+        return False, None
+    max_turns = entry.get("reasoning_echo_max_turns")
+    if not isinstance(max_turns, int) or isinstance(max_turns, bool) or max_turns <= 0:
+        max_turns = DEFAULT_REASONING_ECHO_MAX_TURNS
+    return True, max_turns
 
 
 def _merge_custom_provider_extra_body(agent, custom_providers: list[dict[str, Any]]) -> None:
@@ -236,6 +293,138 @@ def _normalize_run_budget_seconds(value) -> Optional[float]:
         return None
     return seconds if seconds > 0 else None  # NaN compares False → None
 
+
+def _enforce_provider_model_consistency(
+    agent,
+    session_id: Optional[str] = None,
+    parent_session_id: Optional[str] = None,
+) -> str:
+    """Repair an accidentally cross-wired (provider, model) pair.
+
+    Extracted from ``init_agent`` 2026-09-19 so the regression suite can
+    exercise the real guard instead of a hand-copied mirror that silently
+    drifts. Returns (and records on the agent as
+    ``_provider_model_guard_verdict``) which branch was taken.
+
+    ``session_id`` / ``parent_session_id`` are only used to tag the
+    correction warning so a post-mortem can find the run. The guard runs
+    before ``init_agent`` assigns an auto-generated id, so callers that
+    don't pass one (subagents) are found through their parent session.
+    """
+    # local patch 2026-05-28: (provider, model) consistency guard.
+    #
+    # Observed 2026-05-27 10:04 PDT on this user's gateway after a
+    # restart-and-resume cycle: agent booted with provider=opencode-go
+    # but model=gpt-5.5 (the config default for the openai-codex
+    # primary). The pair is incompatible — opencode-go returns
+    # `HTTP 401: Model gpt-5.5 is not supported`, burning 3 retries
+    # AND rotating credential_pool entries pointlessly before the
+    # runtime fallback re-activates and recovers to kimi-k2.6. Root
+    # cause sits across multiple resolution layers
+    # (gateway/run.py::_resolve_session_agent_runtime, runtime
+    # fallback path, _session_model_overrides) — defending here at the
+    # constructor catches all upstream paths uniformly.
+    #
+    # If agent.provider matches a configured fallback entry, that
+    # entry's `model` is authoritative for this provider. We trust
+    # provider (credential_pool, api_mode, base_url are all keyed by
+    # it — flipping provider would invalidate the live client) and
+    # correct model. Mark fallback activated + advance the chain
+    # index so try_activate_fallback() doesn't re-try this same
+    # entry as the "next" fallback.
+    #
+    # 2026-07-28 refinement: the chain can list the SAME provider more than
+    # once (opencode-go appears twice: qwen3.7-plus and kimi-k3). Matching
+    # only the first entry clobbered legitimately-pinned per-job cron models
+    # — daily-morning-brief/self-watch pin opencode-go/kimi-k3, and every run
+    # was silently rewritten to qwen3.7-plus. Only correct when the current
+    # model matches NO entry for this provider (i.e. the pair really is the
+    # cross-wired kind that produces "Model X is not supported" 401s).
+    #
+    # 2026-09-19 refinement: `fallback_providers` is a fallback CHAIN, not an
+    # allow-list of every model a provider serves. openai-codex legitimately
+    # serves both gpt-5.6-sol and gpt-5.6-luna while the chain lists only
+    # gpt-5.6-luna, so "matches no chain entry" is NOT proof of invalidity —
+    # it also describes a user who deliberately picked a different model on
+    # the same provider via /model or channel_overrides. That case produced 72
+    # warnings in gateway.error.log between 09-09 and 09-18, each one silently
+    # reverting the user's choice AND marking a healthy session as having
+    # burned a fallback step. The guard therefore stands down whenever the
+    # model arrived as a deliberate selection (agent.model_explicitly_selected,
+    # plumbed from gateway/run.py::_resolve_session_agent_runtime). Absent that
+    # signal the accidental-pairing repair is unchanged.
+    #
+    # 2026-10-06 refinement: the 09-19 signal was only plumbed from the
+    # gateway, so every other deliberate selection was still rewritten —
+    # `hermes chat -m gpt-6-luna --provider openai-codex` ran on gpt-6.1-sol,
+    # delegate_task children lost their parent's model (09-26..29), and an
+    # explicit openrouter model was swapped for the chain's (10-01). The flag
+    # is now set by every caller that knows its model was chosen on purpose:
+    # CLI -m / --provider default / /model, `hermes -z`, the TUI launch seed
+    # and session overrides, delegate_task overrides and parent inheritance,
+    # cron per-job / cron.model pins, and API-server request/session models.
+    # Config defaults, restart/resume reconstructions and fallback-chain picks
+    # still arrive unflagged, so the repair below keeps covering them.
+    #
+    # ``agent._provider_model_guard_verdict`` records which branch was taken
+    # ("corrected" / "explicit-selection" / "model-configured-for-provider" /
+    # "no-chain-entry-for-provider" / "expected-model-unusable") so tests and
+    # post-mortems can tell "the guard ran and stood down" apart from "the
+    # guard never ran".
+    _provider_key = (agent.provider or "").strip().lower()
+    _fb_entries_for_provider = [
+        (i, f) for i, f in enumerate(agent._fallback_chain)
+        if str(f.get("provider") or "").strip().lower() == _provider_key
+    ]
+    _current_model = (agent.model or "").strip()
+    _model_is_configured_for_provider = any(
+        str(f.get("model") or "").strip() == _current_model and _current_model
+        for _, f in _fb_entries_for_provider
+    )
+    _model_deliberately_selected = bool(
+        getattr(agent, "model_explicitly_selected", False)
+    )
+    _fb_for_provider_idx = (
+        None
+        if (
+            _model_is_configured_for_provider
+            or _model_deliberately_selected
+            or not _fb_entries_for_provider
+        )
+        else _fb_entries_for_provider[0][0]
+    )
+    if _fb_for_provider_idx is None:
+        if _model_is_configured_for_provider:
+            agent._provider_model_guard_verdict = "model-configured-for-provider"
+        elif not _fb_entries_for_provider:
+            agent._provider_model_guard_verdict = "no-chain-entry-for-provider"
+        else:
+            agent._provider_model_guard_verdict = "explicit-selection"
+    else:
+        _fb_for_provider = agent._fallback_chain[_fb_for_provider_idx]
+        _expected_model = str(_fb_for_provider.get("model") or "").strip()
+        if not (_expected_model and _expected_model != (agent.model or "").strip()):
+            agent._provider_model_guard_verdict = "expected-model-unusable"
+        else:
+            agent._provider_model_guard_verdict = "corrected"
+            logger.warning(
+                "Agent init (provider, model) mismatch: provider=%s carries "
+                "model=%s but fallback_providers says provider=%s expects "
+                "model=%s. Correcting model to match provider to avoid "
+                "request-validity 401s (session=%s parent_session=%s "
+                "platform=%s). If this fires outside of gateway-restart "
+                "resume, the caller built the agent from a non-deliberate "
+                "model; a deliberate one must pass "
+                "model_explicitly_selected=True.",
+                agent.provider, agent.model, agent.provider, _expected_model,
+                session_id or getattr(agent, "session_id", None) or "-",
+                parent_session_id or "-",
+                getattr(agent, "platform", None) or "-",
+            )
+            agent.model = _expected_model
+            agent._fallback_activated = True
+            agent._fallback_index = _fb_for_provider_idx + 1
+    return agent._provider_model_guard_verdict
 
 
 def _parse_config_int(raw: Any, default: int) -> int:
@@ -2091,6 +2280,7 @@ def init_agent(
     requested_provider: str | None = None, capabilities: Optional[dict[str, bool]] = None, cwd: Optional[str] = None,
     side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
+    model_explicitly_selected: bool = False,
 ):
     from agent.safe_worker_policy import safe_worker_enabled
 
@@ -2106,6 +2296,16 @@ def init_agent(
         setattr(agent, _name, _params[_name])
     for _name in _GATEWAY_IDENTITY_PARAMS:
         setattr(agent, f"_{_name}", _params[_name])
+    # local patch 2026-09-19: does ``model`` reflect a deliberate choice?
+    # True when it came from a deliberate per-session/per-channel selection
+    # (gateway ``/model`` override, ``channel_overrides.model``, CLI ``-m``, a
+    # delegation or cron pin, ...) rather than from config defaults, a fallback
+    # chain pick or a restart-resume reconstruction (widened 2026-10-06).
+    # Consumed by the (provider, model) consistency guard below, which must not
+    # second-guess a model chosen on purpose; see the comment block in
+    # _enforce_provider_model_consistency. Falsy for every caller that doesn't
+    # plumb it, which keeps the accidental-pairing repair.
+    agent.model_explicitly_selected = bool(model_explicitly_selected)
     agent.session_cwd = cwd or None
     # Shared iteration budget: parent creates, children inherit.
     agent.iteration_budget = iteration_budget or IterationBudget(max_iterations)
@@ -2150,8 +2350,11 @@ def init_agent(
     # Early config readers must reach the file handlers on first initialization.
     _setup_logging(agent)
 
-    # reasoning_content echo opt-in; switch_model / fallback / restore keep it in sync.
+    # reasoning_content echo opt-in; refined for the active route (custom_providers
+    # ``reasoning_echo``) once custom providers are resolved below.
+    # switch_model / fallback / restore keep it in sync.
     agent._reasoning_echo_flag = agent._read_reasoning_echo_from_config()
+    agent._reasoning_echo_max_turns = None
     agent.request_overrides = dict(request_overrides or {})
     agent.prefill_messages = prefill_messages or []  # Prefilled conversation turns
     agent._force_ascii_payload = False
@@ -2167,6 +2370,12 @@ def init_agent(
     _set_defaults(agent, _STREAM_STATE)
     _build_client(agent, api_key, base_url, fallback_model)
     _init_fallback_chain(agent, fallback_model)
+    # local patch 2026-05-28 (extracted to a helper 2026-09-19):
+    # (provider, model) consistency guard. See
+    # _enforce_provider_model_consistency above for the full rationale.
+    _enforce_provider_model_consistency(
+        agent, session_id=session_id, parent_session_id=parent_session_id
+    )
     _load_tools(agent, enabled_toolsets, disabled_toolsets)
     _init_session_state(
         agent, session_id, session_db, parent_session_id, reasoning_config, max_tokens,
@@ -2204,6 +2413,13 @@ def init_agent(
     _init_usage_state(agent)
     _clamp_compressor_to_ollama_num_ctx(agent)
     _emit_compression_summary(agent, cs)
+    # Resolve reasoning_echo for the route this agent was built for — a
+    # matching custom_providers entry wins over ``model.reasoning_echo`` — so
+    # gateway per-channel/thread override rebuilds get their provider's
+    # setting, and mirror it onto the compressor created above. Runs before
+    # the snapshot so the primary runtime records the resolved flag + window.
+    from agent.agent_runtime_helpers import apply_route_reasoning_echo
+    apply_route_reasoning_echo(agent, default=agent._reasoning_echo_flag)
     _snapshot_primary_runtime(agent)
 
 

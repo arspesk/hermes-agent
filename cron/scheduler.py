@@ -1603,6 +1603,8 @@ class _CronJobConfig:
     model: str
     model_cfg: Any
     cron_default_provider: str
+    # clawbro-local luna-guard 2026-10-06: True for a per-job pin / cron.model fleet default.
+    model_explicitly_selected: bool = False
 
 
 def _load_cron_job_config(job: dict, job_id: str, job_name: str) -> _CronJobConfig:
@@ -1611,6 +1613,7 @@ def _load_cron_job_config(job: dict, job_id: str, job_name: str) -> _CronJobConf
     every tick (no cache) so ``hermes cron edit --model`` and ``hermes model`` both apply next tick."""
     from hermes_cli.anon_auth import trial_model
     model = job.get("model") or cron_env_setting("HERMES_MODEL") or ""
+    _cron_default_model = ""
     _cron_default_provider = ""
     _cfg: dict = {}
     _model_cfg: Any = {}
@@ -1639,6 +1642,17 @@ def _load_cron_job_config(job: dict, job_id: str, job_name: str) -> _CronJobConf
     except Exception as e:  # ConfigBackendUnavailable is not one: run_job fails this fire, never defaults
         logger.warning("Job '%s': failed to load config.yaml, using defaults: %s", job_id, e)
     model = (model if isinstance(model, str) else "").strip() or trial_model()
+
+    # A per-job model pin or the cron.model fleet default is a deliberate
+    # choice; agent_init's (provider, model) guard must not swap it for
+    # the fallback chain's model for this provider (it did, every run,
+    # before 2026-10-06). HERMES_MODEL / the global chat model stay
+    # unflagged. Cleared in _resolve_cron_agent_setup if the fallback walk
+    # replaces the model.
+    model_explicitly_selected = bool(
+        job.get("model") or (_cron_default_model and model == _cron_default_model)
+    )
+
     # Fail fast: an empty model otherwise reaches the provider as an opaque 400 (#23979).
     if not model:
         raise RuntimeError(
@@ -1656,7 +1670,7 @@ def _load_cron_job_config(job: dict, job_id: str, job_name: str) -> _CronJobConf
         _net_cfg = _cfg.get("network", {})
         if isinstance(_net_cfg, dict) and _net_cfg.get("force_ipv4"):
             apply_ipv4_preference(force=True)
-    return _CronJobConfig(_cfg, model, _model_cfg, _cron_default_provider)
+    return _CronJobConfig(_cfg, model, _model_cfg, _cron_default_provider, model_explicitly_selected)
 
 
 def _load_prefill_messages(cfg: dict, job_id: str) -> Optional[list]:
@@ -2432,6 +2446,7 @@ class _CronAgentSetup:
     fallback_model: Any = None
     credential_pool: Any = None
     fallback_notice: Optional[str] = None
+    model_explicitly_selected: bool = False  # clawbro-local luna-guard (see _load_cron_job_config)
 
 
 def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _CronAgentSetup:
@@ -2457,6 +2472,11 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
         return setup
 
     setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc)
+    # clawbro-local luna-guard: _resolve_job_runtime sets ``_fallback_notice`` only on the
+    # fallback-walk branch, and a fallback-resolved model is not the deliberate pin any more.
+    setup.model_explicitly_selected = (
+        jc.model_explicitly_selected and "_fallback_notice" not in setup.runtime
+    )
     setup.fallback_notice = setup.runtime.pop("_fallback_notice", None)
     setup.reasoning_config = _resolve_job_reasoning_config(
         job, _cfg if isinstance(_cfg, dict) else {}, str(setup.model)
@@ -2481,6 +2501,7 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
     pr = _cfg.get("provider_routing") or {}
     return AIAgent(
         model=setup.model,
+        model_explicitly_selected=setup.model_explicitly_selected,
         api_key=runtime.get("api_key"),
         base_url=runtime.get("base_url"),
         provider=runtime.get("provider"),

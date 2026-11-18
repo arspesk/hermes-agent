@@ -204,6 +204,10 @@ class GatewayAgentCacheMixin:
         if not override:
             return model, runtime_kwargs
         model = override.get("model", model)
+        # local patch 2026-09-19: mark a /model-selected model as deliberate so
+        # agent_init's (provider, model) consistency guard leaves it alone.
+        if override.get("model"):
+            runtime_kwargs["model_explicitly_selected"] = True
         for key in _OVERRIDE_APPLY_KEYS:
             val = override.get(key)
             if val is not None:

@@ -2125,8 +2125,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # Model-string precedence (override > session-persisted > global) is owned by
         # hermes_cli.model_switch.resolve_effective_model.
         from hermes_cli.model_switch import resolve_effective_model
+        # Every branch below except "global defaults" is a deliberate
+        # selection (session /model, session-persisted model, route alias or
+        # per-request model). agent_init's (provider, model) consistency guard
+        # must not swap those for the fallback chain's model for the provider.
+        # Carried to AIAgent in ``runtime_kwargs`` (clawbro-local luna-guard).
+        model_explicitly_selected = False
         if session_override:
             model = resolve_effective_model(session_override, None, model)
+            model_explicitly_selected = bool(session_override.get("model"))
             self._apply_provider_runtime(
                 runtime_kwargs,
                 _clean_request_string(session_override.get("provider")) or current_provider,
@@ -2142,6 +2149,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             self._apply_provider_runtime(
                 runtime_kwargs, current_provider, target_model=session_row_model)
             model = resolve_effective_model(None, session_row_model, model)
+            model_explicitly_selected = True
             if request_model or request_provider:
                 logger.debug(
                     "api_server request selection skipped: session-persisted model wins for %s",
@@ -2150,6 +2158,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             # The request's ``model`` selected the route, so its value is the ALIAS — never a
             # model name; a route with no ``model`` key keeps the global default.
             effective_model = (route_model or model) if route is not None else (request_model or model)
+            model_explicitly_selected = bool(
+                route_model if route is not None else request_model
+            )
             effective_provider = request_provider or route_provider or current_provider
             applied = False
             if effective_provider and (bool(request_provider or route_provider) or effective_model != model):
@@ -2171,6 +2182,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     "api_server request selection applied: model=%s provider=%s route_provider=%s request_provider=%s",
                     model, runtime_kwargs.get("provider"), route_provider or "", request_provider or "")
         model = self._recover_or_record_model(model, runtime_kwargs, gateway_session_key)
+        runtime_kwargs["model_explicitly_selected"] = model_explicitly_selected
         return model, session_override, request_model, request_provider
 
     def _create_agent(

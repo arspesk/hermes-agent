@@ -101,7 +101,9 @@ def opencode_session_headers(
     the header, #105841)."""
     if not is_opencode_target(provider, base_url):
         return {}
-    key = resolve_affinity_key(session_id)
+    # clawbro-local: a whitespace-only scope is "present but empty" -- it passes a bare
+    # truthiness check and reaches the wire as a blank header, which the gate rejects too.
+    key = str(resolve_affinity_key(session_id) or "").strip()
     if not key:
         # Stateless one-shot requests (commit messages, summaries, standalone prompts outside
         # a session) lack an ambient conversation or session id. OpenCode Go strictly requires

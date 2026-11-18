@@ -119,6 +119,9 @@ def _row_follows_profile(row: dict | None) -> bool:
     return bool(model_config.get("follow_profile_config") or str(row.get("title") or "").strip() == "Bot Chat")
 
 
+_RESTORED_MODEL_OVERRIDE_KEY = "restored_from_session"
+
+
 def _stored_session_runtime_overrides(row: dict | None) -> dict:
     """Runtime fields persisted with a stored session (model column, ``billing_provider``, JSON ``model_config``):
     resume restores the model/provider/reasoning THAT chat used, not the global pick. Plugin-owned Bot-Mode
@@ -171,7 +174,11 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
         # Same dict-shaped override live /model switches use, so a DB-restored session keeps custom endpoint
         # metadata across resume and rebuilds (/new). Raw api_key is never persisted/restored.
         overrides["model_override"] = {
-            "model": model, "provider": provider or None, "base_url": base_url or None, "api_mode": api_mode or None}
+            "model": model, "provider": provider or None, "base_url": base_url or None, "api_mode": api_mode or None,
+            # clawbro-local (luna-guard): marks a reconstruction (not a fresh pick) for
+            # _make_agent's model_explicitly_selected. Never persisted: the row writers
+            # copy only the keys above.
+            _RESTORED_MODEL_OVERRIDE_KEY: True}
     if provider:
         overrides["provider_override"] = provider
     if isinstance(reasoning_config, dict):
@@ -654,13 +661,25 @@ def _make_agent(
     system_prompt = _startup_system_prompt(cfg, session_id or key)
     model, runtime = _resolve_agent_model_runtime(model_override, provider_override)
     fallback_notice = runtime.pop("_fallback_notice", None)
+    # clawbro-local (luna-guard): model_explicitly_selected tells agent_init's (provider, model)
+    # guard whether the model was chosen on purpose: an in-session /model switch or a session.create
+    # composer pick (dict override), a scalar override, or the `hermes --tui -m` launch seed. A
+    # DB-restored override (resume) is a reconstruction (the guard's original target), and an
+    # auth-fallback pick (fallback_notice set) comes from the chain, so both stay unflagged.
+    if isinstance(model_override, dict) and model_override.get("model"):
+        model_explicitly_selected = not model_override.get(_RESTORED_MODEL_OVERRIDE_KEY)
+    else:
+        model_explicitly_selected = bool(isinstance(model_override, str) and model_override) or bool(_env_model_seed())
+    if fallback_notice:
+        model_explicitly_selected = False
     _pr = _load_provider_routing()
     platform = _resolve_agent_platform(platform_override)
     ignore_rules = is_truthy_value(os.environ.get("HERMES_IGNORE_RULES"))
     with _sessions_lock:
         session = _sessions.get(sid)
     agent = AIAgent(
-        model=model, max_iterations=_cfg_max_turns(cfg), provider=runtime.get("provider"),
+        model=model, model_explicitly_selected=model_explicitly_selected,
+        max_iterations=_cfg_max_turns(cfg), provider=runtime.get("provider"),
         requested_provider=runtime.get("requested_provider"),
         base_url=runtime.get("base_url"), api_key=runtime.get("api_key"), api_mode=runtime.get("api_mode"),
         acp_command=runtime.get("command"), acp_args=runtime.get("args"),

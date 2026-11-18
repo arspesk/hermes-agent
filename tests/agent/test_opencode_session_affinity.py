@@ -161,3 +161,22 @@ def test_stateless_oneshot_still_sends_an_opencode_session_header(out_of_turn):
 
     assert opencode_session_headers("opencode-go", None, session_id=None).get("x-opencode-session")
     assert opencode_session_headers("openrouter", "https://openrouter.ai/api/v1", session_id=None) == {}
+
+
+@pytest.mark.parametrize("scope_kind, blank", [("affinity", "   "), ("conversation", "\t\n"), ("session_id", " ")])
+def test_whitespace_only_scope_gets_an_ephemeral_key_not_a_blank_header(out_of_turn, scope_kind, blank):
+    """clawbro-local (carried from d31d12db48): a whitespace-only scope passed the bare ``if not key``
+    check and reached the wire as a blank ``x-opencode-session``, which the relay rejects like a missing
+    header. It must take the ephemeral fallback instead."""
+    from agent import portal_tags
+    from agent.opencode_affinity import opencode_session_headers
+
+    session_id = None
+    if scope_kind == "affinity":
+        portal_tags.set_affinity_scope(blank)
+    elif scope_kind == "conversation":
+        portal_tags.set_conversation_context(blank)
+    else:
+        session_id = blank
+
+    assert opencode_session_headers("opencode-go", None, session_id)["x-opencode-session"].startswith("oneshot-")

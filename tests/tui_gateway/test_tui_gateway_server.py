@@ -3971,6 +3971,9 @@ def test_session_resume_passes_stored_runtime_to_agent(monkeypatch):
         "provider": "openai-codex",
         "base_url": "https://custom.example/v1",
         "api_mode": "chat_completions",
+        # A DB-restored pair is a reconstruction, not a fresh pick: it must
+        # reach _make_agent marked so the (provider, model) guard still runs.
+        server._RESTORED_MODEL_OVERRIDE_KEY: True,
     }
     assert captured["provider_override"] == "openai-codex"
     assert captured["reasoning_config_override"] == {"enabled": True, "effort": "high"}

@@ -52,6 +52,9 @@ def _make_agent_with_fallback(fb_chain):
             base_url="https://open.bigmodel.cn/api/coding/paas/v4",
             provider="zai",
             model="glm-5.1",
+            # clawbro-local: this regression deliberately selects a primary
+            # outside its fallback chain; do not exercise resume-pin repair.
+            model_explicitly_selected=True,
             quiet_mode=True,
             skip_context_files=True,
             skip_memory=True,

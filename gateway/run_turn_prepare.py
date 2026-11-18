@@ -176,14 +176,73 @@ def _resolve_channel_runtime(runner, source, model, runtime_kwargs) -> tuple[str
             parent_id=str(source.parent_chat_id) if getattr(source, "parent_chat_id", None) else None,
         )
         if ch:
+            # local patch 2026-10-08 (clawbro-local): remember what the
+            # global chain resolved, so the branch below can restore it when
+            # a pinned provider turns out to be unusable. Without this, a
+            # dead pin would keep its model (claude-opus-5-5) while the
+            # runtime underneath it came from another provider
+            # (openai-codex/gpt-6.1-sol) — a (provider, model) mismatch that
+            # is its own bug.
+            _pre_pin_model = model
             if ch.model:
                 model = ch.model
             if ch.provider:
-                runtime_kwargs = _resolve_runtime_agent_kwargs_for_provider(ch.provider, target_model=model or None)
-                ch_runtime_model = runtime_kwargs.pop("model", None)
-                # Adopt the provider's bundled model only when the override named none.
-                if ch_runtime_model and not ch.model:
-                    model = ch_runtime_model
+                # local patch 2026-10-08 (clawbro-local): a channel override
+                # that pins a provider whose credential is unusable must
+                # DEGRADE, not abort the turn.
+                #
+                # Observed live 2026-10-08 23:17:41 in #dev (channel
+                # 1533726773903360020, override provider=anthropic,
+                # model=claude-opus-5-5): _resolve_runtime_agent_kwargs()
+                # above had ALREADY resolved a healthy runtime
+                # ("Fallback provider resolved: openai-codex
+                # model=gpt-6.1-sol"), then this branch raised
+                # ("Anthropic credential unusable: rate-limited (HTTP 429)
+                # — in cooldown until Sat 2026-10-10 18:59 PDT"). The
+                # exception was caught by run_agent's resolver guard
+                # which returns
+                # "⚠️ Provider authentication failed: {exc}" with
+                # api_calls=0 — so the user got an alarming auth failure
+                # and the healthy runtime was discarded one line after it
+                # was found. Verified from the Discord API payload: the
+                # 114-char message was POSTed and returned 200.
+                #
+                # Same failure class as clawbro-local Patch #22
+                # (2026-09-30, agent/auxiliary_client.py): a dead head hop
+                # must not discard healthy siblings. A pinned provider that
+                # cannot produce a runtime is logged and SKIPPED, keeping
+                # the runtime already resolved from the global chain. The
+                # pin still wins whenever its credential is usable, so the
+                # channel's intent is preserved.
+                try:
+                    _ch_runtime_kwargs = _resolve_runtime_agent_kwargs_for_provider(
+                        ch.provider, target_model=model or None
+                    )
+                except Exception as _ch_provider_exc:
+                    logger.warning(
+                        "Channel override provider %r is unusable (%s) — keeping "
+                        "the otherwise-resolved runtime for channel=%s instead of "
+                        "failing the turn",
+                        ch.provider,
+                        _ch_provider_exc,
+                        str(source.chat_id) if source.chat_id else "",
+                    )
+                    _ch_runtime_kwargs = None
+                    # Pin failed: drop the pinned model with it, so the kept
+                    # runtime and the model agree (no provider/model mismatch).
+                    model = _pre_pin_model or model
+                if _ch_runtime_kwargs is not None:
+                    runtime_kwargs = _ch_runtime_kwargs
+                    ch_runtime_model = runtime_kwargs.pop("model", None)
+                    # Adopt the provider's bundled model only when the override named none.
+                    if ch_runtime_model and not ch.model:
+                        model = ch_runtime_model
+            # local patch 2026-09-19: a channel_overrides entry naming a
+            # model is as deliberate as a /model command. Set the flag
+            # AFTER the ch.provider branch — that branch replaces
+            # runtime_kwargs wholesale and would drop an earlier write.
+            if ch.model:
+                runtime_kwargs["model_explicitly_selected"] = True
     return model, runtime_kwargs
 
 
@@ -225,6 +284,12 @@ class GatewayTurnPrepareMixin:
         if override:
             override_model = override.get("model", model)
             override_runtime = _session_override_snapshot(override)
+            # local patch 2026-09-19: a /model session override that names
+            # a model is a deliberate user choice. Carry that fact to the
+            # agent constructor so agent_init's (provider, model)
+            # consistency guard does not "repair" it back to whatever
+            # fallback_providers lists for this provider.
+            override_runtime["model_explicitly_selected"] = bool(override.get("model"))
             if override_runtime.get("api_key") and not managed_oauth:
                 if override_runtime.get("credential_pool") is None:
                     override_runtime["credential_pool"] = _credential_pool_for_provider(override.get("provider"))
@@ -324,6 +389,13 @@ class GatewayTurnPrepareMixin:
         }
         runtime["args"] = list(runtime["args"] or [])
         runtime["capabilities"] = dict(runtime["capabilities"] or {})
+        # local patch 2026-09-19: this whitelist is the only thing that
+        # reaches AIAgent(**turn_route["runtime"]) on the gateway turn
+        # path — omitting the flag here would silently strip the
+        # deliberate-selection signal before agent_init ever sees it.
+        runtime["model_explicitly_selected"] = bool(
+            runtime_kwargs.get("model_explicitly_selected")
+        )
         base_request_overrides = dict(runtime_kwargs.get("request_overrides") or {})
         route = {
             "model": model,

@@ -282,6 +282,18 @@ def _build_child_agent(
                 f"provider '{rt['provider']}' or a different endpoint (the parent switched since), so its "
                 "conversation cannot continue on the same backend. Spawn a new task instead."
             )
+        # clawbro-local (luna-guard 2026-10-06): both shapes are deliberate, so agent_init's
+        # (provider, model) guard must not swap the child onto the fallback chain's model for this
+        # provider:
+        #   - ``model`` is a delegation.model / credentials_cfg pin (config is
+        #     still an explicit choice; the model-facing schema can't set it);
+        #   - with no model AND no provider override the child adopts the
+        #     parent's LIVE (provider, model) pair, which already passed the
+        #     guard or was switched in place by /model.
+        # The one accidental shape — delegation.provider without a model, i.e. the parent's model
+        # on another provider — stays unflagged (a pinned provider never borrows the parent's
+        # chain; see _resolve_child_fallback_chain).
+        child_model_explicitly_selected = bool(model) or not override_provider
         if override_service_tier:
             rt["service_tier"] = override_service_tier
         if override_request_overrides is not None:
@@ -301,7 +313,8 @@ def _build_child_agent(
         with delegated_child_context():
             try:
                 child = AIAgent(
-                    **rt, max_iterations=max_iterations, prefill_messages=getattr(parent_agent, "prefill_messages", None),
+                    **rt, model_explicitly_selected=child_model_explicitly_selected,
+                    max_iterations=max_iterations, prefill_messages=getattr(parent_agent, "prefill_messages", None),
                     enabled_toolsets=child_toolsets, disabled_toolsets=child_disabled_toolsets, quiet_mode=True,
                     ephemeral_system_prompt=child_prompt, log_prefix=f"[subagent-{task_index}]", platform="subagent",
                     side_agent=True,

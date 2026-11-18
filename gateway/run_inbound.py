@@ -1564,9 +1564,27 @@ class GatewayInboundMixin(
             logger.debug("vision enrichment: session runtime resolution failed", exc_info=True)
 
         from agent.auxiliary_client import scoped_runtime_main
+        from agent.portal_tags import (
+            set_affinity_scope,
+            reset_affinity_scope,
+        )
 
-        with scoped_runtime_main(vision_runtime):
-            return await self._enrich_message_with_vision(message_text, image_paths)
+        # Pre-turn vision enrichment runs before turn_context
+        # publishes the conversation/affinity scope for this turn,
+        # so OpenCode's session-affinity header (opencode_affinity.
+        # opencode_session_headers) would otherwise see no scope at
+        # all and omit x-opencode-session, causing a 400
+        # MissingSessionID on OpenCode Go (see #self-watch
+        # 2026-09-09). Publish the resolved session key explicitly
+        # for the duration of this call so it flows through the
+        # same affinity-scope path the in-turn vision_analyze tool
+        # call already uses successfully.
+        _affinity_token = set_affinity_scope(session_key or None)
+        try:
+            with scoped_runtime_main(vision_runtime):
+                return await self._enrich_message_with_vision(message_text, image_paths)
+        finally:
+            reset_affinity_scope(_affinity_token)
 
     async def _echo_stt_transcripts(
         self, adapter, source: SessionSource, transcripts: list[str], *, metadata=None, log_context: str = "Transcript"

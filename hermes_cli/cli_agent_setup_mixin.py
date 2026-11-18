@@ -400,6 +400,8 @@ class CLIAgentSetupMixin:
                     platform="cli")
                 self.requested_provider = _fb_provider
                 self.model = _fb_model
+                # The chain picked this pair, not the user.
+                self._model_explicitly_selected = False
                 # reasoning_config follows the swap in _ensure_runtime_credentials (the only caller).
                 return runtime
             except Exception:
@@ -687,7 +689,16 @@ class CLIAgentSetupMixin:
                 else self._clarify_callback)
             connection_callback = None if single_query_mode else self._connection_callback
             self.agent = AIAgent(
-                model=effective_model, api_key=runtime.get("api_key"),
+                model=effective_model,
+                # -m / --provider default / /model: keep agent_init's
+                # (provider, model) guard from swapping a chosen model for
+                # the fallback chain's entry for this provider. The turn
+                # route always carries self.model, so the flag describes
+                # effective_model too.
+                model_explicitly_selected=bool(
+                    getattr(self, "_model_explicitly_selected", False)
+                ),
+                api_key=runtime.get("api_key"),
                 base_url=runtime.get("base_url"), provider=runtime.get("provider"),
                 requested_provider=runtime.get("requested_provider"),
                 api_mode=runtime.get("api_mode"), acp_command=runtime.get("command"),

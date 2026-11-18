@@ -211,6 +211,14 @@ class CLIInitMixin:
         )
         # resume must not clobber an explicit -m with the session's stored model.
         self._explicit_model_override = bool(model)
+        # Does self.model reflect a deliberate choice (-m, an explicit
+        # --provider's own default model, /model)? Forwarded to AIAgent as
+        # model_explicitly_selected so agent_init's (provider, model)
+        # consistency guard doesn't swap it for the fallback chain's model
+        # for that provider. Unlike _explicit_model_override (which only
+        # tracks -m for resume), /model sets it too; /new and a resume that
+        # restores the stored model clear it.
+        self._model_explicitly_selected = bool(model)
         self.model = model or _config_model or ""
         _cfg_provider = _model_config.get("provider") or os.getenv("HERMES_INFERENCE_PROVIDER")
         _startup_provider_override = _startup_base_url_override = _startup_api_key_override = ""
@@ -276,6 +284,7 @@ class CLIInitMixin:
             if _provider_default:
                 self.model = _provider_default
                 self._model_is_default = False
+                self._model_explicitly_selected = True
         self._provider_source: Optional[str] = None
         self.provider = self.requested_provider
         self.api_mode = "chat_completions"

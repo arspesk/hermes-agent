@@ -425,7 +425,11 @@ def _background_agent_kwargs(agent, task_id: str) -> dict:
         # The side agent persists into the PARENT's store: a named-profile chat's ``bg_*`` rows
         # belong to that profile's state.db, not the launch handle.
         "platform": "tui", "session_db": getattr(agent, "_session_db", None) or _get_db(), "fallback_model": fallback,
-        "side_agent": True}
+        "side_agent": True,
+        # clawbro-local (luna-guard): the task runs on the parent agent's LIVE (provider, model) pair,
+        # which already passed agent_init's consistency guard (or was switched in place by /model):
+        # don't let the guard re-pick it.
+        "model_explicitly_selected": bool(g("model") and g("provider"))}
 
 
 def _ephemeral_preview_agent_kwargs(agent, task_id: str) -> dict:

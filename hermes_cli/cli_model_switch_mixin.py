@@ -28,7 +28,10 @@ logger = logging.getLogger(__name__)
 # new model's effort behind with the old route.
 _RUNTIME_FIELDS = (
     "model", "provider", "requested_provider", "_explicit_api_key", "_explicit_base_url",
-    "api_key", "base_url", "api_mode", "reasoning_config")
+    "api_key", "base_url", "api_mode", "reasoning_config",
+    # clawbro-local (luna guard): the deliberate-selection flag travels with the model it
+    # describes — a one-turn restore or a rolled-back failed switch puts it back too.
+    "_model_explicitly_selected")
 
 
 def _runtime_fields(cli) -> dict:
@@ -582,6 +585,9 @@ class CLIModelSwitchMixin:
         from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
         managed = str(stored_provider or "").strip().lower() in LLAMACPP_ALIASES
         self.model = stored_model
+        # A restored (provider, model) pair is a reconstruction, not a fresh
+        # choice — leave it to the consistency guard like any resume.
+        self._model_explicitly_selected = False
         if stored_provider:
             self.provider = stored_provider
             self.requested_provider = stored_provider
@@ -830,6 +836,7 @@ class CLIModelSwitchMixin:
             return False
         _cli_snapshot = _runtime_fields(self)
         self.model = result.new_model
+        self._model_explicitly_selected = True
         self.provider = result.target_provider
         self.requested_provider = result.target_provider
         # Always overwrite explicit overrides so stale credentials from the previous provider

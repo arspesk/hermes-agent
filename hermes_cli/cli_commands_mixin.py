@@ -1366,7 +1366,13 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin):
                 set_secret_capture_callback(self._secret_capture_callback)
             try:
                 bg_agent = AIAgent(
-                    model=turn_route["model"], acp_command=runtime.get("command"),
+                    model=turn_route["model"],
+                    # Same selection as the foreground agent (turn_route
+                    # carries self.model), so the same guard verdict.
+                    model_explicitly_selected=bool(
+                        getattr(self, "_model_explicitly_selected", False)
+                    ),
+                    acp_command=runtime.get("command"),
                     acp_args=runtime.get("args"), max_iterations=self.max_turns,
                     **{k: runtime.get(k) for k in ("api_key", "base_url", "provider", "api_mode",
                                                    "max_tokens")}, enabled_toolsets=self.enabled_toolsets,

@@ -32,6 +32,13 @@ def _flat_model_name(model: str | None) -> str:
 _THINKING_CAPABLE_IDS: frozenset[str] = frozenset({"deepseek-reasoner", "deepseek-flash"})
 
 
+def _is_kimi_k2_model(model: str | None) -> bool:
+    # Covers kimi-k2* and kimi-k3* (2026-07-28: k3 tolerates BOTH knobs, but the
+    # send-one-of shape below is accepted too — verified live — so keep the same
+    # handling for the whole kimi-k family rather than dropping to server defaults.
+    return _flat_model_name(model).startswith("kimi-k")
+
+
 def _is_deepseek_thinking_model(model: str | None) -> bool:
     m = _flat_model_name(model)
     return (m.startswith("deepseek-v") and not m.startswith("deepseek-v3")) or m in _THINKING_CAPABLE_IDS
@@ -109,8 +116,21 @@ class OpenCodeGoProfile(ProviderProfile):
                 return {}, {}
             clamped = re_.clamp_effort(effort, re_.GLM52_EFFORTS, re_.GLM52_OVERRIDES)
             return {}, {"reasoning_effort": clamped if clamped in re_.GLM52_EFFORTS else "high"}
-        if _flat_model_name(model).startswith("kimi-k2"):
+        if _is_kimi_k2_model(model):
+            # Kimi K2 on OpenCode Go: the upstream (Moonshot) endpoint rejects
+            # requests that carry BOTH extra_body.thinking AND top-level
+            # reasoning_effort — HTTP 400 "cannot specify both 'thinking' and
+            # 'reasoning_effort'" (provider contract tightened 2026-05-28; was
+            # accepted before). Send exactly ONE knob: prefer reasoning_effort
+            # when an effort is configured (keeps low|medium|high granularity),
+            # fall back to the bare thinking toggle for the no-effort and
+            # disabled cases (reasoning_effort cannot express "off"). Verified
+            # against the live endpoint by scripts/repro_kimi_reasoning_conflict.py.
+            # Local patch — see CLAUDE.md. (v0.22.0: upstream's
+            # re_.thinking_toggle_extras implements exactly this send-one-of shape;
+            # the local part left is the kimi-k3 coverage of _is_kimi_k2_model.)
             if not isinstance(reasoning_config, dict):
+                # No config → leave server defaults alone.
                 return {}, {}
             return re_.thinking_toggle_extras(reasoning_config, re_.KIMI_K2_EFFORTS)
         if _is_deepseek_thinking_model(model):

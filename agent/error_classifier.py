@@ -1473,12 +1473,43 @@ def _classify_image_tool_422(c: _Ctx) -> Verdict:
     return _first_match(c.msg, _IMAGE_TOOL_RULES) or _V_FORMAT_ERROR
 
 
+def _status_401(c: _Ctx) -> Verdict:
+    # local patch 2026-05-28: request-validity 401 carve-out.
+    #
+    # Some providers (opencode-go observed 2026-05-27) return HTTP
+    # 401 with body `Model X is not supported` to signal an invalid
+    # *request* — not an auth failure. The default 401 path below
+    # routes via FailoverReason.auth, which in agent_runtime_helpers
+    # rotates credential_pool entries and marks keys exhausted for
+    # 5 minutes. That's wrong: the key is fine, the request was
+    # wrong, and rotating leaves the pool empty until the TTL
+    # clears. Detect the model-validity shape and route as
+    # model_not_found so the pool rotation block is skipped
+    # entirely (effective_reason no longer matches any rotate
+    # branch in recover_with_credential_pool) and fallback can
+    # take over cleanly.
+    if "not supported" in c.msg and "model" in c.msg:
+        logger.warning(
+            "401 with model-not-supported body — treating as request "
+            "validity error, NOT auth failure. Skipping credential "
+            "pool rotation. provider=%s model=%s",
+            c.provider_slug, c.model_slug,
+        )
+        return _v(
+            _R.model_not_found,
+            retryable=False,
+            should_rotate_credential=False,
+            should_fallback=True,
+        )
+    return _V_AUTH_ROTATE
+
+
 # 401 not retryable on its own: rotation/refresh run before the retryability
 # check, then the client-error abort path (fallback first) is correct. 408 is
 # retry-safe (RFC 9110 §15.5.9; proxies emit it when generation outruns the
 # read window). Unlisted 4xx → format_error, 5xx → server_error.
 _STATUS_HANDLERS: dict[int, Callable[[_Ctx], Verdict]] = {
-    400: _classify_400, 401: lambda c: _V_AUTH_ROTATE,
+    400: _classify_400, 401: _status_401,
     402: lambda c: _classify_402(c.msg, dict, c.code if _is_nous_route(c) else "", c.body),
     403: _status_403, 404: _status_404, 408: lambda c: _V_TIMEOUT, 413: lambda c: _V_PAYLOAD_TOO_LARGE,
     422: lambda c: _classify_image_tool_422(c),
