@@ -22,8 +22,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
+
+# ci-env: numpy and Pillow are not part of the CI test dependencies; skip the module when either is missing.
+np = pytest.importorskip("numpy")
+PIL_Image = pytest.importorskip("PIL.Image")
 from PIL import Image, ImageDraw, ImageFont
 
 SCRIPT = Path(
@@ -109,7 +112,7 @@ def panel(tmp_path):
 def _run(*args, timeout: int = 180) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(SCRIPT), *map(str, args)],
-        capture_output=True, text=True, timeout=timeout,
+        capture_output=True, text=True, timeout=timeout, check=False,
     )
 
 
@@ -327,7 +330,7 @@ def test_letter_spacing_never_negative_for_wide_style(tmp_path):
     src = tmp_path / "squeeze.png"
     img.save(src)
 
-    proc, out, report = _edit(
+    proc, _out, report = _edit(
         {"src": src, "tmp": tmp_path},
         [{"box": box, "text": "MMMMMMMMMM", "style_from": style}],
     )
@@ -362,7 +365,7 @@ def test_ringing_fringe_is_vacated(tmp_path):
     src = tmp_path / "fringe.png"
     img.save(src)
 
-    proc, out, report = _edit(
+    proc, out, _report = _edit(
         {"src": src, "tmp": tmp_path},
         [{"box": box, "text": "7382941056", "style_from": style}],
     )
@@ -524,7 +527,7 @@ def test_field_reproduces_its_own_metrics_not_the_style_line(tmp_path):
 
     rendered = np.asarray(Image.open(out).convert("RGB")).astype(int)
     new_ink = _region(_diff(rendered, bg) > INK_DIFF, box)
-    ys, xs = np.nonzero(new_ink)
+    ys, _xs = np.nonzero(new_ink)
     rendered_cap = int(ys.max() - ys.min() + 1)
     runs = _ink_runs(rendered.mean(axis=2), box)
     gaps = [runs[i + 1][0] - runs[i][1] for i in range(len(runs) - 1)]
