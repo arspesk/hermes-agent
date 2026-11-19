@@ -2114,9 +2114,11 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
     construction goes through resolve_provider_client (no duplicated provider→key mappings)."""
-    if getattr(agent, "_interrupt_requested", False):
+    # ``is True``: both flags are bools on a real agent; a test double's auto-attribute is not a stop
+    # (same convention as route_binding.bind_route_entry).
+    if getattr(agent, "_interrupt_requested", False) is True:
         return False
-    if getattr(agent, "_pc_private_image_request", False):
+    if getattr(agent, "_pc_private_image_request", False) is True:
         return False  # Do not replay PC-local private images to a fallback provider.
     from agent.fallback_cooldown import _arm_rate_limit_cooldown, switch_deferred_by_reset
     if switch_deferred_by_reset(agent, reason, reset_at):
@@ -2142,7 +2144,7 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             if bound is None:
                 # A Stop that raced client resolution is not a broken entry:
                 # stop walking and leave it available for the next turn.
-                if getattr(agent, "_interrupt_requested", False):
+                if getattr(agent, "_interrupt_requested", False) is True:
                     return False
                 logger.warning("Fallback to %s failed: provider not configured", fb_provider)
                 unavailable.add(fb_key)
