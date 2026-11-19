@@ -26,6 +26,7 @@ import base64
 import hashlib
 import io
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -239,6 +240,24 @@ class PluginEviction:
             durable_write_bytes(path, proposed)
 
 
+def _trial_build(package, enabled, explicit: bool, plugin_dirs: list[Path]) -> None:
+    """Build *enabled* with *plugin_dirs* only to learn whether it builds; keep no generation.
+
+    ``apply`` leaves a complete environment for its caller to select, and a trial selects nothing.
+    Kept, every trial was a whole unselected generation (~0.7 GB) that only the day-old collector
+    reclaims, and only on a later sync: one update judging many members left ~50 behind. Nothing
+    leases it (readers lease only the selected generation), so it goes at once. A failed build
+    already removed its own; only a lease-managed generation is touched.
+    """
+    built = package.apply(enabled, explicit=explicit, plugin_dirs=plugin_dirs, skip_invalid_secondary=True)
+    environment = built.get("environment") if isinstance(built, dict) else None
+    if environment is None:
+        return
+    generation = Path(environment).parent
+    if generation.parent.name == "environments" and (generation / ".lease-managed").is_file():
+        shutil.rmtree(generation, ignore_errors=True)
+
+
 def _trial(package, enabled, explicit: bool, plugin_dirs: list[Path]) -> tuple[str, bool] | None:
     """Why the last of *plugin_dirs* cannot join the build, and whether that is a verdict on the
     plugin (a resolver proof or its build failing) rather than the moment; None when it builds."""
@@ -246,7 +265,7 @@ def _trial(package, enabled, explicit: bool, plugin_dirs: list[Path]) -> tuple[s
     # A fetch or tooling failure can be the moment rather than the plugin: one more try.
     for _attempt in range(2):
         try:
-            package.apply(enabled, explicit=explicit, plugin_dirs=plugin_dirs, skip_invalid_secondary=True)
+            _trial_build(package, enabled, explicit, plugin_dirs)
             return None
         except (ResolutionConflict, BuildFailure) as exc:
             return f"the dependency environment no longer builds with it: {exc.cause[-400:]}", True
@@ -359,7 +378,7 @@ class _EvictingUpdate:
             if not due:
                 self.commit(self.kept)
                 return
-            self.package.apply(self.base, explicit=self.explicit, plugin_dirs=self.kept, skip_invalid_secondary=True)
+            _trial_build(self.package, self.base, self.explicit, self.kept)
         except InstallError as failure:
             self.evict_enabled(failure)
             return
@@ -387,7 +406,7 @@ class _EvictingUpdate:
         if not self.kept:
             raise failure
         try:
-            self.package.apply(self.base, explicit=self.explicit, plugin_dirs=[], skip_invalid_secondary=True)
+            _trial_build(self.package, self.base, self.explicit, [])
         except InstallError:
             raise failure from None
         self.joined = [entry for entry in self.joined if entry not in self.due]

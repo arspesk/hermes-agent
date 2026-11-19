@@ -534,6 +534,25 @@ def test_update_sync_disables_later_plugin_of_unresolvable_union(admission_env):
 
 
 @pytest.mark.skipif(not _uv_available(), reason="uv not on PATH")
+def test_update_sync_keeps_only_the_generation_it_selects(admission_env):
+    """Proving core alone and trying each member build whole generations nothing commits: they
+    go once their verdict is in, so the update leaves only the generation it selects (one update
+    judging many members once left ~50 unselected 0.7 GB generations for the day-old collector)."""
+    from pm.environments import install_state_dir, selected_venv
+    from pm.install import sync_venv
+
+    tmp_path, home = admission_env
+    core = tmp_path / "core"
+    _local_conflict_members(home)
+    _write_enabled(home, ["plug-a", "plug-b"])
+
+    sync_venv(explicit=True, evict_incompatible_plugins=True)
+
+    generations = [path.name for path in (install_state_dir(core) / "environments").iterdir()]
+    assert generations == [selected_venv(core).parent.name]
+
+
+@pytest.mark.skipif(not _uv_available(), reason="uv not on PATH")
 def test_update_sync_survives_unreadable_secondary_profile(admission_env):
     """A secondary profile's broken config.yaml cannot fail an update: its plugins sit out
     (reported), the rest build, and the next boot sees a current venv."""
