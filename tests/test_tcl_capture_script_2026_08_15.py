@@ -37,7 +37,11 @@ from unittest import mock
 import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
-SOURCE = (SCRIPTS / "tcl_odyssey_visual_capture.py").read_text()
+# ci-env: the script lives in the live user-config tree (~/.hermes/scripts), not in a CI checkout.
+_SCRIPT = SCRIPTS / "tcl_odyssey_visual_capture.py"
+if not _SCRIPT.is_file():
+    pytest.skip(f"user-config script not present: {_SCRIPT}", allow_module_level=True)
+SOURCE = _SCRIPT.read_text()
 
 sys.path.insert(0, str(SCRIPTS))
 

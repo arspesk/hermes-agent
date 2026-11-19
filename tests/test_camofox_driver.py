@@ -19,7 +19,11 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-import camofox_driver as cd  # noqa: E402
+# ci-env: the driver lives in the live user-config tree (~/.hermes/scripts), not in a CI checkout.
+if not (SCRIPTS / "camofox_driver.py").is_file():
+    pytest.skip(f"user-config script not present: {SCRIPTS / 'camofox_driver.py'}", allow_module_level=True)
+
+import camofox_driver as cd
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 
@@ -178,7 +182,7 @@ def test_import_cookies_normalizes_chrome_export_fields(driver):
 
 
 def test_import_context_dir_loads_all_json_and_skips_steel_dumps(driver, tmp_path):
-    d, state = driver
+    d, _state = driver
     ctx = tmp_path / "ctx"
     ctx.mkdir()
     (ctx / "a.com.json").write_text(json.dumps([{"name": "a", "value": "1", "domain": "a.com"}]))
