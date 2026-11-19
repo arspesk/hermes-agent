@@ -65,9 +65,6 @@ DEFAULT_CONFIG = {
         # Turn cap. null = unlimited (default; caps caused silent mid-task truncation). Positive int
         # caps; "none"/"unlimited"/"inf"/0/-1 also mean unlimited (resolve_turn_limit).
         "max_turns": None,
-        # Preserve legacy cron memory behavior by default. Disable to keep
-        # unattended prompts self-contained and reduce repeated input tokens.
-        "memory_enabled": True,
         # Optional one-time model-visible checkpoint warning before a finite turn cap is exhausted.
         # null = off; set a ratio strictly between 0 and 1 (for example, 0.75).
         "budget_warning_ratio": None,
@@ -1761,6 +1758,9 @@ DEFAULT_CONFIG = {
         # legacy fallback to agent.max_turns; users can set a smaller cron-only
         # budget without constraining interactive conversations.
         "max_turns": None,
+        # Preserve legacy cron memory behavior by default. Disable to keep
+        # unattended prompts self-contained and reduce repeated input tokens.
+        "memory_enabled": True,
         "catch_up_missed": True,  # False skips recurring misses beyond the local grace window.
         # Let cron-spawned agents use the cronjob toolset (the "cron-librarian" pattern). Off by
         # default: policy-denied in cron context to prevent unattended scheduling loops. Jobs
