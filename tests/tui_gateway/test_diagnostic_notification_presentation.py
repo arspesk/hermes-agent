@@ -43,7 +43,8 @@ def test_tui_kanban_splits_diagnostics_from_results_before_wake(tmp_path, monkey
     session = {"profile_home": str(owner), "history_lock": threading.RLock(), "_kanban_pending": [DiagnosticText("worker crash"), "requested result"]}
     server._notif_poll_kanban("session", session)
     if not suppress:
-        assert submitted[0][0][3] == "worker crash\nrequested result"
+        # Local U15: notifications are multi-line, so a batch is joined with a blank line.
+        assert submitted[0][0][3] == "worker crash\n\nrequested result"
         assert submitted[0][1] == {}
         assert session["_kanban_pending"] == []
         return
