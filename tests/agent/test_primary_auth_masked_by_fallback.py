@@ -126,7 +126,7 @@ def _anthropic_model_cooldown():
     from hermes_cli.runtime_provider import _anthropic_token_or_raise
 
     with patch("agent.anthropic_credentials.resolve_anthropic_token",
-               side_effect=lambda *, model=None: None if model else "sk-ant-ok"):
+               side_effect=lambda *, model=None, allow_refresh=False: None if model else "sk-ant-ok"):
         try:
             _anthropic_token_or_raise(model="claude-opus-4")
         except AuthError as exc:
