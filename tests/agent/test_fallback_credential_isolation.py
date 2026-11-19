@@ -48,6 +48,7 @@ def _make_agent(provider="openai-codex", model="gpt-5.5",
     # clawbro-local: a real agent starts un-interrupted; an unset MagicMock
     # attribute is truthy and would trigger the stop-during-route guard.
     agent._interrupt_requested = False
+    agent._pc_private_image_request = False  # same: truthy MagicMock would refuse the fallback
     agent._primary_runtime = {
         "provider": provider,
         "model": model,
