@@ -105,6 +105,7 @@ def launch(executable, args):
     thread.start()
     try:
         env = child_environment("http://127.0.0.1:" + str(server.server_port), secret)
+        # noqa: subprocess-stdin -- the user's interactive Claude Code session must inherit the terminal's stdin
         return subprocess.call([executable, *args], env=env)
     finally:
         server.shutdown()
