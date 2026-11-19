@@ -41,7 +41,7 @@ import pytest
 # ~/.hermes (read-only; override with PC_LOCAL_PLUGIN_PATH / PC_AI_ROUTER_PATH), which the
 # upstream home-I/O guard (tests/home_io_guard.py) refuses. Writes still go to the isolated
 # HERMES_HOME / tmp_path fixtures.
-pytestmark = pytest.mark.allow_real_home_io
+pytestmark = [pytest.mark.allow_real_home_io]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -57,6 +57,13 @@ ROUTER_PATH = Path(
     os.environ.get("PC_AI_ROUTER_PATH")
     or (Path.home() / ".hermes" / "scripts" / "pc_ai_router.py")
 )
+
+# ci-env: these load the DEPLOYED user plugin / router from ~/.hermes, which a CI checkout does not have.
+# Skip cleanly when they are absent; on the live tree they run in full.
+pytestmark.append(pytest.mark.skipif(
+    not PLUGIN_PATH.exists() or not ROUTER_PATH.exists(),
+    reason=f"deployed pc-local assets not present ({PLUGIN_PATH}, {ROUTER_PATH}); set PC_LOCAL_PLUGIN_PATH / PC_AI_ROUTER_PATH",
+))
 
 POSTER = Path("/tmp/image-edit-audit-poster.png")  # red square
 REFERENCE = Path("/tmp/image-edit-audit-reference.png")  # blue square
