@@ -1753,6 +1753,15 @@ class TestRetryAfterCap:
 
         return _ProviderError()
 
+    @staticmethod
+    def _assert_no_backoff_sleep(sleep):
+        """Patching ``run_agent.time.sleep`` patches it process-wide, so the mock also counts
+        subprocess's own wait polling (delays capped at 0.05 s) while the system prompt's bounded
+        git probe runs; on a slower CI checkout those polls showed up hundreds of times. A retry
+        backoff always sleeps longer than that (0.2 s slices or the whole wait)."""
+        backoff = [c for c in sleep.call_args_list if c.args and c.args[0] > 0.05]
+        assert not backoff, backoff
+
     def _drive_once(self, agent, error, status_marker):
         """Raise ``error`` from the API call and capture the backoff status the
         loop chose. Interrupt during the backoff sleep so the test doesn't
@@ -1841,7 +1850,7 @@ class TestRetryAfterCap:
         # v0.22.0 also forwards the provider's ``reset_at`` to the fallback switch.
         activate.assert_called_once()
         assert activate.call_args.kwargs["reason"] == FailoverReason.rate_limit
-        sleep.assert_not_called()
+        self._assert_no_backoff_sleep(sleep)
 
     @pytest.mark.parametrize("retry_after", ["15", "30"])
     def test_short_retry_after_preserves_credential_pool_recovery(
@@ -1883,7 +1892,7 @@ class TestRetryAfterCap:
         assert result["final_response"] == "Recovered"
         recover_pool.assert_called_once()
         activate.assert_not_called()
-        sleep.assert_not_called()
+        self._assert_no_backoff_sleep(sleep)
 
     @pytest.mark.parametrize(
         ("headers", "body", "expected_wait", "expected_surface"),
