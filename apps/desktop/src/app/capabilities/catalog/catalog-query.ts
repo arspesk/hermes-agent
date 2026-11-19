@@ -1,7 +1,7 @@
 import { sortCatalogPlugins } from '@hermes/shared'
 
 import { PLUGIN_TIER_ORDER, pluginTier } from './catalog-curation'
-import type { CatalogEntry, CatalogKind } from './catalog-data'
+import { type CatalogEntry, type CatalogKind, UNCATEGORIZED } from './catalog-data'
 import type { FacetRow } from './catalog-filters'
 
 export type CatalogSort = 'discover' | 'usage' | 'stars' | 'newest' | 'updated' | 'name'
@@ -26,12 +26,47 @@ export function catalogSources(entries: CatalogEntry[], kind: CatalogKind) {
   return kind === 'plugins' ? PLUGIN_TIER_ORDER.filter(tier => present.has(tier)) : [...present]
 }
 
-/** Category facet rows with counts, A–Z with "Other" last. */
-export function catalogCategories(entries: CatalogEntry[]) {
+/** Catch-all categories a tag never files an entry under. */
+const OPEN_CATEGORIES = new Set(['other', UNCATEGORIZED])
+const tagCategoryCache = new WeakMap<CatalogEntry, string[]>()
+
+/** Category ids an entry's tags name besides its own, in the feed's id form (`Ad Copy` → `ad-copy`). */
+function tagCategories(entry: CatalogEntry) {
+  let ids = tagCategoryCache.get(entry)
+
+  if (!ids) {
+    const own = entry.category
+    ids = [...new Set(entry.tags.map(tag => tag.trim().toLowerCase().replace(/[\s_]+/g, '-')))].filter(id => id !== own && !OPEN_CATEGORIES.has(id))
+    tagCategoryCache.set(entry, ids)
+  }
+
+  return ids
+}
+
+/** Whether an entry files under one of `categories`: its own, or for skills a tag naming one.
+ *  The feed keeps a pack's declared category even for a single skill, so "advertising" holds
+ *  one row while twenty more carry the tag under Social Media or Other. */
+export const inCategory = (entry: CatalogEntry, categories: string[], kind: CatalogKind) =>
+  categories.includes(entry.category) || (kind === 'skills' && tagCategories(entry).some(id => categories.includes(id)))
+
+/** Category facet rows with counts, A–Z with "Other" last; counts match `inCategory`. */
+export function catalogCategories(entries: CatalogEntry[], kind: CatalogKind) {
   const values = new Map<string, { label: string; count: number }>()
 
   for (const entry of entries) {
     values.set(entry.category, { label: entry.categoryLabel, count: (values.get(entry.category)?.count ?? 0) + 1 })
+  }
+
+  if (kind === 'skills') {
+    for (const entry of entries) {
+      for (const id of tagCategories(entry)) {
+        const row = values.get(id)
+
+        if (row) {
+          row.count += 1
+        }
+      }
+    }
   }
 
   return [...values].sort((a, b) => categoryRank(a) - categoryRank(b) || a[1].label.localeCompare(b[1].label))
@@ -68,7 +103,7 @@ export function filterCatalog(
   return entries.filter(
     entry =>
       (!sources.length || sources.includes(facetSource(entry, kind))) &&
-      (!categories.length || categories.includes(entry.category)) &&
+      (!categories.length || inCategory(entry, categories, kind)) &&
       (!tags.length || tags.some(tag => entry.tags.includes(tag))) &&
       (!installedOnly || isInstalled(entry)) &&
       (!updatesOnly || Boolean(entry.updateAvailable)) &&

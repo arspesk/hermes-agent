@@ -13,7 +13,7 @@ import { pluginTier, type PluginTier } from './catalog-curation'
 import { type CatalogEntry, type CatalogKind, catalogLabel } from './catalog-data'
 import { CatalogDeveloper } from './catalog-developer'
 import { CatalogFeaturedSlider } from './catalog-featured-slider'
-import { catalogCategories } from './catalog-query'
+import { catalogCategories, inCategory } from './catalog-query'
 
 /** Fewest cards a category needs for its own shelf; smaller ones share "More to explore". */
 const MIN_SHELF = 3
@@ -39,8 +39,8 @@ export function CatalogDiscovery({ entries, kind, card, onCategory, actions, nar
   actions?: ReactNode
   /** A tier filter is on: the shelves show only those tiers, so no hero pick. */
   narrowed?: boolean
-  /** Several categories picked: one shelf per category, tiers and small-shelf folding off. */
-  byCategory?: boolean
+  /** The categories picked, when several: one shelf each, tiers and small-shelf folding off. */
+  byCategory?: string[]
 }) {
   const { t } = useI18n()
   const [categoryLimit, setCategoryLimit] = useState(CATEGORY_PAGE)
@@ -66,7 +66,10 @@ export function CatalogDiscovery({ entries, kind, card, onCategory, actions, nar
   const sections: [string, string, CatalogEntry[]][] = (
     kind === 'plugins'
       ? groupCatalogPlugins(remaining).map(([key, items]) => [key, PLUGIN_CATEGORIES[key].label, items] as [string, string, CatalogEntry[]])
-      : catalogCategories(remaining).map(([key, meta]) => [key, meta.label, remaining.filter(entry => entry.category === key)] as [string, string, CatalogEntry[]])
+      : byCategory
+        // A skill sits on every picked shelf it matched, tagged ones included.
+        ? byCategory.map(key => [key, remaining.find(entry => entry.category === key)?.categoryLabel ?? key, remaining.filter(entry => inCategory(entry, [key], kind))] as [string, string, CatalogEntry[]])
+        : catalogCategories(remaining, kind).map(([key, meta]) => [key, meta.label, remaining.filter(entry => entry.category === key)] as [string, string, CatalogEntry[]])
   ).sort((a, b) => topStars(b[2]) - topStars(a[2]))
 
   // A category too small to fill a row reads as a stray full-width strip; those

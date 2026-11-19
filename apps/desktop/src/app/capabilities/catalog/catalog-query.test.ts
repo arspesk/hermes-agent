@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { CatalogEntry } from './catalog-data'
-import { type CatalogFacets, catalogSortOptions, catalogSources, EMPTY_FACETS, filterCatalog, installedFirst, sortCatalog } from './catalog-query'
+import { catalogCategories, type CatalogFacets, catalogSortOptions, catalogSources, EMPTY_FACETS, filterCatalog, installedFirst, sortCatalog } from './catalog-query'
 
 const entry = (name: string, source: string) => ({ id: name, name, source, category: 'tools', tags: [], search: name }) as unknown as CatalogEntry
 
@@ -58,5 +58,39 @@ describe('installed-skill usage and updates', () => {
     const installed = new Set(['rare', 'also'])
 
     expect(installedFirst(rows, row => installed.has(row.name)).map(row => row.name)).toEqual(['rare', 'also', 'feed', 'hot'])
+  })
+})
+
+describe('category facet', () => {
+  const row = (name: string, category: string, tags: string[] = []) =>
+    ({ id: name, name, source: 'clawhub', category, categoryLabel: category, tags, search: name }) as unknown as CatalogEntry
+
+  const rows = [
+    row('own', 'advertising'),
+    row('tagged', 'social-media', ['advertising', 'Advertising']),
+    row('spaced', 'other', ['Ad Copy']),
+    row('copy', 'ad-copy'),
+    row('loose', 'voice', ['other']),
+    row('plain', 'other')
+  ]
+
+  const names = (categories: string[], kind: 'skills' | 'plugins' = 'skills') =>
+    filterCatalog(rows, { ...EMPTY_FACETS, categories }, '', () => false, kind).map(entry => entry.name)
+
+  it('matches skills tagged with the category id, not only the ones filed under it', () => {
+    expect(names(['advertising'])).toEqual(['own', 'tagged'])
+    expect(names(['ad-copy'])).toEqual(['spaced', 'copy'])
+  })
+
+  it('never files a tagged skill under Other, and keeps plugins on their own category', () => {
+    expect(names(['other'])).toEqual(['spaced', 'plain'])
+    expect(names(['advertising'], 'plugins')).toEqual(['own'])
+  })
+
+  it('counts tagged skills on the chip, once each', () => {
+    const counts = Object.fromEntries(catalogCategories(rows, 'skills').map(([key, meta]) => [key, meta.count]))
+
+    expect(counts).toEqual({ advertising: 2, 'ad-copy': 2, 'social-media': 1, voice: 1, other: 2 })
+    expect(Object.fromEntries(catalogCategories(rows, 'plugins').map(([key, meta]) => [key, meta.count])).advertising).toBe(1)
   })
 })
