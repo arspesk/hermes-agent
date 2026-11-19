@@ -1056,6 +1056,8 @@ platform:
       clarify_title: "Hermes потребує вашої відповіді"
       clarify_hint_buttons: "Виберіть варіант нижче або натисніть ✏️ Інше, щоб ввести власну відповідь."
       clarify_hint_text: "Надішліть відповідь у цьому каналі."
+      clarify_hint_multi: "Pick one or more from the menu below (close it to submit), or click ✏️ Other to type a custom answer."
+      clarify_multi_placeholder: "Select one or more…"
       default_hint: " (за замовчуванням: {default})"
       update_title: "Оновлення потребує вашої відповіді"
       expired_footer: "⏱ Час запиту минув — нічого не зроблено"

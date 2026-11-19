@@ -1249,6 +1249,8 @@ platform:
       clarify_title: "Hermes a besoin de votre réponse"
       clarify_hint_buttons: "Choisissez une option ci-dessous, ou cliquez sur ✏️ Autre pour saisir une réponse personnalisée."
       clarify_hint_text: "Répondez dans ce canal avec votre réponse."
+      clarify_hint_multi: "Pick one or more from the menu below (close it to submit), or click ✏️ Other to type a custom answer."
+      clarify_multi_placeholder: "Select one or more…"
       default_hint: " (par défaut : {default})"
       update_title: "Mise à jour : réponse requise"
       expired_footer: "⏱ Demande expirée — aucune action effectuée"

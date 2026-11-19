@@ -1056,6 +1056,8 @@ platform:
       clarify_title: "Hermes が入力を求めています"
       clarify_hint_buttons: "下から選ぶか、✏️ その他 をクリックして自由に入力してください。"
       clarify_hint_text: "このチャンネルで回答を返信してください。"
+      clarify_hint_multi: "Pick one or more from the menu below (close it to submit), or click ✏️ Other to type a custom answer."
+      clarify_multi_placeholder: "Select one or more…"
       default_hint: " (デフォルト: {default})"
       update_title: "アップデートに入力が必要です"
       expired_footer: "⏱ プロンプトの有効期限が切れました — 操作は行われていません"

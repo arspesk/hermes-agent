@@ -1056,6 +1056,8 @@ platform:
       clarify_title: "Hermes нужен ваш ответ"
       clarify_hint_buttons: "Выберите вариант ниже или нажмите ✏️ Другое, чтобы ввести свой ответ."
       clarify_hint_text: "Ответьте в этом канале."
+      clarify_hint_multi: "Pick one or more from the menu below (close it to submit), or click ✏️ Other to type a custom answer."
+      clarify_multi_placeholder: "Select one or more…"
       default_hint: " (по умолчанию: {default})"
       update_title: "Обновлению нужен ваш ответ"
       expired_footer: "⏱ Срок запроса истёк — ничего не сделано"

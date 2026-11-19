@@ -1056,6 +1056,8 @@ platform:
       clarify_title: "Hermes가 입력을 기다리고 있어요"
       clarify_hint_buttons: "아래에서 하나를 고르거나, ✏️ 기타를 눌러 직접 답변을 입력하세요."
       clarify_hint_text: "이 채널에 답변을 남겨 주세요."
+      clarify_hint_multi: "Pick one or more from the menu below (close it to submit), or click ✏️ Other to type a custom answer."
+      clarify_multi_placeholder: "Select one or more…"
       default_hint: " (기본값: {default})"
       update_title: "업데이트에 입력이 필요해요"
       expired_footer: "⏱ 프롬프트 만료됨 — 아무 작업도 수행되지 않았어요"

@@ -1056,6 +1056,8 @@ platform:
       clarify_title: "Hermes het jou insette nodig"
       clarify_hint_buttons: "Kies een hieronder, of klik ✏️ Ander om 'n eie antwoord te tik."
       clarify_hint_text: "Antwoord in hierdie kanaal met jou antwoord."
+      clarify_hint_multi: "Pick one or more from the menu below (close it to submit), or click ✏️ Other to type a custom answer."
+      clarify_multi_placeholder: "Select one or more…"
       default_hint: " (verstek: {default})"
       update_title: "Opdatering het jou insette nodig"
       expired_footer: "⏱ Prompt het verval — geen aksie geneem nie"

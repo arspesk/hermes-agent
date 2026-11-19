@@ -1073,6 +1073,8 @@ platform:
       clarify_title: "A Hermes a válaszodra vár"
       clarify_hint_buttons: "Válassz lentről, vagy kattints az ✏️ Egyéb gombra saját válaszhoz."
       clarify_hint_text: "Válaszolj ebben a csatornában."
+      clarify_hint_multi: "Pick one or more from the menu below (close it to submit), or click ✏️ Other to type a custom answer."
+      clarify_multi_placeholder: "Select one or more…"
       default_hint: " (alapértelmezett: {default})"
       update_title: "A frissítés a válaszodra vár"
       expired_footer: "⏱ A kérdés lejárt — nem történt művelet"

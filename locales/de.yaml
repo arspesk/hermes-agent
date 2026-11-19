@@ -1056,6 +1056,8 @@ platform:
       clarify_title: "Hermes benötigt Ihre Eingabe"
       clarify_hint_buttons: "Wählen Sie unten eine Option oder klicken Sie auf ✏️ Sonstiges, um eine eigene Antwort einzugeben."
       clarify_hint_text: "Antworten Sie in diesem Kanal mit Ihrer Antwort."
+      clarify_hint_multi: "Pick one or more from the menu below (close it to submit), or click ✏️ Other to type a custom answer."
+      clarify_multi_placeholder: "Select one or more…"
       default_hint: " (Standard: {default})"
       update_title: "Update benötigt Ihre Eingabe"
       expired_footer: "⏱ Abfrage abgelaufen — keine Aktion ausgeführt"
