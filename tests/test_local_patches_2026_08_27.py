@@ -23,7 +23,7 @@ def test_send_message_tool_bridges_media_policy(tmp_path, monkeypatch):
         lambda *a, **k: {"gateway": {"media_delivery_allow_dirs": [str(allow_dir)]}},
     )
 
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
 
     # The bridge must have run by the time filtering happens.
     smt._apply_media_policy_env_once()
