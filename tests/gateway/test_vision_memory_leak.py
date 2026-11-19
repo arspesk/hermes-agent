@@ -23,6 +23,7 @@ def gateway_runner():
 
     class _Stub:
         _enrich_message_with_vision = GatewayRunner._enrich_message_with_vision
+        _prepend_media_prefix = GatewayRunner._prepend_media_prefix  # called by our enrich path
 
     return _Stub()
 
