@@ -212,7 +212,7 @@ def _run_cli_query(monkeypatch, **kwargs):
 
 
 _CLI_GATEWAY_REASON = ("v0.23.2: the CLI builds a GatewayAgent proxy (the gateway session runs the turn and owns the (provider, model) guard); "
-                       "no in-process AIAgent exists to assert on. Re-cover against the gateway session path; verify live: hermes chat -q -m gpt-6-luna --provider openai-codex.")
+                       "no in-process AIAgent exists to assert on. Covered by TestOneshot::test_cli_m_and_provider_reach_the_gateway_guard (CLI flags -> policy) and TestPolicyPicksAndWorkers (/model picks).")
 
 
 @pytest.mark.skip(reason=_CLI_GATEWAY_REASON)
@@ -377,6 +377,21 @@ class TestOneshot:
     def test_explicit_model_survives(self):
         policy = self._policy({"model": "gpt-6-luna", "provider": "openai-codex"}, "gpt-6-luna")
         assert self._route(policy) == ("explicit-selection", "gpt-6-luna")
+
+    def test_cli_m_and_provider_reach_the_gateway_guard(self):
+        # v0.23.2 replacement for TestCliEndToEnd: the CLI runs the turn in a gateway session, so the
+        # flags must ride session.create's request into the policy the guard reads.
+        from hermes_cli._parser import build_top_level_parser
+        from hermes_cli.gateway_chat import _launch_flags
+
+        parser, _, _ = build_top_level_parser()
+        args = parser.parse_args(["chat", "-q", "x", "-m", "gpt-6-luna", "--provider", "openai-codex", "-Q"])
+        request = _launch_flags(args)
+        assert (request.get("model"), request.get("provider")) == ("gpt-6-luna", "openai-codex")
+        assert self._route(self._policy(request, "gpt-6-luna")) == ("explicit-selection", "gpt-6-luna")
+
+        args = parser.parse_args(["chat", "-q", "x", "--provider", "openai-codex", "-Q"])
+        assert self._route(self._policy(_launch_flags(args), "claude-opus-5-5")) == ("corrected", CODEX_CHAIN_MODEL)
 
     def test_env_model_counts_as_explicit(self, monkeypatch):
         # The -z launch no longer reads HERMES_INFERENCE_MODEL: nothing in hermes_cli/gateway_chat*,
