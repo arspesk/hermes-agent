@@ -2781,6 +2781,8 @@ class TestAuxiliaryAuthRefreshRetry:
 
 
     def test_refresh_provider_credentials_force_refreshes_anthropic_oauth_and_evicts_cache(self, monkeypatch):
+        """Anthropic auth refresh goes through the pool (Hermes-owned logins),
+        never through Claude Code's login, which Hermes must not refresh."""
         stale_client = MagicMock()
         from agent.auxiliary_client import _client_cache_key
         cache_key = _client_cache_key("anthropic", async_mode=False)
@@ -2789,22 +2791,22 @@ class TestAuxiliaryAuthRefreshRetry:
         monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
         monkeypatch.setenv("ANTHROPIC_API_KEY", "")
 
+        pool = MagicMock()
+        pool.has_credentials.return_value = True
+        # The failed key belongs to a Hermes-owned pool row, so the pool
+        # refreshes that row (upstream's keyed refresher, v0.22.0).
+        pool.entry_id_for_api_key.return_value = "hermes-owned"
+        pool.try_refresh_matching.return_value = SimpleNamespace(access_token="fresh-token")
+
         with (
             patch("agent.auxiliary_client._client_cache", {cache_key: (stale_client, "claude-haiku-4-5-20251001", None)}),
-            # Anthropic credential sourcing lives in agent/anthropic_credentials.py;
-            # patch it at that definition site so both the direct call here and
-            # the re-read inside ``_refresh_oauth_token`` see the same stub.
+            patch("agent.auxiliary_client.load_pool", return_value=pool) as mock_load_pool,
             patch("agent.anthropic_credentials.read_claude_code_credentials", return_value={
                 "accessToken": "expired-token",
                 "refreshToken": "refresh-token",
                 "expiresAt": 0,
             }),
-            patch("agent.anthropic_credentials.refresh_anthropic_oauth_pure", return_value={
-                "access_token": "fresh-token",
-                "refresh_token": "refresh-token-2",
-                "expires_at_ms": 9999999999999,
-            }) as mock_refresh_oauth,
-            patch("agent.anthropic_credentials._write_claude_code_credentials") as mock_write,
+            patch("agent.anthropic_credentials.refresh_anthropic_oauth_pure") as mock_refresh_oauth,
         ):
             from agent.auxiliary_client import _refresh_provider_credentials
 
@@ -2812,9 +2814,41 @@ class TestAuxiliaryAuthRefreshRetry:
             import agent.auxiliary_client as aux
             assert cache_key not in aux._client_cache  # evicted, not closed (in-flight users)
 
-        mock_refresh_oauth.assert_called_once_with("refresh-token", use_json=False)
-        mock_write.assert_called_once_with(
-            "fresh-token", "refresh-token-2", 9999999999999, spent_refresh_token="refresh-token")
+        mock_load_pool.assert_called_once_with("anthropic")
+        pool.try_refresh_matching.assert_called_once_with(api_key_hint="expired-token")
+        mock_refresh_oauth.assert_not_called()  # Claude Code's refresh token untouched
+        stale_client.close.assert_not_called()  # evicted, not closed (v0.22.0)
+
+    def test_refresh_provider_credentials_never_refreshes_claude_code_login(self, monkeypatch):
+        """Only an expired borrowed Claude Code login: report failure, no POST,
+        keep the cached client (nothing was refreshed)."""
+        stale_client = MagicMock()
+        from agent.auxiliary_client import _client_cache_key
+        cache_key = _client_cache_key("anthropic", async_mode=False)
+
+        monkeypatch.setenv("ANTHROPIC_TOKEN", "")
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+
+        pool = MagicMock()
+        pool.has_credentials.return_value = False
+
+        with (
+            patch("agent.auxiliary_client._client_cache", {cache_key: (stale_client, "claude-haiku-4-5-20251001", None)}),
+            patch("agent.auxiliary_client.load_pool", return_value=pool),
+            patch("agent.anthropic_credentials._resolve_anthropic_pool_token", return_value=None),
+            patch("agent.anthropic_credentials.read_claude_code_credentials", return_value={
+                "accessToken": "expired-token",
+                "refreshToken": "refresh-token",
+                "expiresAt": 1,
+            }),
+            patch("agent.anthropic_credentials.refresh_anthropic_oauth_pure") as mock_refresh_oauth,
+        ):
+            from agent.auxiliary_client import _refresh_provider_credentials
+
+            assert _refresh_provider_credentials("anthropic") is False
+
+        mock_refresh_oauth.assert_not_called()
         stale_client.close.assert_not_called()
 
     def test_refresh_provider_credentials_remints_vertex_token_and_evicts_cache(self):
