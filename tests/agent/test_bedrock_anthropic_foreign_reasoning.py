@@ -255,6 +255,7 @@ def bedrock_claude_agent(monkeypatch):
         model=CLAUDE, provider="bedrock", base_url=BEDROCK_URL, api_mode="anthropic_messages",
         fallback_model=[{"provider": "bedrock", "model": GPT}],
         quiet_mode=True, skip_context_files=True, skip_memory=True, max_iterations=4,
+        model_explicitly_selected=True,  # local (provider, model) guard must not rewrite the primary
     )
     # Configured off (model.streaming: false), so it survives the fallback's route change too.
     agent._disable_streaming = agent._disable_streaming_seed = True

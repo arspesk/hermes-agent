@@ -288,6 +288,7 @@ def test_actual_runtime_transitions_reach_chat_completions(
         api_key=initial_key,
         api_mode=None if entrypoint == "auto" else "codex_responses",
         model="primary-model" if entrypoint == "fallback" else "gpt-5.4",
+        model_explicitly_selected=True,  # local (provider, model) guard must not rewrite the primary
         enabled_toolsets=[],
         quiet_mode=True,
         skip_context_files=True,

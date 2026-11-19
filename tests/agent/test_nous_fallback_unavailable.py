@@ -26,6 +26,7 @@ def _make_agent(fallback_model=None):
             skip_context_files=True,
             skip_memory=True,
             fallback_model=fallback_model,
+            model_explicitly_selected=True,  # local (provider, model) guard must not rewrite the primary
         )
         agent.client = None
         return agent

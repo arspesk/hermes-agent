@@ -26,6 +26,7 @@ def _agent(fallback):
         agent = AIAgent(
             api_key="sk-test-primary", provider="custom", base_url=_PRIMARY_URL, model="primary-model",
             quiet_mode=True, skip_context_files=True, skip_memory=True, fallback_model=fallback,
+            model_explicitly_selected=True,  # local (provider, model) guard must not rewrite the primary
         )
     agent.client = MagicMock()
     return agent
