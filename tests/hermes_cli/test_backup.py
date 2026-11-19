@@ -1448,7 +1448,13 @@ class TestSafeCopyDb:
 
         src = tmp_path / "locked.db"
         dst = tmp_path / "copy.db"
-        src.write_bytes(b"last main-file snapshot")
+        # A real database: the raw fallback copy is integrity-checked, so the
+        # "last main-file snapshot" must be a sound one to be kept.
+        seed = sqlite3.connect(str(src))
+        seed.execute("CREATE TABLE t (x)")
+        seed.execute("INSERT INTO t VALUES (1)")
+        seed.commit()
+        seed.close()
         dst.write_bytes(b"partial")
 
         # time is process-global: leaked daemon threads/loggers from earlier tests also read
@@ -1480,8 +1486,13 @@ class TestSafeCopyDb:
             return real_unlink(path, *args, **kwargs)
 
         connect_calls = []
+        real_connect = sqlite3.connect
 
         def fake_connect(*args, **kwargs):
+            # The two bounded-snapshot connections are fakes; the raw fallback's
+            # quick_check connection afterwards is a real one.
+            if len(connect_calls) >= 2:
+                return real_connect(*args, **kwargs)
             connect_calls.append((args, kwargs))
             return next(connections)
 

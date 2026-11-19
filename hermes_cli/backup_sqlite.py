@@ -215,15 +215,35 @@ def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> boo
     # the backup). On restore, uncommitted WAL pages are lost — a slightly-
     # stale snapshot beats no backup at all, and restore still verifies
     # the snapshot's integrity before using it.
+    # The raw copy is integrity-checked: v0.23.2's conformance contract is that a
+    # corrupt or truncated database is never reported as captured.
     try:
         shutil.copy2(src, dst)
         if os.name != "nt":
             # copy2 carries the source's mode; keep upstream's owner-only snapshot contract.
             os.chmod(dst, 0o600)
+        if not _raw_copy_is_sound(dst):
+            raise sqlite3.DatabaseError("raw copy failed PRAGMA quick_check")
         return True
     except Exception as exc2:
         logger.error("Raw copy also failed for %s: %s", src, exc2)
+        with suppress(OSError):
+            dst.unlink(missing_ok=True)
         return False
+
+
+def _raw_copy_is_sound(path: Path) -> bool:
+    """PRAGMA quick_check on a raw-copied database (stdlib only; no import of hermes_cli.backup)."""
+    check = None
+    try:
+        # immutable: a WAL-mode copy has no -wal/-shm beside it and must not be written to.
+        check = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True,  # health: allow HX015 -- stdlib-only module (Desktop runs it without app imports), so connect_tracked is out of reach
+                                timeout=0.0)
+        return check.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+    except sqlite3.Error:
+        return False
+    finally:
+        _close_quietly(check)
 
 
 # Longer than the Desktop's 30-minute pre-flight cap: a staging file this old
