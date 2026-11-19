@@ -63,6 +63,10 @@ from cron.lifecycle_guard import (
 SELF_WATCH_RESTART_COMMAND = "hermes cron run c33120beaafa"
 
 # Every direct restart path, all of which the guard must keep rejecting.
+# The blocked-path scan reads the deployed helper scripts under the live ~/.hermes, which the
+# upstream home-I/O guard (tests/home_io_guard.py) refuses; the scan is read-only.
+pytestmark = pytest.mark.allow_real_home_io
+
 BLOCKED_RESTART_COMMANDS = [
     "hermes gateway restart",
     "hermes gateway stop",
@@ -116,6 +120,12 @@ def test_direct_restart_paths_are_blocked(command: str) -> None:
         scripts = Path(snapshot_scripts)
         cwd = scripts.parent
         command = command.replace("/Users/clawbro/.hermes/scripts/", str(scripts) + "/")
+    # ci-env: a `bash <script>` command is only blocked by scanning the script it names, which
+    # exists on the live user-config tree and not in a CI checkout.
+    parts = command.split()
+    if parts and parts[0] == "bash" and len(parts) > 1:
+        script = Path(parts[1])
+        _requires_user_config(script if script.is_absolute() else cwd / script)
     assert contains_gateway_lifecycle_command_or_referenced_script(
         command, cwd=str(cwd)
     ), f"expected {command!r} to be blocked by the gateway lifecycle guard"

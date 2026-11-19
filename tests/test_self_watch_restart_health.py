@@ -25,6 +25,12 @@ SCRIPT = Path(os.environ.get("SELF_WATCH_RESTART_HEALTH_PATH") or (
     Path.home() / ".hermes/skills/personal/self-watch/scripts/gateway_restart_health.py"
 ))
 
+# ci-env: the script lives in the live user-config tree (~/.hermes/skills/...), not in a CI checkout.
+pytestmark = pytest.mark.skipif(
+    not SCRIPT.exists(),
+    reason=f"self-watch gateway_restart_health.py not present: {SCRIPT} (set SELF_WATCH_RESTART_HEALTH_PATH)",
+)
+
 STARTUP = "INFO gateway.run: Starting Hermes Gateway..."
 SIGTERM = "INFO gateway.run: Received SIGTERM — initiating shutdown"
 
@@ -54,7 +60,7 @@ def run(tmp_path, lines, state=None, now="2026-08-26 22:10:00"):
         s = tmp_path / "state.json"
         s.write_text(json.dumps(state))
         argv += ["--state", str(s)]
-    p = subprocess.run(argv, capture_output=True, text=True)
+    p = subprocess.run(argv, capture_output=True, text=True, check=False)
     assert p.returncode == 0, p.stderr
     return p.stdout
 
