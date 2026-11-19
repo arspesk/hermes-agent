@@ -786,6 +786,39 @@ class TestPayloadFilters:
         assert counter.read_text(encoding="utf-8") == "2"
 
     @pytest.mark.asyncio
+    async def test_script_route_admission_failure_503_releases_reservation_for_retry(self):
+        """clawbro-local (L): a script route reserves its delivery id before the script runs. When the
+        durable admission then fails (503, retryable) the reservation must be handed back, so the
+        provider's retry is processed and not answered as a "duplicate"."""
+        adapter = _make_adapter(
+            routes={
+                "scripted": {
+                    "secret": _INSECURE_NO_AUTH,
+                    "script": "unused.py",
+                    "prompt": "{body}",
+                    "require_delivery_metadata": True,
+                }
+            }
+        )
+        adapter._route_processor.run_route_script = MagicMock(
+            return_value=("ok", {"body": "hello"})
+        )
+        outcomes = [None, "accepted"]  # first admission fails, the retry is admitted
+        adapter._admit_agent_run = AsyncMock(side_effect=lambda *a, **k: outcomes.pop(0))
+        headers = {"X-Webhook-Event": "test", "X-GitHub-Delivery": "admit-503-1"}
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            failed = await cli.post("/webhooks/scripted", json={"event_type": "test"}, headers=headers)
+            retried = await cli.post("/webhooks/scripted", json={"event_type": "test"}, headers=headers)
+            retried_data = await retried.json()
+
+        assert failed.status == 503
+        assert retried.status == 202, retried_data
+        assert retried_data["status"] == "accepted"
+        assert adapter._admit_agent_run.await_count == 2
+        assert adapter._route_processor.run_route_script.call_count == 2
+
+    @pytest.mark.asyncio
     async def test_non_object_json_script_output_releases_delivery_for_retry(
         self, tmp_path, monkeypatch
     ):
