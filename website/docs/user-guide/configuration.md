@@ -1313,6 +1313,15 @@ agent:
   session_stall_timeout: 300   # seconds; 0 disables the watchdog
 ```
 
+### Pending-session heal
+
+A session whose turn slot is **claimed but never promoted to a real agent** (the "stuck at initializing" shape: setup died partway) would otherwise queue every later message behind a turn that can never start. `agent.pending_session_heal_timeout` (default `600` seconds, `0` = disabled) lets the gateway release such a slot after that long, so the next message heals the routing instead of needing a full gateway restart. Keep it far above any legitimate setup time.
+
+```yaml
+agent:
+  pending_session_heal_timeout: 600   # seconds; 0 disables the heal
+```
+
 ## Reconnect Attention Escalation
 
 When a platform adapter fails to connect (network outage, revoked bot token, broken sidecar), the gateway retries it indefinitely with capped exponential backoff — retries never stop, so a transient outage always self-heals without operator action. The downside is that a *permanent* failure (a revoked Telegram token, missing Discord privileged intents) looks identical to a blip: "retrying", forever.

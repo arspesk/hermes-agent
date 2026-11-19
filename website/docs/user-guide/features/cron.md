@@ -1193,6 +1193,18 @@ These misses are stamped on the job record as `last_fire_error` (timestamp + rea
 
 The stamp always reflects **current** auto-fire health: it is overwritten by newer misses and cleared automatically by the next successful run. If you see it, the job and its schedule are fine — the gateway side of the fire path needs attention (most commonly, restart the gateway through its supervisor so it loads the full profile environment: `hermes gateway restart`).
 
+### Cron-only turn limit and memory
+
+Scheduled agents can run with their own settings, separate from interactive conversations:
+
+```yaml
+cron:
+  max_turns: null        # hard turn ceiling for scheduled runs; null falls back to agent.max_turns
+  memory_enabled: true   # false leaves the memory prompt out of unattended runs (fewer repeated input tokens)
+```
+
+`cron.max_turns` lets a scheduled job use a smaller budget than `agent.max_turns` without constraining interactive chats. `cron.memory_enabled` defaults to `true`, which keeps existing jobs that deliberately use memory unchanged.
+
 ### Local missed-run policy
 
 If the gateway was down (or restarting) when a recurring job's scheduled time

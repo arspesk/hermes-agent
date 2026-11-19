@@ -492,6 +492,19 @@ computer_use:
   capability_manifest: ""          # capability manifest path, required for bounded
 ```
 
+Screenshot routing, spatial-action binding and per-app profiles:
+
+```yaml
+computer_use:
+  vision_route: auto            # auto | main | auxiliary
+  observation_binding: warn     # warn | require | off
+  app_profiles: {}              # per-app capability overrides, merged over the built-ins
+```
+
+- `computer_use.vision_route` decides where a captured screenshot goes. `auto` (default) hands it to the acting model whenever its provider can carry an image inside a tool result, and to `auxiliary.vision` otherwise. `main` always gives the acting model the real screenshot. `auxiliary` always pre-analyses it via `auxiliary.vision` (cheaper, no spatial detail).
+- `computer_use.observation_binding` sets how strictly a click, drag, scroll or set-value must name the capture it was reasoned from (`observation_id`). `warn` (default) validates when supplied and allows unbound actions; `require` refuses any such action without one; `off` never validates. A supplied-but-superseded observation is always refused under `warn` and `require`.
+- `computer_use.app_profiles` maps an app bundle id to capability overrides, merged over the built-ins (Freeform ships vision-only). Each entry accepts `default_capture` (`som` | `vision`), `allow_ax_inspection` (bool), `drag_delivery` (`any` | `foreground`) and `verify_after_action` (bool), for example `{"com.figma.Desktop": {"default_capture": "vision"}}`.
+
 On Linux, native Wayland support remains an explicit opt-in. Hermes passes the
 opt-in to every cua-driver process, including gateway sessions, only when that
 process also has `WAYLAND_DISPLAY`:
