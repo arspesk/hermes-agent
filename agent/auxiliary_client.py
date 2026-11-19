@@ -7965,7 +7965,7 @@ def _ladder_parameter_rungs(
         resp, first_err = yield from _rung(
             _LadderStep("call", (client, retry_kwargs)),
             _rung_falls_through(task, _PARAM_RUNG_WHAT.get(strip, "a parameter strip"), _param_rung_accepts,
-                                is_async=route.async_mode), route)
+                                is_async=getattr(route, "async_mode", False)), route)
         if first_err is None:
             if remember is not None:
                 # Same key _build_call_kwargs looks up (base_info or resolved_base_url), so the
@@ -8015,7 +8015,7 @@ def _ladder_nous_rungs(
             kwargs["model"] = healed_model
             resp, first_err = yield from _rung(
                 _LadderStep("call", (client, kwargs)),
-                _rung_falls_through(task, "the stale-model self-heal", lambda _f: True, is_async=route.async_mode),
+                _rung_falls_through(task, "the stale-model self-heal", lambda _f: True, is_async=getattr(route, "async_mode", False)),
                 route)
             if first_err is None:
                 return resp, None
@@ -8027,7 +8027,7 @@ def _ladder_nous_rungs(
             "Auxiliary %s%s: refreshed Nous runtime credentials after paid account check, retrying")
         if step is not None:
             resp, first_err = yield from _rung(
-                step, _rung_falls_through(task, "the Nous paid-access refresh", accept, is_async=route.async_mode),
+                step, _rung_falls_through(task, "the Nous paid-access refresh", accept, is_async=getattr(route, "async_mode", False)),
                 route)
             if first_err is None:
                 return resp, None
@@ -8036,7 +8036,7 @@ def _ladder_nous_rungs(
             route, kwargs, "Auxiliary %s%s: refreshed Nous runtime credentials after 401, retrying")
         if step is not None:
             resp, first_err = yield from _rung(
-                step, _rung_falls_through(task, "the Nous 401 credential refresh", accept, is_async=route.async_mode),
+                step, _rung_falls_through(task, "the Nous 401 credential refresh", accept, is_async=getattr(route, "async_mode", False)),
                 route)
             if first_err is None:
                 return resp, None
@@ -8092,7 +8092,7 @@ def _ladder_credential_rungs(
                 "retry_same_provider",
                 (auth_refresh_provider, route.resolved_model or route.final_model, repairs))
             resp, first_err = yield from _rung(step, _rung_falls_through(
-                task, f"refreshing {auth_refresh_provider} credentials", accept, is_async=route.async_mode), route)
+                task, f"refreshing {auth_refresh_provider} credentials", accept, is_async=getattr(route, "async_mode", False)), route)
             if first_err is None:
                 return resp, None
             # ``first_err`` is now the retry's own failure, not the original auth error: the
@@ -8110,7 +8110,7 @@ def _ladder_credential_rungs(
             # Patch #20: a same-key retry error that is no longer a key problem falls through too;
             # ``_recover_failure_pool`` then rotates nothing for it (not ``should_rotate_credential``).
             resp, first_err = yield from rate_limit_retry_rungs(first_err, route, kwargs, _rung_falls_through(
-                task, "the same-key rate-limit retry", accept, is_async=route.async_mode))
+                task, "the same-key rate-limit retry", accept, is_async=getattr(route, "async_mode", False)))
             if first_err is None:
                 return resp, None
         if _recover_failure_pool(route, first_err):
@@ -8118,7 +8118,7 @@ def _ladder_credential_rungs(
                         task or "call", tag, pool_provider, type(first_err.error).__name__)
             step = _LadderStep("retry_same_provider", (resolved_provider, route.resolved_model, repairs))
             resp, first_err = yield from _rung(step, _rung_falls_through(
-                task, "credential-pool rotation", accept, is_async=route.async_mode), route)
+                task, "credential-pool rotation", accept, is_async=getattr(route, "async_mode", False)), route)
             if first_err is None:
                 return resp, None
             # Rotated key also hit a wall: mark it now so concurrent processes skip it, then fall back.
