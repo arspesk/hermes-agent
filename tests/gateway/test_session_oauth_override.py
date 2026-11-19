@@ -186,7 +186,9 @@ def test_managed_session_route_bypasses_channel_resolution(tmp_path, monkeypatch
     assert model == "selected-model"
     assert runtime == {k: override.get(k) for k in (
         "provider", "requested_provider", "api_key", "base_url", "api_mode", "max_tokens",
-        "credential_pool", "request_overrides", "capabilities")}
+        "credential_pool", "request_overrides", "capabilities")} | {
+        # group O: a per-session model override is a deliberate selection (agent_init's guard stands down)
+        "model_explicitly_selected": True}
     assert runtime["api_key"] == "fresh-key"
     assert runtime["credential_pool"] is None
     assert override["credential_pool"] is None
