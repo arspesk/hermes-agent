@@ -213,12 +213,14 @@ def _request_lazy_reconnect(server_name: str, server: _core.MCPServerTask) -> bo
 
 
 def _resolve_server_lazy(name: str, config: dict) -> bool:
-    """True when ``mcp_servers.<name>.lazy`` defers connect to first tool use (default off).
+    """True when ``mcp_servers.<name>.lazy`` defers connect to first tool use (default on).
 
-    Gated per-server by ``mcp_servers.<name>.lazy`` in config (default OFF), following the same per-server
-    key pattern as ``idle_timeout_seconds``. Design from #56832 (Vansh5632).
+    Gated per-server by ``mcp_servers.<name>.lazy`` in config, following the same per-server key pattern as
+    ``idle_timeout_seconds``. Design from #56832 (Vansh5632). clawbro-local (2026-11-18): default ON, so a
+    newly added server stays unspawned until first use; ``lazy: false`` opts out. A server with no schema
+    cache entry yet still connects eagerly once to fill it.
     """
-    return _parse_boolish(config.get("lazy", False), default=False)
+    return _parse_boolish(config.get("lazy", True), default=True)
 
 
 def _note_connect_failure(name: str, exc: BaseException) -> str:

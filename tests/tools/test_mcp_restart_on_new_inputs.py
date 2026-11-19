@@ -32,6 +32,8 @@ def _pid_of(core, name):
 @pytest.mark.platforms("posix")
 def test_restart_only_when_resolved_launch_inputs_change(monkeypatch, tmp_path):
     pytest.importorskip("mcp.server.mcpserver")
+    # The restart check needs the live child, so pin eager connect (lazy is the local default).
+    monkeypatch.setattr("tools.mcp_tool_discovery._resolve_server_lazy", lambda name, config: False)
     home = tmp_path / "home"
     home.mkdir()
     # A portable plugin's server: it joins the config AFTER load's ${VAR} render pass, the case where

@@ -195,3 +195,18 @@ def _get_lifecycle_seconds(config: dict, key: str) -> Optional[float]:
         logger.warning("MCP config %s must be positive; ignoring %r", key, raw)
         return None
     return seconds or None
+
+
+# clawbro-local (2026-11-18): a stdio server with no idle_timeout_seconds of its own recycles after 15
+# idle minutes (0 keeps it up for good), so a server added without lifecycle settings can't sit resident
+# in every Hermes process. HTTP servers never recycle.
+_DEFAULT_STDIO_IDLE_TIMEOUT_SECONDS = 900.0
+
+
+def _resolve_idle_timeout_seconds(config: dict) -> Optional[float]:
+    """The configured ``idle_timeout_seconds``, else the stdio default (None for HTTP servers)."""
+    lifecycle = config.get("lifecycle") if isinstance(config.get("lifecycle"), dict) else {}
+    if "url" in config or config.get("idle_timeout_seconds") is not None \
+            or lifecycle.get("idle_timeout_seconds") is not None:
+        return _get_lifecycle_seconds(config, "idle_timeout_seconds")
+    return _DEFAULT_STDIO_IDLE_TIMEOUT_SECONDS

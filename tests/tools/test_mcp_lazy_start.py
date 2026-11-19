@@ -98,7 +98,7 @@ class TestLazyMcpRegistration:
         mock_run.assert_called_once()
 
     def test_non_lazy_server_never_touches_cache(self):
-        config = {"playwright": {"command": "npx", "args": []}}
+        config = {"playwright": {"command": "npx", "args": [], "lazy": False}}
         with patch("tools.mcp_tool._MCP_AVAILABLE", True), \
              patch("tools.mcp_schema_cache.get_cached_entry") as mock_get, \
              patch("tools.mcp_tool_loop._ensure_mcp_loop"), \
@@ -370,3 +370,19 @@ class TestLazyMcpStatus:
                 status["playwright"]["connected"]) == ("lazy", len(cached), False)
         assert status["eager"]["status"] == "configured" and status["eager"]["tools"] == 0
         assert status["live"]["status"] == "connected" and status["live"]["tools"] == 2
+
+
+class TestLocalLazyAndIdleDefaults:
+    """clawbro-local defaults: lazy unless ``lazy: false``; stdio servers recycle after 900 idle seconds."""
+
+    def test_lazy_is_the_default_and_opts_out(self):
+        assert _mcp_discovery._resolve_server_lazy("s", {"command": "npx"}) is True
+        assert _mcp_discovery._resolve_server_lazy("s", {"command": "npx", "lazy": False}) is False
+
+    def test_stdio_idle_default_and_explicit_values(self):
+        from tools.mcp_tool_common import _resolve_idle_timeout_seconds
+
+        assert _resolve_idle_timeout_seconds({"command": "npx"}) == 900.0
+        assert _resolve_idle_timeout_seconds({"command": "npx", "idle_timeout_seconds": 0}) is None
+        assert _resolve_idle_timeout_seconds({"command": "npx", "lifecycle": {"idle_timeout_seconds": 60}}) == 60.0
+        assert _resolve_idle_timeout_seconds({"url": "https://mcp.example"}) is None
