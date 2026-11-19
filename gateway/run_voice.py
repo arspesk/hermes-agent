@@ -261,9 +261,10 @@ class GatewayVoiceMixin:
         # `mom` profile's dedicated Chatterbox Multilingual setup for
         # that instead.
         try:
-            subprocess.Popen(
+            subprocess.Popen(  # noqa: ASYNC220 -- fire-and-forget spawn; Popen returns immediately and callers need the Popen object
                 [sys.executable, "/Users/clawbro/.hermes/scripts/kokoro_server_ctl.py", "start"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                # detached-spawn: ok — one-shot kokoro_server_ctl.py; the on-demand TTS server it manages must outlive this gateway call
                 start_new_session=True,
             )
         except Exception as e:
@@ -285,9 +286,10 @@ class GatewayVoiceMixin:
         # footprint now that the voice session is over (mini is RAM-tight,
         # this is the other half of the on-demand start in join above).
         try:
-            subprocess.Popen(
+            subprocess.Popen(  # noqa: ASYNC220 -- fire-and-forget spawn; Popen returns immediately and callers need the Popen object
                 [sys.executable, "/Users/clawbro/.hermes/scripts/kokoro_server_ctl.py", "stop"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                # detached-spawn: ok — one-shot kokoro_server_ctl.py; the on-demand TTS server it manages must outlive this gateway call
                 start_new_session=True,
             )
         except Exception as e:
