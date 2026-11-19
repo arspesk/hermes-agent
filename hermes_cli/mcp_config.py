@@ -445,7 +445,18 @@ def _probe_single_server(
     # surfacing as a retry that re-opens a second authorization against the same callback port.
     config["connect_timeout"] = connect_timeout
 
-    _ensure_mcp_loop()
+    from tools import mcp_tool as _core
+
+    # Count under the lock _stop_mcp_loop(only_if_idle=True) checks, BEFORE ensuring the loop: a
+    # concurrent probe's finally can then no longer stop the loop out from under this one.
+    with _core._lock:
+        _core._probes_in_flight += 1
+    try:
+        _ensure_mcp_loop()
+    except BaseException:
+        with _core._lock:
+            _core._probes_in_flight -= 1
+        raise
     tools_found: list[tuple[str, str]] = []
 
     async def _probe():
@@ -521,6 +532,8 @@ def _probe_single_server(
             redacted.failure_class = probe_failure_class(exc)  # type: ignore[attr-defined]
         raise redacted from None
     finally:
+        with _core._lock:
+            _core._probes_in_flight -= 1
         _stop_mcp_loop_if_idle()
     return tools_found
 

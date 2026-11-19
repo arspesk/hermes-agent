@@ -111,3 +111,84 @@ class TestProbeMcpServerTools:
         assert "github" in result
         assert "disabled_one" not in result
         assert "disabled_one" not in connect_calls
+
+
+def _stop_loop():
+    from tools.mcp_tool_loop import _stop_mcp_loop
+    _stop_mcp_loop()
+
+
+class TestConcurrentProbes:
+    """The Desktop MCP page probes every server at once on the process-global MCP loop."""
+
+    def test_early_finisher_does_not_cancel_slower_probe(self):
+        import threading
+
+        import tools.mcp_tool as mcp
+        from hermes_cli.mcp_config import _probe_single_server
+
+        mcp._servers.clear()
+        mcp._server_connecting.clear()
+        mcp._probes_in_flight = 0
+        mcp._mcp_loop = mcp._mcp_thread = None
+
+        slow_started = threading.Event()
+        fast_done = threading.Event()
+        slow_gate = threading.Event()
+
+        async def fake_connect(name, config):
+            if name == "slow":
+                slow_started.set()
+                # Hold the probe open until the fast one has fully finished (incl. its loop-stop check).
+                await asyncio.get_running_loop().run_in_executor(None, slow_gate.wait, 10)
+            return SimpleNamespace(
+                _tools=[SimpleNamespace(name=f"{name}_tool", description="")],
+                shutdown=AsyncMock(),
+            )
+
+        results = {}
+
+        def run(name):
+            try:
+                results[name] = _probe_single_server(name, {"url": "https://x.example/mcp"}, 5)
+            except BaseException as exc:  # CancelledError is a BaseException
+                results[name] = exc
+            if name == "fast":
+                fast_done.set()
+
+        try:
+            with patch("tools.mcp_tool_discovery._connect_server", fake_connect):
+                slow = threading.Thread(target=run, args=("slow",))
+                slow.start()
+                assert slow_started.wait(10)
+                run("fast")
+                assert fast_done.is_set()
+                # fast's finally ran the idle check: the loop must still be up for slow.
+                assert mcp._mcp_loop is not None and mcp._mcp_loop.is_running()
+                slow_gate.set()
+                slow.join(15)
+        finally:
+            slow_gate.set()
+            _stop_loop()
+
+        assert results["fast"] == [("fast_tool", "")]
+        assert results["slow"] == [("slow_tool", "")]
+        assert mcp._probes_in_flight == 0
+        assert mcp._mcp_loop is None  # last probe out stopped the loop
+
+    def test_probe_counter_released_on_failure(self):
+        import tools.mcp_tool as mcp
+        from hermes_cli.mcp_config import _probe_single_server
+
+        mcp._probes_in_flight = 0
+
+        async def boom(name, config):
+            raise RuntimeError("nope")
+
+        try:
+            with patch("tools.mcp_tool_discovery._connect_server", boom):
+                with pytest.raises(Exception, match="nope"):
+                    _probe_single_server("x", {"url": "https://x.example/mcp"}, 5)
+        finally:
+            _stop_loop()
+        assert mcp._probes_in_flight == 0

@@ -474,3 +474,57 @@ class TestSiblingProbeConsumersRedact:
         _assert_fully_redacted(out)
         assert "Authentication failed" in out
         assert "Bearer ***" in out
+
+
+class TestTestEndpointCancelledProbe:
+    def _run(self, monkeypatch, probe):
+        import asyncio
+
+        from hermes_cli import mcp_config
+        from hermes_cli.web_routers import mcp as router
+
+        monkeypatch.setattr(mcp_config, "_get_mcp_servers", lambda: {"ink": {"url": "https://mcp.example/mcp"}})
+        monkeypatch.setattr(mcp_config, "_probe_single_server", probe)
+        return asyncio.run(router.test_mcp_server("ink", None))
+
+    def test_cancelled_probe_returns_ok_false_not_500(self, monkeypatch):
+        import concurrent.futures
+
+        def cancelled(*a, **k):
+            raise concurrent.futures.CancelledError()
+
+        result = self._run(monkeypatch, cancelled)
+        assert result["ok"] is False
+        assert result["tools"] == []
+        assert result["error"]
+
+    def test_cancelling_the_request_task_still_propagates(self, monkeypatch):
+        import asyncio
+        import threading
+
+        from hermes_cli import mcp_config
+        from hermes_cli.web_routers import mcp as router
+
+        release = threading.Event()
+        started = threading.Event()
+
+        def slow(*a, **k):
+            started.set()
+            release.wait(5)
+            return []
+
+        monkeypatch.setattr(mcp_config, "_get_mcp_servers", lambda: {"ink": {"url": "https://mcp.example/mcp"}})
+        monkeypatch.setattr(mcp_config, "_probe_single_server", slow)
+
+        async def scenario():
+            task = asyncio.ensure_future(router.test_mcp_server("ink", None))
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                release.set()
+
+        asyncio.run(scenario())

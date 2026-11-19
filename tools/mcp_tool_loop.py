@@ -221,8 +221,8 @@ def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:
     """Stop the background event loop and join its thread."""
     from tools import mcp_tool as _origin
     with _core._lock:
-        if only_if_idle and (_core._servers or _core._server_connecting):
-            logger.debug("Leaving MCP event loop running; active servers are registered or connecting")
+        if only_if_idle and (_core._servers or _core._server_connecting or _core._probes_in_flight):
+            logger.debug("Leaving MCP event loop running; servers are registered or connecting, or a probe is in flight")
             return False
         loop, thread = _origin._mcp_loop, _origin._mcp_thread
         _origin._mcp_loop = _origin._mcp_thread = None

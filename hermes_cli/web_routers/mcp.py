@@ -232,10 +232,14 @@ async def test_mcp_server(name: str, profile: Optional[str] = None):
 
     try:  # probe blocks on a dedicated MCP event loop — keep it off the FastAPI loop
         tools, token_present = await asyncio.to_thread(_secret_scoped(profile, _probe))
-    except Exception as exc:
+    except (Exception, asyncio.CancelledError) as exc:
+        # A probe cancelled on the MCP loop (its drain/stop) surfaces as CancelledError, a
+        # BaseException that would otherwise 500. Still honour a cancel of this request task.
+        if isinstance(exc, asyncio.CancelledError) and (task := asyncio.current_task()) and task.cancelling():
+            raise
         from hermes_cli.mcp_config import redact_mcp_probe_text
 
-        return {"ok": False, "error": redact_mcp_probe_text(exc), "tools": []}
+        return {"ok": False, "error": redact_mcp_probe_text(exc) or "Probe cancelled", "tools": []}
     if not token_present:
         return {"ok": False, "error": "OAuth authentication required — no token found.", "tools": []}
     # Optional per-tool schema size (chars) for the desktop's cost overlay;

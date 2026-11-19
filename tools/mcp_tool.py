@@ -513,6 +513,9 @@ _server_scope_keys: dict[Any, Optional[str]] = {}
 # authoritative for connection teardown; this set preserves visibility for shared connections.
 _server_tool_scopes: dict[Any, set] = {}
 _server_connecting: set = set()
+# One-shot probes in flight (hermes_cli.mcp_config._probe_single_server). Probe servers are never in
+# _servers, so without this the first probe to finish stops the loop under every concurrent one.
+_probes_in_flight: int = 0
 _server_connect_errors: dict[Any, str] = {}
 # adopter scope -> server names whose shared connection an owner's scoped shutdown tore down;
 # drained by the next discovery pass so the adopter is re-registered (see mcp_tool_lifecycle).
