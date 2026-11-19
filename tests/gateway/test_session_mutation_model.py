@@ -232,7 +232,9 @@ def test_desktop_pick_resolves_a_provider_added_after_the_session_and_freezes_on
             'models': {'switched': {'context_length': 100000}}}}
         assert frozen['model']['provider'] == 'loop' and frozen['model']['key_env'] == 'LOOP_KEY'
         assert frozen['model']['default'] == 'switched'
-        # Nothing else in the frozen config moved.
+        # Nothing else in the frozen config moved. Local deviation (group O, luna guard 7c456f08c9): a model pick
+        # also records ``session_pins.model`` so the guard never rewrites a deliberate pick; it is the only extra.
+        assert frozen.pop('session_pins') == {'model': True}
         assert {k: v for k, v in frozen.items() if k not in ('model', 'providers')} == \
             {k: v for k, v in frozen_before.items() if k not in ('model', 'providers')}
         assert 'providers' not in frozen_before
