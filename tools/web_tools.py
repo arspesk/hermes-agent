@@ -181,7 +181,17 @@ def _get_search_backend() -> str:
     pin = _configured_backend("search_backend")
     if pin and pin != NOUS_MANAGED_PROVIDER:
         return pin
-    return "perplexity" if _managed_web_search() else _get_backend()
+    if _managed_web_search():
+        return "perplexity"
+    backend = _get_backend()
+    # clawbro-local (2026-11-19): autodetect picks a URL-only (self-hosted) Firecrawl before SearXNG, but
+    # Firecrawl Local has no /v2/search (501). A launch that reads no config (--ignore-user-config, the
+    # hermes-trader-live workers) then paid a failed call plus the keyless rescue on every search. Only the
+    # never-configured path is rerouted; a stored web.backend keeps its honest error.
+    if (backend == "firecrawl" and not _configured_backend() and read_selection("web") is None
+            and not _has_env("FIRECRAWL_API_KEY") and _has_env("FIRECRAWL_API_URL") and _has_env("SEARXNG_URL")):
+        return "searxng"
+    return backend
 
 
 def _get_extract_backend() -> str:
