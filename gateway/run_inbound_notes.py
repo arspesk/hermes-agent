@@ -37,10 +37,22 @@ def strip_wake_agent_note(event: Any, message_text: Any) -> Any:
     It keeps riding ``message_text`` (and the replay-only ``api_content`` sidecar). Honoured only
     on internal events: a platform message cannot carry gateway metadata into this seam."""
     from gateway.wake import WAKE_AGENT_NOTE_KEY, WAKE_AGENT_NOTE_SEPARATOR
-    note = (getattr(event, "metadata", None) or {}).get(WAKE_AGENT_NOTE_KEY)
-    if not getattr(event, "internal", False) or not note or not isinstance(message_text, str):
+    metadata = getattr(event, "metadata", None) or {}
+    note = metadata.get(WAKE_AGENT_NOTE_KEY)
+    if not getattr(event, "internal", False) or not isinstance(message_text, str):
         return message_text
-    return message_text.removesuffix(f"{WAKE_AGENT_NOTE_SEPARATOR}{note}")
+    if note:
+        return message_text.removesuffix(f"{WAKE_AGENT_NOTE_SEPARATOR}{note}")
+    # Session-FIFO wake: the authority admits only allowlisted metadata, so the note key does not
+    # survive; the card the producer named (display_text == the human block) is what stays. A model
+    # text of ``<card><separator><anything>`` is that wake: persist the card alone. (A human block
+    # over the card limit is truncated in the card, matches nothing here, and keeps the old behaviour.)
+    from gateway.response_filters import INTERNAL_NOTIFICATION_DISPLAY_KIND
+    card = metadata.get("display_text")
+    if (metadata.get("display_kind") == INTERNAL_NOTIFICATION_DISPLAY_KIND and isinstance(card, str)
+            and card.strip() and message_text.startswith(f"{card}{WAKE_AGENT_NOTE_SEPARATOR}")):
+        return card
+    return message_text
 
 
 def durable_inbound_text(event: Any, message_text: Any) -> Any:
