@@ -56,6 +56,8 @@ export interface CatalogEntry {
 const CATALOG_BASE = 'https://nousresearch.github.io/hermes-agent/docs/api'
 /** A download with no new bytes for this long is aborted (inactivity, not total time). */
 const CATALOG_STALL_MS = 60_000
+/** Category of a row that names none. */
+export const UNCATEGORIZED = 'uncategorized'
 const text = (value: unknown): string => (typeof value === 'string' ? value : '')
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter(v => typeof v === 'string') : [])
 
@@ -131,7 +133,7 @@ function catalogEntry(kind: CatalogKind, row: any): CatalogEntry {
   const source = text(kind === 'plugins' ? row.tier : row.source)
   const identifier = text(row.identifier) || rawName
   const caps = row.capabilities ?? {}
-  const category = text(row.category) || 'uncategorized'
+  const category = text(row.category) || UNCATEGORIZED
   const categoryLabel = text(row.categoryLabel) || category
   const tags = strings(row.tags)
   const tools = strings(caps.providesTools)

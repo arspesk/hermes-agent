@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { CatalogEntry } from './catalog-data'
-import { type CatalogFacets, catalogSortOptions, catalogSources, EMPTY_FACETS, filterCatalog, sortCatalog } from './catalog-query'
+import { type CatalogFacets, catalogSortOptions, catalogSources, EMPTY_FACETS, filterCatalog, installedFirst, sortCatalog } from './catalog-query'
 
 const entry = (name: string, source: string) => ({ id: name, name, source, category: 'tools', tags: [], search: name }) as unknown as CatalogEntry
 
@@ -52,5 +52,11 @@ describe('installed-skill usage and updates', () => {
 
   it('narrows to entries with an update', () => {
     expect(filterCatalog(rows, { ...EMPTY_FACETS, updatesOnly: true }, '', () => true, 'skills').map(row => row.name)).toEqual(['hot'])
+  })
+
+  it('lifts installed entries ahead of the feed, each group in its order', () => {
+    const installed = new Set(['rare', 'also'])
+
+    expect(installedFirst(rows, row => installed.has(row.name)).map(row => row.name)).toEqual(['rare', 'also', 'feed', 'hot'])
   })
 })

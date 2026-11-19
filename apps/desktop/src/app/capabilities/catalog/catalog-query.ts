@@ -104,6 +104,18 @@ export function sortCatalog(entries: CatalogEntry[], sort: CatalogSort, kind: Ca
   return [...entries].sort((a, b) => time.get(b.id)! - time.get(a.id)! || a.name.localeCompare(b.name))
 }
 
+/** Installed entries first, each group in its own order. */
+export function installedFirst(entries: CatalogEntry[], isInstalled: (entry: CatalogEntry) => boolean) {
+  const installed: CatalogEntry[] = []
+  const rest: CatalogEntry[] = []
+
+  for (const entry of entries) {
+    ;(isInstalled(entry) ? installed : rest).push(entry)
+  }
+
+  return [...installed, ...rest]
+}
+
 /** First `limit` entries sharing a category or tag with `entry`; stops early on large feeds. */
 export function relatedEntries(entries: CatalogEntry[], entry: CatalogEntry, limit: number) {
   const matches: CatalogEntry[] = []

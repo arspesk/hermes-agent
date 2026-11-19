@@ -18,7 +18,7 @@ import { CapabilitySearch } from '../ui/capability-search'
 import { CatalogAddButton } from './catalog-add-button'
 import { CatalogAlert } from './catalog-alert'
 import { CatalogCard, type CatalogCardVariant } from './catalog-card'
-import { type CatalogEntry, type CatalogKind, useCatalog } from './catalog-data'
+import { type CatalogEntry, type CatalogKind, UNCATEGORIZED, useCatalog } from './catalog-data'
 import { CatalogDetail } from './catalog-detail'
 import { CatalogDetailDialog } from './catalog-detail-dialog'
 import { CatalogDiscovery } from './catalog-discovery'
@@ -33,6 +33,7 @@ import {
   catalogSources,
   catalogTags,
   filterCatalog,
+  installedFirst,
   relatedEntries, sortCatalog } from './catalog-query'
 import { $catalogCardView } from './store'
 import { useCatalogFilters } from './use-catalog-filters'
@@ -70,7 +71,9 @@ const CATALOG_MASONRY = true
 
 /** Merge the public feed with installed rows: a catalog entry that matches an
  *  installed one takes the installed id (so selection and install state line
- *  up); installed rows with no catalog match are appended. */
+ *  up) and the installed category (most feed rows file under "other", so the
+ *  skill would drop out of its own category filter); installed rows with no
+ *  catalog match are appended. */
 function mergeInstalled(
   data: CatalogEntry[],
   installedEntries: CatalogEntry[],
@@ -93,11 +96,14 @@ function mergeInstalled(
     }
 
     seen.add(installed.id)
+    const categorized = installed.category !== UNCATEGORIZED
 
     return [
       {
         ...entry,
         id: installed.id,
+        category: categorized ? installed.category : entry.category,
+        categoryLabel: categorized ? installed.categoryLabel : entry.categoryLabel,
         version: installed.version || entry.version,
         locked: installed.locked,
         usage: installed.usage,
@@ -374,9 +380,11 @@ export const CatalogBrowser = memo(function CatalogBrowser({
   const filtered = sortCatalog(filterCatalog(visible, facets, deferredQuery, isInstalled, kind), sort, kind)
 
   const discover = isDiscoverView(facets, deferredQuery, kind, sort)
-  const pageOrder = filtered
+  // Feed order puts installed rows with no feed match after the whole feed, so a
+  // narrowed grid (one category of hundreds) would page the user's own skills out.
+  const pageOrder = !discover && sort === 'discover' ? installedFirst(filtered, isInstalled) : filtered
 
-  const selected = visible.find(entry => entry.id === selectedId) ?? filtered[0]
+  const selected = visible.find(entry => entry.id === selectedId) ?? pageOrder[0]
   const related = detailRelated(filtered, selected, !cardView || detailOpen)
 
   const searchFor = (value: string) => {
@@ -505,7 +513,7 @@ export const CatalogBrowser = memo(function CatalogBrowser({
                     {discover ? (
                       <CatalogDiscovery actions={actions} byCategory={facets.categories.length > 1} card={card} entries={filtered} kind={kind} narrowed={facets.sources.length > 0 || facets.categories.length > 1} onCategory={filters.chooseCategory} />
                     ) : (
-                      <CatalogFilteredCards card={card} entries={filtered.slice(0, limit)} more={filtered.length > limit} onMore={() => setLimit(value => value + PAGE_SIZE)} />
+                      <CatalogFilteredCards card={card} entries={pageOrder.slice(0, limit)} more={pageOrder.length > limit} onMore={() => setLimit(value => value + PAGE_SIZE)} />
                     )}
                   </div>
                 </div>
@@ -526,7 +534,7 @@ export const CatalogBrowser = memo(function CatalogBrowser({
               >
                 <MasterDetail resizeId="capabilities-split" split="wide">
                   <ListColumn key={`${filterKey}:${deferredQuery}`}>
-                    {filtered.slice(0, limit).map(entry => (
+                    {pageOrder.slice(0, limit).map(entry => (
                       <CatalogListRow
                         entry={entry}
                         installed={isInstalled(entry)}
@@ -539,7 +547,7 @@ export const CatalogBrowser = memo(function CatalogBrowser({
                         selected={entry.id === selected.id}
                       />
                     ))}
-                    {filtered.length > limit && <CatalogMoreButton onMore={() => setLimit(value => value + PAGE_SIZE)} />}
+                    {pageOrder.length > limit && <CatalogMoreButton onMore={() => setLimit(value => value + PAGE_SIZE)} />}
                   </ListColumn>
                   <DetailColumn footer={c.snapshotHint}>
                     <div className="sm:hidden">

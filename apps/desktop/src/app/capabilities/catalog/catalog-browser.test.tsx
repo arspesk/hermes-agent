@@ -138,3 +138,53 @@ it('shares the saved layout choice when moving between Skills and Plugins', () =
   fireEvent.click(screen.getByRole('button', { name: 'Card view' }))
   expect($catalogCardView.get()).toBe(true)
 })
+
+describe('installed skills in a category filter', () => {
+  function setupInstalled() {
+    const feed = parseCatalog(
+      'skills',
+      [
+        { name: 'alpha', category: 'other' },
+        { name: 'beta', category: 'voice' },
+        { name: 'gamma', category: 'voice' }
+      ].map(row => ({ ...row, identifier: `official/${row.name}`, source: 'official', description: `${row.name} workflow` }))
+    )
+
+    const installed = parseCatalog('skills', [
+      { name: 'alpha', category: 'memory', source: 'local' },
+      { name: 'mine', category: 'voice', source: 'local' }
+    ]).map(entry => ({ ...entry, id: `installed:${entry.name}`, installIdentifier: null }))
+
+    queryClient.setQueryData(['public-catalog', 'skills'], feed)
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CatalogBrowser
+          installedEntries={installed}
+          isInstalled={entry => entry.id.startsWith('installed:')}
+          kind="skills"
+          matchInstalled={entry => installed.find(row => row.name === entry.name)}
+          onInstall={vi.fn()}
+        />
+      </QueryClientProvider>
+    )
+  }
+
+  it('files a matched skill under its installed category, not the feed row’s', async () => {
+    setupInstalled()
+    expect(screen.queryByRole('button', { name: /^Other/ })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: /^Memory/, pressed: false }))
+
+    await waitFor(() => expect(screen.getAllByRole('article')).toHaveLength(1))
+    expect(card('alpha')).toBeTruthy()
+  })
+
+  it('lists installed skills first in a one-category grid', async () => {
+    setupInstalled()
+    fireEvent.click(screen.getByRole('button', { name: /^Voice/, pressed: false }))
+
+    await waitFor(() => expect(screen.getAllByRole('article')).toHaveLength(3))
+    expect(screen.getAllByRole('article').indexOf(card('mine'))).toBe(0)
+  })
+})
