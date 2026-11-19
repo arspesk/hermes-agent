@@ -1451,7 +1451,10 @@ class TestSafeCopyDb:
         src.write_bytes(b"last main-file snapshot")
         dst.write_bytes(b"partial")
 
-        clock = iter((100.0, 100.5, 101.1))
+        # time is process-global: leaked daemon threads/loggers from earlier tests also read
+        # monotonic(), so hold the last tick instead of raising StopIteration.
+        import itertools
+        clock = itertools.chain((100.0, 100.5, 101.1), itertools.repeat(101.1))
 
         class FakeSourceConnection:
             def backup(self, _destination, *, pages, progress, sleep):
