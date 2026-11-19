@@ -624,39 +624,6 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
         row = self._read_one("SELECT role FROM messages WHERE id = ? AND session_id = ? AND active = 1", (int(row_id), session_id))
         return row[0] if row else None
 
-    def _carry_parent_timestamps(self, conn, parent_session_id: str, messages: list[dict[str, Any]]) -> None:
-        """Adopt the durable parent row's timestamp onto carried handoff rows so the re-inserted child row keeps
-        the original's display identity (see _display_dedupe_key). Idempotent; never overwrites a timestamp the
-        dict already carries; rows with no match keep their caller-supplied/now_ts value.
-
-        Content identity = _display_dedupe_key's content key minus the timestamp (role, encoded content,
-        tool_call_id, encoded tool_calls, tool_name). Donors are the parent's ACTIVE rows, consumed first-match-wins in id
-        order so two identical-content turns cannot both grab the same parent row. Best-effort: on any error
-        the insert falls back to today's behavior (publish-time stamp) and never breaks publish.
-        """
-        try:
-            candidates = [i for i, msg in enumerate(messages)
-                if isinstance(msg, dict) and coerce_epoch(msg.get("timestamp"), field="message timestamp") is None]
-            if not candidates:
-                return
-            donors: dict[tuple[Any, ...], list[Any]] = {}
-            for row in conn.execute(
-                    "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name FROM messages "
-                    "WHERE session_id = ? AND active = 1 ORDER BY id", (parent_session_id,)).fetchall():
-                donors.setdefault((row["role"], row["content"], row["tool_call_id"], row["tool_calls"],
-                    row["tool_name"]), []).append(row["timestamp"])
-            for i in candidates:
-                msg = messages[i]
-                tool_calls = _parse_tool_calls(msg.get("tool_calls"))
-                key = (msg.get("role", "unknown"), self._encode_content(msg.get("content")),
-                    msg.get("tool_call_id"), json.dumps(tool_calls) if tool_calls else None,
-                    _scrub_surrogates(msg.get("tool_name")))
-                queue = donors.get(key)
-                if queue:
-                    msg["timestamp"] = queue.pop(0)
-        except Exception:
-            return  # Best-effort: a failed carry falls back to the publish-time stamp, never breaks publish.
-
     def _insert_message_rows(self, conn, session_id: str, messages: list[dict[str, Any]], *,
                              prune_checkpoints: bool = True) -> tuple[int, int]:
         """Insert *messages* as fresh active rows in the caller's txn -> ``(inserted, tool_call_count)``.
@@ -888,6 +855,7 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
         # durable row's timestamp so display dedupe still collapses generations. Donors are active-only;
         # the rewound/archived originals above never donate, so this is a no-op for a clean compaction.
         self._carry_parent_timestamps(conn, session_id, compacted_messages)
+        self._carry_durable_content(conn, compacted_messages)
         inserted, tool_calls_total = self._insert_message_rows(conn, session_id, compacted_messages)
         if clone_ids:
             _ids, unseen_tool_calls = self._tail_rows_after_watermark(
@@ -1023,6 +991,7 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
         # durable row's timestamp so display dedupe still collapses generations. Donors are active-only;
         # the rewound/archived originals above never donate, so this is a no-op for a clean compaction.
         self._carry_parent_timestamps(conn, session_id, compacted_messages)
+        self._carry_durable_content(conn, compacted_messages)
         inserted, tool_calls_total = self._insert_message_rows(conn, session_id, compacted_messages)
         if clone_ids:
             self._clone_message_rows(conn, clone_ids)
@@ -1104,18 +1073,35 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
             "UPDATE messages SET active = 0 WHERE session_id = ? AND display_kind = ? AND active = 1",
             (session_id, _scrub_surrogates(display_kind)))
 
-    def _display_dedupe_key(self, row) -> tuple[Any, ...]:
-        """Historical display identity, including normalized live content from user handoff carriers."""
+    @classmethod
+    def _display_dedupe_content(cls, row) -> Any:
+        """The content half of the display identity: a user handoff carrier compares by its live view."""
         dedupe_content = row["content"]
         if row["role"] == "user":
             handoff, live_view = split_user_originated_turn({
-                "role": "user", "content": self._decode_content(row["content"]),
+                "role": "user", "content": cls._decode_content(row["content"]),
                 "display_kind": row["display_kind"],
-                "display_metadata": self._decode_display_metadata(row["display_metadata"])})
+                "display_metadata": cls._decode_display_metadata(row["display_metadata"])})
             if handoff is not None and live_view is not None:
-                dedupe_content = self._encode_content(live_view.get("content"))
-        return _stable_tool_key(row) or (
-            row["role"], dedupe_content, row["timestamp"], row["tool_call_id"], row["tool_calls"], row["tool_name"])
+                dedupe_content = cls._encode_content(live_view.get("content"))
+        return dedupe_content
+
+    def _display_dedupe_key(self, row) -> tuple[Any, ...]:
+        """Historical display identity, including normalized live content from user handoff carriers."""
+        return _stable_tool_key(row) or (row["role"], self._display_dedupe_content(row), row["timestamp"],
+                                         row["tool_call_id"], row["tool_calls"], row["tool_name"])
+
+    @classmethod
+    def _display_row_has_content(cls, row) -> bool:
+        """True when a copy carries real content (a carrier's live view counts; ``""`` does not)."""
+        content = cls._display_dedupe_content(row)
+        return bool(content.strip()) if isinstance(content, str) else bool(
+            content) if isinstance(content, (list, dict)) else content is not None
+
+    @classmethod
+    def _display_preference(cls, row) -> tuple[Any, ...]:
+        """Live first, then real content (an emptied carry must not displace the original), then newest."""
+        return (row["active"], cls._display_row_has_content(row), row["id"])
 
     def _is_model_only_row(self, row) -> bool:
         """Python twin of :data:`DISPLAY_VISIBLE_SQL`."""
@@ -1127,18 +1113,17 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
         return hashlib.sha256(repr(key).encode("utf-8", "surrogatepass")).digest()
 
     @staticmethod
-    def _fold_summary_carrier(row, key: Any, first_by_uid: dict) -> Any:
-        """The display identity both display reads give *row*, scanning rows in ``id`` order.
+    def _fold_display_uid(row, key: Any, first_by_uid: dict) -> Any:
+        """The display identity every copy of one logical message shares (rows scanned in ``id`` order).
 
-        A compaction carrier keeps its message's ``message_uid`` but not its content (the prior tail
-        wrapped around the summary), so it is a copy of the first row with that uid: shown once."""
+        A carry repeats the original's ``message_uid``/``timestamp`` but may not repeat its content (a
+        handoff carrier, a lost media part, an emptied copy), so a copy folds into the first row with
+        that identity. A uid reused at a NEW timestamp is a real edit; tool results keep their content
+        key (``later_tool_copy_ids`` keeps the archived original visible); no uid keeps the content key."""
         uid = row["message_uid"]
-        if not uid:
+        if not uid or row["role"] == "tool":
             return key
-        if row["_compressed_summary"]:
-            return first_by_uid.get(uid, key)
-        first_by_uid.setdefault(uid, key)
-        return key
+        return first_by_uid.setdefault((uid, row["timestamp"]), key)
 
     def _dedupe_display_generations(self, rows, *, drop_removed: bool = False, first_ids: Optional[dict] = None):
         """Collapse compaction generations so each logical message appears once (the protected tail is copied
@@ -1155,7 +1140,7 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
         Storage interface: port as ``display_generations`` (``first_ids`` is ``session.transcript``'s)."""
         seen: dict[tuple[Any, ...], Any] = {}
         first_id: dict[tuple[Any, ...], int] = {}
-        uid_key: dict[Any, tuple[Any, ...]] = {}  # message_uid -> the display key of its first copy
+        uid_key: dict[Any, tuple[Any, ...]] = {}  # (message_uid, timestamp) -> its first copy's display key
         removed: dict[Any, bool] = {}  # copy identity -> its newest copy is removed (rows come in id order)
         identities: dict[tuple[Any, ...], list[Any]] = {}
         removed_ts: set[Any] = set()
@@ -1187,11 +1172,12 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
             if self._is_model_only_row(row) or row["id"] in later_copies:
                 continue
             key = key or self._display_dedupe_key(row)
-            # Only the summary carrier folds by uid: other rewritten copies (a pruned tool stub) must keep
-            # their archived original visible.
-            key = self._fold_summary_carrier(row, key, uid_key)
+            # Every copy of one logical message folds by its durable uid: a compaction carry can
+            # change the content (a handoff carrier, a lost media part, an emptied copy) while the
+            # uid and timestamp survive, and those twins must still paint once (#137287/#155151).
+            key = self._fold_display_uid(row, key, uid_key)
             cur = seen.get(key)
-            if cur is None or (row["active"], row["id"]) > (cur["active"], cur["id"]):
+            if cur is None or self._display_preference(row) > self._display_preference(cur):
                 seen[key] = row
                 identities[key] = copies
             first_id[key] = min(first_id.get(key, row["id"]), row["id"])
@@ -1215,7 +1201,7 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
         on one definition of a logical message; the live copy wins its group via the read
         path's ``ORDER BY candidate.active DESC, candidate.id DESC``. Writes only on drift."""
         first_id: dict[bytes, int] = {}
-        uid_identity: dict[str, bytes] = {}  # message_uid -> its first copy's identity (the carrier rule)
+        uid_identity: dict[Any, bytes] = {}  # (message_uid, timestamp) -> its first copy's identity
         last_id = 0
         while True:
             rows = conn.execute(
@@ -1229,7 +1215,7 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
             updates = []
             for row in rows:
                 last_id = row["id"]
-                identity = self._fold_summary_carrier(
+                identity = self._fold_display_uid(
                     row, self._display_identity(self._display_dedupe_key(row)), uid_identity)
                 # A row already holding this identity keeps its stored slot (an in-place prune changes a
                 # row's content, not its place); otherwise the slot is the identity's first row.
@@ -1329,8 +1315,8 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
                 msg.pop(key)
         return msg
 
-    @staticmethod
-    def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = None,
+    @classmethod
+    def _display_rows_from_conn(cls, conn, session_id: str, *, limit: Optional[int] = None,
                                 offset: int = 0, latest: bool = False, after: Optional[int] = None):
         """One display-history projection for normal reads and transactional verification. *after*: keyset
         paging past that ``display_order`` (before it when *latest*).
@@ -1338,7 +1324,7 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
         Storage interface: port as ``display_rows_page`` (``after`` is ``session.transcript``'s keyset)."""
         direction = "DESC" if latest else "ASC"
         keyset = "" if after is None else f" AND display_order {'<' if latest else '>'} {int(after)}"
-        return conn.execute(
+        rows = conn.execute(
             f"""WITH page AS (
                    SELECT display_order FROM messages
                    WHERE session_id = ? AND (active = 1 OR compacted = 1){DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql("messages")}{keyset}
@@ -1356,14 +1342,36 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
                ORDER BY page.display_order ASC""",
             (session_id, -1 if limit is None else limit, offset, session_id),
         ).fetchall()
+        # A compaction rewrite can leave one message_uid in two display_order slots (a carried copy whose
+        # content changed while the uid/timestamp survived, #137287/#155151). Fold twins here, keeping the
+        # first slot and preferring live, real content; no uid keeps its slot. Page-local by design.
+        first_slot: dict[Any, int] = {}
+        out: list[Any] = []
+        for row in rows:
+            uid = row["message_uid"]
+            if not uid or row["role"] == "tool":
+                out.append(row)
+                continue
+            fold_key = (uid, row["timestamp"])
+            at = first_slot.get(fold_key)
+            if at is None:
+                first_slot[fold_key] = len(out)
+                out.append(row)
+            elif cls._display_preference(row) > cls._display_preference(out[at]):
+                out[at] = row
+        return out
 
     def display_message_count(self, session_id: str) -> int:
-        """Rows a display read of this segment paints: one per ``display_order`` group of
-        ``_display_rows_from_conn``'s set. Unindexed legacy rows count as one group (the read
-        backfills them), so the count is zero exactly when the read paints nothing."""
+        """Rows a display read of this segment paints: one per ``display_order`` group, folded again by
+        ``message_uid`` the way ``_display_rows_from_conn`` folds same-uid twins. Unindexed legacy rows
+        count as one group (the read backfills them), so the count is zero exactly when the read paints
+        nothing."""
         row = self._read_one(
-            "SELECT COUNT(*) FROM (SELECT DISTINCT display_order FROM messages WHERE session_id = ?"
-            f"{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql('messages')})", (session_id,))
+            "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE session_id = ?"
+            f"{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql('messages')} "
+            "GROUP BY CASE WHEN message_uid IS NOT NULL AND message_uid != '' AND role != 'tool' "
+            "THEN 'u:' || message_uid || ':' || timestamp ELSE 'o:' || COALESCE(display_order, id) END)",
+            (session_id,))
         return int(row[0])
 
     def _display_messages_from_conn(self, conn, session_id: str) -> Optional[list[dict[str, Any]]]:
