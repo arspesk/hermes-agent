@@ -493,6 +493,28 @@ def _backdate_comments(conn, tid, seconds=60):
         )
 
 
+def _reopen_done(conn, task_id, *, actor="gh-sync", reason="new push on the PR"):
+    """Reproduce the write shape of the ``kanban reopen`` verb on a ``done`` task.
+
+    The verb (``kanban_db.reopen_task``) clears ``completed_at``/the claim and
+    appends a ``reopened`` event carrying actor + reason. It ships as a
+    live-checkout verb rather than upstream, so the guard contract is pinned
+    against its event here; the handoff run executes the verb itself end to end.
+    """
+    with kb.write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'ready', completed_at = NULL, current_run_id = NULL, "
+            "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+            "WHERE id = ? AND status = 'done'",
+            (task_id,),
+        )
+        assert cur.rowcount == 1, "reopen is only valid on a done task"
+        kb._append_event(
+            conn, task_id, "reopened",
+            {"actor": actor, "reason": reason, "from_status": "done", "status": "ready"},
+        )
+
+
 def test_active_pr_guard_lifts_for_profile_handed_the_card_after_the_pr(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -603,6 +625,134 @@ def test_active_pr_guard_lifts_for_implementer_after_changes_requested(
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (done_id,))
         assert kbd.check_respawn_guard(conn, done_id) == "recent_success"
+
+
+def test_recent_success_guard_lifts_after_done_reopen(kanban_home: Path) -> None:
+    """A deliberate done→ready reopen IS a re-run request.
+
+    ``kanban reopen`` (gh-sync on a new push) clears ``completed_at`` and writes
+    a ``reopened`` event. It was not one of the exempt re-queue kinds, so the
+    card sat ``respawn_guarded: recent_success`` for the whole 1 h window and
+    the PR's required review check never re-ran.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="reopened after success", assignee="dev")
+        assert kb.claim_task(conn, tid) is not None
+        assert kb.complete_task(conn, tid, summary="round 1 approved") is True
+        _reopen_done(conn, tid)
+        assert kb.get_task(conn, tid).status == "ready"
+        assert [kind for kind, _ in _events(conn, tid, "reopened")]
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_recent_success_guard_holds_when_the_reopen_predates_the_success(
+    kanban_home: Path,
+) -> None:
+    """Only a re-queue AFTER the completed run counts — a stale one must not lift.
+
+    A ``reopened`` event from an earlier cycle (an old push, a previous
+    operator reopen) says nothing about the run that just succeeded.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="stale reopen", assignee="dev")
+        assert kb.claim_task(conn, tid) is not None
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "reopened", {"actor": "gh-sync", "reason": "old push"})
+            conn.execute(
+                "UPDATE task_events SET created_at = created_at - 7200 "
+                "WHERE task_id = ? AND kind = 'reopened'", (tid,),
+            )
+        assert kb.complete_task(conn, tid, summary="round 2 approved") is True
+        assert kbd.check_respawn_guard(conn, tid) == "recent_success"
+
+
+def test_recent_success_guard_lifts_after_review_reopen(kanban_home: Path) -> None:
+    """``reopen-review`` writes ``review_reopened`` and must lift ``recent_success``.
+
+    The newest *completed* run can belong to the previous cycle (its approved
+    review), while the review-lane reopen is the only event saying the card
+    must run again — so it is a deliberate re-queue like ``unblocked``.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="review reopened", assignee="dev")
+        assert kb.claim_task(conn, tid) is not None
+        assert kb.complete_task(conn, tid, summary="round 1 approved") is True
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (tid,))
+        assert kb.reopen_review_task(conn, tid) is True
+        assert kb.get_task(conn, tid).status == "ready"
+        assert [kind for kind, _ in _events(conn, tid, "review_reopened")]
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_recent_success_guard_lifts_after_changes_requested(kanban_home: Path) -> None:
+    """A reviewer's ``changes_requested`` hand-back is a deliberate re-queue.
+
+    The review run itself ends ``changes_requested`` (not ``completed``), so the
+    newest completion is the previous cycle's: without this kind in the exempt
+    list the implementer is held for the rest of the window on the very card
+    the reviewer just sent back.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="changes requested after success", assignee="dev")
+        assert kb.claim_task(conn, tid) is not None
+        assert kb.complete_task(conn, tid, summary="round 1") is True
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status = 'review', assignee = 'reviewer' WHERE id = ?", (tid,),
+            )
+            kb._append_event(
+                conn, tid, "review_requested", {"implementer": "dev", "reviewer": "reviewer"},
+            )
+        rclaim = kb.claim_review_task(conn, tid)
+        assert rclaim is not None
+        ok, implementer = kb.request_changes(
+            conn, tid, reason="fix the tests", expected_run_id=rclaim.current_run_id,
+        )
+        assert (ok, implementer) == (True, "dev")
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_active_pr_guard_lifts_after_done_reopen(kanban_home: Path) -> None:
+    """The duplicate-PR guard must lift for a reopen, not hold the PR for 24 h.
+
+    ``active_pr`` admitted only 'assigned' / 'changes_requested' /
+    'review_reopened' after the newest PR comment. A gh-sync reopen writes
+    ``reopened`` plus a *no-op* reviewer→reviewer assign, so once the 1 h
+    success window had elapsed the card flipped straight to
+    ``respawn_guarded: active_pr`` for the rest of the 24 h PR window.
+    """
+    pr_comment = "Opened https://github.com/example/repo/pull/8 for review."
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="reopened with PR", assignee="dev")
+        assert kb.claim_task(conn, tid) is not None
+        kb.add_comment(conn, tid, author="dev", body=pr_comment)
+        _backdate_comments(conn, tid)
+        assert kb.complete_task(conn, tid, summary="round 1") is True
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_runs SET ended_at = ended_at - 7200 WHERE task_id = ?", (tid,))
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"  # no reopen yet
+        _reopen_done(conn, tid)
+        # the follow-up gh-sync assign is a no-op owner-wise, so `reopened`
+        # alone has to carry the handoff.
+        assert kb.assign_task(conn, tid, "dev") is True
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_active_pr_guard_holds_when_the_reopen_predates_the_pr_comment(
+    kanban_home: Path,
+) -> None:
+    """A reopen BEFORE the PR comment is not a handoff for that PR (fail closed)."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="old reopen, new PR", assignee="dev")
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "reopened", {"actor": "gh-sync", "reason": "old push"})
+            conn.execute(
+                "UPDATE task_events SET created_at = created_at - 7200 "
+                "WHERE task_id = ? AND kind = 'reopened'", (tid,),
+            )
+        kb.add_comment(conn, tid, author="dev", body="https://github.com/example/repo/pull/9")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
 
 
 def test_dispatch_json_exposes_suppression_reasons(

@@ -1568,12 +1568,13 @@ def check_respawn_guard(
     path never increments ``consecutive_failures``), ``"blocker_auth"``
     (quota/auth pattern; the breaker still trips eventually), then for the
     ready lane only ``"recent_success"`` (completed run within the window, unless
-    a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
-    (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
-    handoff event followed the comment: the named profile must work on that
-    PR). The review lane skips the last two: they are the *inputs* to a review
-    handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
-    passes own those.
+    a deliberate re-queue event — 'status', 'promoted', 'unblocked', 'reclaimed',
+    'reopened', 'review_reopened', 'changes_requested' — arrived after it) and
+    ``"active_pr"`` (PR URL in a recent comment; re-spawning risks a duplicate
+    PR — unless a handoff event, including a 'reopened' re-run, followed the
+    comment: the card must now work on that PR). The review lane skips the last
+    two: they are the *inputs* to a review handoff. Stale / dead claim locks are
+    NOT a guard reason — the reclaim passes own those.
     """
     row = conn.execute(
         "SELECT last_failure_error FROM tasks WHERE id = ?",
@@ -1628,22 +1629,28 @@ def check_respawn_guard(
     if lane == "review":
         return None
 
-    # 3. Completed run within guard window. Exception: an explicit re-queue
-    #    AFTER that success (done→ready drag, re-promotion, unblock, reclaim) is
-    #    a deliberate "run it again" — otherwise a manual done→ready would sit
-    #    silently held until the window elapses.
+    # 3. Completed run within guard window. Exception: a re-queue AFTER that
+    #    success (done→ready drag, an explicit ``reopen`` of a done task, a
+    #    reviewer ``changes_requested`` / ``reopen-review`` hand-back, a
+    #    re-promotion, an unblock, a reclaim) is a deliberate "run it again" —
+    #    otherwise a manual done→ready would sit silently held until the window
+    #    elapses. gh-sync's new-push reopen is exactly that: a ``reopened``
+    #    event, written with a mandatory actor + reason.
     success = max((t for t, _ in _rows_since(
         conn, "task_runs", task_id, now - _RESPAWN_GUARD_SUCCESS_WINDOW, "AND outcome = 'completed'")), default=None)
     if success is not None and not any(_rows_since(
-            conn, "task_events", task_id, success, "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed')")):
+            conn, "task_events", task_id, success,
+            "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed', 'reopened', "
+            "'review_reopened', 'changes_requested')")):
         return "recent_success"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
     #    Exception: a handoff AFTER the newest PR comment (operator reassign,
-    #    reviewer changes_requested, review reopen) names the profile that must
-    #    now work on THAT PR — a closer or the implementer finishing it, not a
-    #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
-    #    so the worker that opened the PR is still not re-spawned against it.
+    #    reviewer changes_requested, review reopen, an explicit reopen of a done
+    #    task) names the card that must now work on THAT PR — a closer or the
+    #    implementer finishing it, not a duplicate implementation (#111910). A
+    #    crash/reclaim is not a handoff, so the worker that opened the PR is
+    #    still not re-spawned against it.
     pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
                 if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
@@ -1651,7 +1658,8 @@ def check_respawn_guard(
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
                 conn, "task_events", task_id, max(pr_times),
-                "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
+                "AND kind IN ('assigned', 'changes_requested', 'review_reopened', 'reopened')",
+                cols=", kind, payload", strict=True)):
             return None
         return "active_pr"
 
