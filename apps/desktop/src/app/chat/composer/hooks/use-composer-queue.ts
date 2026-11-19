@@ -30,6 +30,7 @@ import {
 } from '@/store/composer-queue'
 import { activeGateway } from '@/store/gateway'
 import { notify } from '@/store/notifications'
+import { readPendingSubmissions } from '@/store/pending-submissions'
 import { $sessionsLoading } from '@/store/session'
 
 import { cloneAttachments, type QueueEditState } from '../composer-utils'
@@ -504,6 +505,16 @@ export function useComposerQueue({
           const entry = pickEntry(queue.filter(candidate => !candidate.serverStatus))
 
           if (!entry) {
+            return null
+          }
+
+          // A journaled admission for this submission id proves a drive already
+          // accepted these words (its ACK may have been lost). Never replay an
+          // uncertain accepted input: retire the redundant queue entry and let
+          // the pending admission card resolve.
+          if (readPendingSubmissions(drainQueueSessionKey)[queuedSubmissionId(entry)]) {
+            removeQueuedPrompt(drainQueueSessionKey, entry.id)
+
             return null
           }
 

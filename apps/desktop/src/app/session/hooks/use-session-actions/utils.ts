@@ -75,9 +75,11 @@ import {
 } from './committed-reply'
 import { chatMessageArraysEquivalent, chatMessagesEquivalent } from './message-equivalence'
 import {
+  committedTwinAfterRotation,
   isLiveTailRow,
   liveOptimisticUserRun,
   optimisticUserAlreadyRepresented,
+  optimisticUserFoldsInto,
   refusedPromptCounterparts
 } from './optimistic-user-dedup'
 import {
@@ -684,7 +686,7 @@ export function preserveLocalPendingTurnMessages(
     // final row. A new prompt closes that ownership; identical later replies
     // must not be consumed by the already-acknowledged prefix.
     const candidates = (crossedUserBoundary ? remainingNext : acknowledgedTurn).filter(
-      candidate => !conflictingTranscriptIdentity(message, candidate)
+      candidate => !conflictingTranscriptIdentity(message, candidate) || committedTwinAfterRotation(message, candidate)
     )
 
     const ordinal = previousRoleCounts.get(message.role) ?? 0
@@ -775,21 +777,7 @@ export function preserveLocalPendingTurnMessages(
       continue
     }
 
-    if (
-      isOptimisticUser &&
-      acknowledgedUserCandidates.some(
-        candidate =>
-          // #122079: the tolerant arm widens the TEXT compare only — it stays
-          // inside the identity gate, so a rowId-bearing optimistic row is
-          // never swallowed by a committed row it provably is not (a genuine
-          // repeat of the same captioned paste). The rowId-less paste from
-          // #120978 carries no identity and keeps matching tolerantly.
-          !conflictingTranscriptIdentity(message, candidate) &&
-          (textWithoutReferenceLines(chatMessageText(candidate)) ===
-            textWithoutReferenceLines(chatMessageText(message)) ||
-            sameAttachmentTurn(candidate, message))
-      )
-    ) {
+    if (isOptimisticUser && acknowledgedUserCandidates.some(candidate => optimisticUserFoldsInto(message, candidate))) {
       continue
     }
 

@@ -1,6 +1,8 @@
 import { textWithoutReferenceLines } from '@/components/assistant-ui/reference-kinds'
-import { type ChatMessage, chatMessageText } from '@/lib/chat-messages'
+import { type ChatMessage, chatMessageText, sameAttachmentTurn } from '@/lib/chat-messages'
 import { isLiveTailReplyId } from '@/lib/spoken-reply'
+
+import { conflictingTranscriptIdentity } from './pending-turn-identity'
 
 /**
  * A live-turn row — the gateway's text-only `inflight` projection, a
@@ -90,4 +92,41 @@ export function optimisticUserAlreadyRepresented(
     refused =>
       textWithoutReferenceLines(chatMessageText(refused)) === textWithoutReferenceLines(chatMessageText(message))
   )
+}
+
+
+/**
+ * May a local row pair with a committed row whose id it does not share? A
+ * compaction rotation renumbers every carried row into the child session (and
+ * its ids are not comparable across the boundary), and an interrupted turn's
+ * supersede can replace the row a receipt was bound to — neither means the
+ * committed row is a different message. The durable twin is still stamped at
+ * (or after) the moment the local row was created; a genuinely repeated,
+ * older occurrence is not. Small slack absorbs client/server clock skew.
+ */
+const COMMITTED_TWIN_CLOCK_SLACK_SECONDS = 5
+
+export function committedTwinAfterRotation(local: ChatMessage, committed: ChatMessage): boolean {
+  return (
+    local.role === committed.role &&
+    local.timestamp !== undefined &&
+    committed.timestamp !== undefined &&
+    committed.timestamp >= local.timestamp - COMMITTED_TWIN_CLOCK_SLACK_SECONDS
+  )
+}
+
+/**
+ * Whether a committed user row is this optimistic send's twin: exact identity,
+ * or the rotation/interrupt twin proven by time, and the same words (reference
+ * lines folded away) or the same attachment turn.
+ */
+export function optimisticUserFoldsInto(local: ChatMessage, committed: ChatMessage): boolean {
+  if (!conflictingTranscriptIdentity(local, committed) || committedTwinAfterRotation(local, committed)) {
+    return (
+      textWithoutReferenceLines(chatMessageText(committed)) ===
+        textWithoutReferenceLines(chatMessageText(local)) || sameAttachmentTurn(committed, local)
+    )
+  }
+
+  return false
 }

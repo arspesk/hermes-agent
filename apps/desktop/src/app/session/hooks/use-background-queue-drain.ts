@@ -17,6 +17,7 @@ import {
   withQueueDrainClaim
 } from '@/store/composer-queue'
 import { notify } from '@/store/notifications'
+import { readPendingSubmissions } from '@/store/pending-submissions'
 import {
   $sessionProfilesTruncated,
   $sessions,
@@ -172,6 +173,17 @@ export function useBackgroundQueueDrain({
 
         // Server-owned rows are already admitted to the gateway FIFO.
         if (!liveEntry || liveEntry.serverStatus) {
+          return true
+        }
+
+        // The submit journal already holds this entry's submission id: a drive
+        // admitted these exact words (queued, started, or an owner-lost
+        // unknown) and the local ACK may have been lost. Re-sending would run
+        // the user's message twice — the queue is not an outbox. The pending
+        // admission card owns the outcome; retire the redundant entry.
+        if (readPendingSubmissions(sessionKey)[queuedSubmissionId(liveEntry)]) {
+          removeQueuedPrompt(sessionKey, liveEntry.id)
+
           return true
         }
 
