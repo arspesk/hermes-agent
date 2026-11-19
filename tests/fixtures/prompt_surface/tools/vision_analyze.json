@@ -3,6 +3,14 @@
   "name": "vision_analyze",
   "parameters": {
     "properties": {
+      "detail": {
+        "description": "PC auxiliary only: overview bounds resolution/output; full preserves fine text. Regions always use full detail. Native PC uses overview only when explicit; cloud preserves existing policy.",
+        "enum": [
+          "overview",
+          "full"
+        ],
+        "type": "string"
+      },
       "image_url": {
         "description": "Image URL (http/https), local file path, or data: URL to load.",
         "type": "string"

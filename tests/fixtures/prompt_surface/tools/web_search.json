@@ -1,11 +1,21 @@
 {
-  "description": "Search the web: returns titles, URLs and snippets (5 by default). Read pages with web_extract. The query is passed through to the configured backend, so operators such as site:domain, filetype:pdf, intitle:word, -term, and \"exact phrase\" may work when the backend supports them.",
+  "description": "Search the web: returns titles, URLs and snippets (5 by default). Read pages with web_extract. A description that starts with [YYYY-MM-DD] carries the result's publish date. The query is passed through to the configured backend, so operators such as site:domain, filetype:pdf, intitle:word, -term, and \"exact phrase\" may work when the backend supports them.",
   "name": "web_search",
   "parameters": {
     "properties": {
+      "freshness": {
+        "description": "Only results published within the last day, week, month or year. Use it for news and recent events. Do not use it for products, prices, deals, shopping, docs or how-tos: engines that cannot filter by date (including the strongest ones) are skipped and shop pages carry no publish date, so you get fewer and worse results.",
+        "enum": [
+          "day",
+          "week",
+          "month",
+          "year"
+        ],
+        "type": "string"
+      },
       "limit": {
-        "default": 5,
-        "description": "Maximum number of results to return. Defaults to 5.",
+        "default": 20,
+        "description": "Maximum number of results to return. Defaults to 20.",
         "maximum": 100,
         "minimum": 1,
         "type": "integer"
