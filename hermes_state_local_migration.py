@@ -115,17 +115,8 @@ def bind_legacy_target(db, conn, receipt):
     from hermes_state_compression import _CHAIN_STEP_SQL
     if conn.execute(_CHAIN_STEP_SQL, (target,)).fetchone() is not None:
         raise RuntimeStoreError('admission_conflict')
-    from hermes_state_errors import SessionTurnLeaseLostError
-    from hermes_state_mutation_guards import MUTATION_GUARD_REFUSALS, busy_refusal, require_idle
-    try:
-        require_idle(db, conn, [target])
-    except SessionTurnLeaseLostError as exc:
-        # Another backend (a Desktop's own, over SSH) runs a turn on this row. Its registry entry can
-        # name the chat compression replaced, so the liveness guard misses it and only the lease
-        # fences it: the same refusal as the lease check below, never a raw error (2026-11-19).
-        raise RuntimeStoreError('runtime_coordination_required') from exc
-    except MUTATION_GUARD_REFUSALS as exc:
-        raise busy_refusal(exc) from exc
+    from hermes_state_mutation_guards import require_idle
+    require_idle(db, conn, [target])
     root = db._session_turn_lease_key_on_conn(conn, target)
     if conn.execute('SELECT 1 FROM session_turn_leases WHERE conversation_id=? AND expires_at>?',
                     (root, time.time())).fetchone():
