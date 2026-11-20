@@ -42,6 +42,12 @@ def _dated_snippet(content: Any, published: Any) -> str:
     return f"[{d:%Y-%m-%d}] {text}".strip()
 
 
+# Local: SearXNG answers only after its slowest engine (outgoing.max_request_timeout, 11 s here), and parallel
+# research lanes queue behind each other, so 15 s dropped searches into the keyless rescue (2026-11-19: 36 in one
+# run). 30 s leaves room for that queue; SearXNG's own cap still bounds a single search.
+SEARCH_TIMEOUT_S = 30
+
+
 class SearXNGWebSearchProvider(BaseWebSearchProvider):
     """Search via a user-hosted SearXNG instance."""
 
@@ -59,7 +65,8 @@ class SearXNGWebSearchProvider(BaseWebSearchProvider):
             params["time_range"] = time_range
         data, failure = http_get_json(
             "SearXNG", f"{base_url}/search", params=params,
-            headers={"Accept": "application/json"}, timeout=15, logger=logger, reach_target=f"SearXNG at {base_url}",
+            headers={"Accept": "application/json"}, timeout=SEARCH_TIMEOUT_S, logger=logger,
+            reach_target=f"SearXNG at {base_url}",
         )
         if failure is not None:
             return failure
