@@ -858,6 +858,15 @@ export function preserveLocalPendingTurnMessages(
         continue
       }
 
+      // The committed rows of this turn already carry every tool call and each
+      // text segment of the live bubble: a call row plus the final row, which
+      // history keeps as separate rows after a compaction rotation. The live
+      // bubble extends the call row's text only because it also holds the final
+      // row's, so writing it over the call row would draw that reply twice.
+      if (durableFoldCoversLiveResponse(committedFoldsOfLocalTurn(candidates, previousMessages, index), message)) {
+        continue
+      }
+
       const committedPrefix = candidates.find(
         candidate =>
           candidate.role === 'assistant' &&
