@@ -22,7 +22,8 @@ from hermes_cli.timefmt import coerce_epoch
 from hermes_state_common import (
     _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _ended_by_compression,
     _MERGE_DISPLAY_META, _json_or, _legacy_reset_child_sql, _placeholders, _sql_json_extract)
-from hermes_state_compaction_display import later_tool_copy_ids, not_a_later_tool_copy_sql
+from hermes_state_compaction_display import (
+    later_lineage_tool_copy_ids, later_tool_copy_ids, not_a_later_tool_copy_sql)
 from hermes_state_detached_results import SessionDetachedResultsMixin
 from hermes_state_todo import SessionTodoResultMixin
 from hermes_state_stored_reads import SessionStoredReadsMixin
@@ -1146,7 +1147,8 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin, 
         removed_ts: set[Any] = set()
         removed_first: dict[Any, int] = {}  # copy identity -> its first removed row (rows come in id order)
         rows = rows if isinstance(rows, list) else list(rows)
-        later_copies = later_tool_copy_ids(self, rows)  # a compacted tool result paints once, as its original
+        # A compacted tool result paints once, as its original: in one session and across a rotated lineage.
+        later_copies = later_tool_copy_ids(self, rows) | later_lineage_tool_copy_ids(self, rows)
         if drop_removed:
             # Every display key carries the row's timestamp third, so a live row can share a removed row's identity
             # only at one of the removed rows' timestamps; hash just those (a sha256 per live row cost a warm

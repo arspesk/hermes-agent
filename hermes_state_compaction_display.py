@@ -52,3 +52,23 @@ def later_tool_copy_ids(db: Any, rows: Iterable[Any]) -> set[int]:
             first_slot[owner(row)] = min(first_slot.get(owner(row), slot), slot)
     return {row["id"] for row in candidates if row["message_uid"] and row["display_order"] is not None
             and first_slot.get(owner(row), row["display_order"]) < row["display_order"]}
+
+
+def later_lineage_tool_copy_ids(db: Any, rows: Iterable[Any]) -> set[int]:
+    """Ids of tool rows a rotated lineage carried into a LATER session: across a compression rotation the child
+    holds the parent's tool result as a pruned stub with the same ``message_uid`` and timestamp, while the parent's
+    full original stays active. :func:`later_tool_copy_ids` pairs copies inside one session only, so a lineage
+    read painted the original and, at the seam, the stub (#135655). The earliest session's display-visible copy
+    paints; a removed original (rewound) does not count, so its stub stays. Empty for a single-session set."""
+    tools = [row for row in rows if row["role"] == "tool" and row["message_uid"]]
+    if not tools or "session_id" not in tools[0].keys():
+        return set()
+    archived = "compacted" in tools[0].keys()
+    first_session: dict[Any, Any] = {}
+    later: set[int] = set()
+    for row in tools:  # id order: a parent's rows precede its child's
+        if not (row["active"] or (archived and row["compacted"])) or db._is_model_only_row(row):
+            continue
+        if first_session.setdefault((row["message_uid"], row["timestamp"]), row["session_id"]) != row["session_id"]:
+            later.add(row["id"])
+    return later
