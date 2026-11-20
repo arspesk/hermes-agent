@@ -33944,18 +33944,6 @@
             "default": null,
             "title": "Title Preview"
           },
-          "client_submission_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Client Submission Id"
-          },
           "truncate_before_user_ordinal": {
             "anyOf": [
               {

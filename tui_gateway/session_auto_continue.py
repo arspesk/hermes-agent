@@ -290,8 +290,7 @@ def _session_compression_in_flight(session: dict) -> bool:
     return isinstance(holder, str) and bool(holder)
 
 
-def _persist_queued_user_row(session: dict, envelope: dict, display_kind: str | None,
-                             display_metadata: dict | None = None) -> None:
+def _persist_queued_user_row(session: dict, envelope: dict, display_kind: str | None) -> None:
     """Make a queued prompt durable the moment it is accepted. Writes the user row through the same
     #111868 machinery as an idle submit (so a cold ``session.resume`` sees it and a restart cannot lose
     it) and attaches the durable dict to the QUEUE ENVELOPE — never ``session["_submit_user_row"]``, the
@@ -342,14 +341,11 @@ def _persist_queued_user_row(session: dict, envelope: dict, display_kind: str | 
     from hermes_state_common import QUEUED_PROMPT_METADATA_KEY
     staged = _write_submit_user_row(
         session, envelope.get("text"), display_kind,
-        accept_metadata={QUEUED_PROMPT_METADATA_KEY: True}, display_metadata=display_metadata)
+        accept_metadata={QUEUED_PROMPT_METADATA_KEY: True})
     if staged is not None:
         envelope["_submit_user_row"] = staged
         if display_kind:
             envelope["_queued_display_kind"] = display_kind
-        if display_metadata:
-            # The send's id follows the row when the drain re-places it (a merged envelope keeps the first's).
-            envelope["_queued_display_metadata"] = display_metadata
 
 
 def _replace_queued_user_row_for_turn(session: dict, queued: dict, is_dispatching: bool = False) -> dict | None:
@@ -371,14 +367,12 @@ def _replace_queued_user_row_for_turn(session: dict, queued: dict, is_dispatchin
     # The DISPATCHING envelope's replacement carries no marker (its turn adopts the row immediately);
     # still-queued envelopes keep the never-drained marker (#125577) so a restart between drains
     # retires the row rather than gluing the never-run prompt into the previous turn.
-    own_metadata = queued.get("_queued_display_metadata")
     if is_dispatching:
-        _persist_submit_user_row(session, queued.get("text"), queued.get("_queued_display_kind"),
-                                 display_metadata=own_metadata)
+        _persist_submit_user_row(session, queued.get("text"), queued.get("_queued_display_kind"))
     else:
         from hermes_state_common import QUEUED_PROMPT_METADATA_KEY
         _persist_submit_user_row(session, queued.get("text"), queued.get("_queued_display_kind"),
-                                 accept_metadata={QUEUED_PROMPT_METADATA_KEY: True}, display_metadata=own_metadata)
+                                 accept_metadata={QUEUED_PROMPT_METADATA_KEY: True})
     fresh = session.get("_submit_user_row")
     if not (isinstance(fresh, dict) and isinstance(fresh.get("_row_id"), int)):
         return None  # re-append wrote nothing: keep the accept-time row active
@@ -405,8 +399,7 @@ def _replace_queued_user_row_for_turn(session: dict, queued: dict, is_dispatchin
 
 
 def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any, queued: bool = False,
-                        turn_author: dict | None = None, display_kind: str | None = None,
-                        display_metadata: dict | None = None) -> dict | None:
+                        turn_author: dict | None = None, display_kind: str | None = None) -> dict | None:
     """Apply ``display.busy_input_mode`` to a mid-turn prompt instead of rejecting it (rejection made clients busy-retry
     and drop sends): ``interrupt`` (default) → redirect, falling back to hard interrupt + queue; ``queue`` → queue only;
     ``steer`` → inject after the current atomic action. ``queued=True`` (client queue drain) forces queue mode: a "run
@@ -448,7 +441,7 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
         # Durable AT ACCEPT (not when the turn runs): a cold resume sees the queued message and a
         # backend restart cannot lose it. Lives on the envelope, never the shared session slot.
         if envelope is not None:
-            _persist_queued_user_row(session, envelope, display_kind, display_metadata)
+            _persist_queued_user_row(session, envelope, display_kind)
         session["last_active"] = time.time()
     # Attachments need their own model invocation: queue without cancelling so the user gets both results in order.
     # ``steer`` must NEVER escalate to a hard interrupt: it would kill the live turn AND drop ``AIAgent._pending_steer``

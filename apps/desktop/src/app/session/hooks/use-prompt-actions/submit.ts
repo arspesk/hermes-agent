@@ -1,5 +1,5 @@
 import { type PromptSubmitResult, randomUuid } from '@hermes/shared'
-import { type MutableRefObject, useCallback, useRef } from 'react'
+import { type MutableRefObject, useCallback } from 'react'
 
 import { getSession, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { translateNow, type Translations } from '@/i18n'
@@ -67,7 +67,6 @@ import {
   isForwardedReceipt,
   isProviderSetupError,
   isSessionBusyError,
-  isSessionNotFoundError,
   isTargetSessionBusy,
   isVoiceStoppedReceipt,
   ownershipErrorSurface,
@@ -214,24 +213,6 @@ function isPreAdmissionRefusal(error: unknown): boolean {
   return code === 4094 || (code === 4000 && typeof message === 'string' && /submission_id/.test(message))
 }
 
-/** How a legacy backend took `prompt.submit`: with the send id as `client_submission_id`, or (older) without it. */
-type LegacySubmitShape = 'bare' | 'identity'
-
-const LEGACY_SUBMIT_SHAPE_LIMIT = 64
-
-function rememberLegacySubmitShape(shapes: Map<string, LegacySubmitShape>, runtimeId: string, shape: LegacySubmitShape) {
-  shapes.delete(runtimeId)
-  shapes.set(runtimeId, shape)
-
-  if (shapes.size > LEGACY_SUBMIT_SHAPE_LIMIT) {
-    const oldest = shapes.keys().next().value
-
-    if (oldest !== undefined) {
-      shapes.delete(oldest)
-    }
-  }
-}
-
 export function useSubmitPrompt(deps: SubmitPromptDeps) {
   const {
     activeSessionIdRef,
@@ -250,11 +231,6 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
     updateSessionState,
     scope = MAIN_SUBMIT_SCOPE
   } = deps
-
-  // Runtime sessions whose backend runs the legacy `prompt.submit` contract (a laptop
-  // Desktop's own backend over SSH), and the shape it took. Every send there used to try
-  // the canonical shape, be refused, and go out a second time (2026-11-20).
-  const legacySubmitShapes = useRef(new Map<string, LegacySubmitShape>())
 
   return useCallback(
     async (rawText: string, options?: SubmitTextOptions) => {
@@ -1179,79 +1155,38 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                 }
 
                 const params: Record<string, unknown> = { ...prepared.params, session_id: liveId }
-                const knownLegacyShape = legacySubmitShapes.current.get(liveId)
-
-                if (!knownLegacyShape) {
-                  try {
-                    return await requestGateway<SubmitReceipt>('prompt.submit', params, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
-                  } catch (error) {
-                    // A retry whose payload no longer matches its admitted original (an attachment send
-                    // offered back as text) is that original: settled as the dedupe it is, no new turn.
-                    if (isAdmittedSubmissionConflict(error)) {
-                      return { status: 'terminal', submission_id: submissionId }
-                    }
-
-                    // 4094 is an explicit PRE-admission capability refusal; 4000 is the
-                    // legacy `hermes serve` contract refusing `submission_id` as an unknown
-                    // key (version skew) before any handler ran. Both are pre-admission and
-                    // safe to retry identityless. Never downgrade on a timeout, malformed
-                    // ACK or an ambiguous retry.
-                    if (!isPreAdmissionRefusal(error)) {
-                      throw error
-                    }
-                  }
-                }
-
-                // The legacy contract cannot deduplicate a send, so it is journaled as
-                // legacy-attempted before it goes: a lost ACK is never resent automatically.
-                // A refusal that admitted nothing (unknown key, dead session, busy) clears
-                // that again, so stale-session recovery and the busy retry still send it.
-                // A current backend stores the id it gets as `client_submission_id` on the
-                // prompt row; an older one refuses that key too, and the send goes without it.
-                const { submission_id: _id, ...legacyParams } = params
-
-                const legacySubmit = async (shape: LegacySubmitShape): Promise<SubmitReceipt> => {
-                  prepared.legacyAttempted = true
-                  await writePreparedSubmission(retryKey, prepared)
-
-                  try {
-                    const result = await requestGateway<SubmitReceipt>(
-                      'prompt.submit',
-                      shape === 'identity' ? { ...legacyParams, client_submission_id: submissionId } : legacyParams,
-                      PROMPT_SUBMIT_REQUEST_TIMEOUT_MS
-                    )
-
-                    rememberLegacySubmitShape(legacySubmitShapes.current, liveId, shape)
-                    legacyAccepted = true
-
-                    return result
-                  } catch (error) {
-                    if (isPreAdmissionRefusal(error)) {
-                      // This runtime no longer takes the shape it took before: learn it again.
-                      legacySubmitShapes.current.delete(liveId)
-                    }
-
-                    if (isPreAdmissionRefusal(error) || isSessionNotFoundError(error) || isSessionBusyError(error)) {
-                      prepared.legacyAttempted = false
-                      await writePreparedSubmission(retryKey, prepared)
-                    }
-
-                    throw error
-                  }
-                }
-
-                if (knownLegacyShape === 'bare') {
-                  return legacySubmit('bare')
-                }
 
                 try {
-                  return await legacySubmit('identity')
+                  return await requestGateway<SubmitReceipt>('prompt.submit', params, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
                 } catch (error) {
-                  if (!isPreAdmissionRefusal(error)) {
+                  // A retry whose payload no longer matches its admitted original (an attachment send
+                  // offered back as text) is that original: settled as the dedupe it is, no new turn.
+                  if (isAdmittedSubmissionConflict(error)) {
+                    return { status: 'terminal', submission_id: submissionId }
+                  }
+
+                  // 4094 is an explicit PRE-admission capability refusal; 4000 is the
+                  // legacy `hermes serve` contract refusing `submission_id` as an unknown
+                  // key (version skew) before any handler ran. Both are pre-admission and
+                  // safe to retry identityless. Never downgrade on a timeout, malformed
+                  // ACK or an ambiguous retry.
+                  if (!isPreAdmissionRefusal(error) || prepared.legacyAttempted) {
                     throw error
                   }
 
-                  return legacySubmit('bare')
+                  prepared.legacyAttempted = true
+                  await writePreparedSubmission(retryKey, prepared)
+                  const { submission_id: _id, ...legacyParams } = params
+
+                  const result = await requestGateway<SubmitReceipt>(
+                    'prompt.submit',
+                    legacyParams,
+                    PROMPT_SUBMIT_REQUEST_TIMEOUT_MS
+                  )
+
+                  legacyAccepted = true
+
+                  return result
                 }
               }),
             {
