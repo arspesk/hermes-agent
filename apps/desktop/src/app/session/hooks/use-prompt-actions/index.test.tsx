@@ -217,6 +217,92 @@ describe('durable submit acknowledgement', () => {
     expect(submits[1]).not.toHaveProperty('submission_id')
     expect(submits[1]).toMatchObject({ text: 'hi remote' })
   })
+
+  // Live receipt (2026-11-20, the laptops' Desktops on their own backends over SSH): every
+  // send went out twice, the refused canonical shape and then the identityless one, and the
+  // stored prompt never named its send.
+  describe('a Desktop on its own legacy backend', () => {
+    const RECOVERED = 'recovered-runtime'
+
+    // A strict legacy contract: an unknown key is refused (4000) before any handler runs.
+    function legacyBackend(accepted: string[], options?: { deadRuntime?: string }) {
+      const submits: Array<Record<string, unknown>> = []
+
+      const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'session.resume') {return { session_id: RECOVERED } as never}
+
+        if (method !== 'prompt.submit') {return {} as never}
+        submits.push(params!)
+        const unknown = ['submission_id', 'client_submission_id'].find(key => key in params! && !accepted.includes(key))
+
+        if (unknown) {
+          throw Object.assign(new Error(`invalid params for prompt.submit: ${unknown}: Extra inputs are not permitted`), { code: 4000 })
+        }
+
+        if (params!.session_id === options?.deadRuntime) {throw new Error('session not found')}
+
+        return { status: 'streaming' } as never
+      })
+
+      return { requestGateway, submits }
+    }
+
+    async function harness(requestGateway: ReturnType<typeof legacyBackend>['requestGateway']) {
+      let handle: HarnessHandle | null = null
+      await actRender(
+        <Harness onReady={h => (handle = h)} rawAdmissionReceipts refreshSessions={async () => undefined} requestGateway={requestGateway} />
+      )
+
+      return handle!
+    }
+
+    it('sends the id as client_submission_id, and each later send goes out once', async () => {
+      const { requestGateway, submits } = legacyBackend(['client_submission_id'])
+      const handle = await harness(requestGateway)
+
+      expect(await handle.submitText('first', { submission_id: 'send-1' })).toBe(true)
+      expect(await handle.submitText('second', { submission_id: 'send-2' })).toBe(true)
+      expect(await handle.submitText('third', { submission_id: 'send-3' })).toBe(true)
+
+      expect(submits.map(p => [p.text, p.submission_id, p.client_submission_id])).toEqual([
+        ['first', 'send-1', undefined],
+        ['first', undefined, 'send-1'],
+        ['second', undefined, 'send-2'],
+        ['third', undefined, 'send-3']
+      ])
+    })
+
+    it('an older backend that refuses client_submission_id too still gets every send, without it', async () => {
+      const { requestGateway, submits } = legacyBackend([])
+      const handle = await harness(requestGateway)
+
+      expect(await handle.submitText('first', { submission_id: 'send-1' })).toBe(true)
+      expect(await handle.submitText('second', { submission_id: 'send-2' })).toBe(true)
+
+      expect(submits.map(p => [p.text, p.submission_id, p.client_submission_id])).toEqual([
+        ['first', 'send-1', undefined],
+        ['first', undefined, 'send-1'],
+        ['first', undefined, undefined],
+        ['second', undefined, undefined]
+      ])
+    })
+
+    it('a runtime the backend no longer has is recovered and the send lands once', async () => {
+      // A `session not found` answer admitted nothing, so the send is not an unknown one: the
+      // stale-session recovery resends it instead of failing as an unconfirmed legacy send.
+      const { requestGateway, submits } = legacyBackend(['client_submission_id'], { deadRuntime: RUNTIME_SESSION_ID })
+      const handle = await harness(requestGateway)
+
+      expect(await handle.submitText('after sleep', { submission_id: 'send-1' })).toBe(true)
+      expect(requestGateway).toHaveBeenCalledWith('session.resume', expect.objectContaining({ session_id: RUNTIME_SESSION_ID }))
+      expect(submits.map(p => [p.session_id, p.submission_id, p.client_submission_id])).toEqual([
+        [RUNTIME_SESSION_ID, 'send-1', undefined],
+        [RUNTIME_SESSION_ID, undefined, 'send-1'],
+        [RECOVERED, 'send-1', undefined],
+        [RECOVERED, undefined, 'send-1']
+      ])
+    })
+  })
 })
 
 describe('submit timeout admission fences', () => {

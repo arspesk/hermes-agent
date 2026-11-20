@@ -38,6 +38,10 @@ class PromptSubmitParams(SessionParams):
     voice_turn: bool | None = None  # a spoken voice-conversation turn: runs on auxiliary.voice_chat
     # Desktop-generated large-paste preview (first ~1000 chars); TITLE input only, never the model turn.
     title_preview: str | None = None
+    # The client's id for this send (its canonical ``submission_id``; that key stays refused here, so an
+    # older client still falls back on it). Stored on the prompt row as ``display_metadata.submission_id``
+    # and never echoed: the receipt stays a legacy one.
+    client_submission_id: str | None = None
     truncate_before_user_ordinal: int | None = None
     truncate_before_row_id: int | None = None
     truncate_before_message_id: str | None = None
