@@ -7,10 +7,11 @@ emptied before publication, used to project as a second bubble AFTER the compact
 transcript visibly ran backwards over the user's own message.
 
 The live receipt (read-only, 2026-11-19): parent row 420909 and child row 420977 shared uid
-``4ff659ab90b04347ad9fe898bf7253a1`` at ts 1795128284.014117; the parent held the 2,145-char
-user turn, the child copy existed with ``content = ''`` and the same ``display_metadata``
-(``typed_ask``). ``get_messages(child, include_ancestors=True)`` painted the empty child copy at
-index 467, a 9-minute backwards jump.
+``4ff659ab90b04347ad9fe898bf7253a1`` at ts 1795128284.014117; the parent held the flattened
+2,145-char user turn, the child copy held the same turn as a ``\x00json:[...]`` part-list
+sidecar (sqlite ``length()`` reads 0 through the leading NUL; a plain Python read is 75,093
+chars) with the same ``display_metadata`` (``typed_ask``). ``get_messages(child,
+include_ancestors=True)`` painted the child copy at index 467, a 9-minute backwards jump.
 
 ``_carry_durable_content`` restores the durable text before the copy is inserted; the display
 read additionally folds same-uid twins so rows already stored that way (the live DB) fold too.
@@ -92,9 +93,9 @@ def _visible_content(message: dict) -> str:
 
 class TestPublishedCarry:
     def test_emptied_carry_keeps_the_real_text_and_paints_once(self, tmp_path):
-        """What the live rotation published: the carried dict repeats uid/timestamp/typed_ask with
-        content emptied (the producer's live dict had already lost its text -- no in-repo writer
-        empties a user list, so the exact producer is not proven; the carry restores it regardless).
+        """A defensive shape, not the live receipt: the carried dict repeats uid/timestamp/typed_ask
+        with content emptied. No in-repo writer empties a user list and the live row is actually a
+        parts sidecar, so the producer is not pinned; the carry restores an emptied copy regardless.
         Both the lineage read and the single-session page must show the message once, with its text,
         in the original position."""
         db = SessionDB(tmp_path / "state.db")
@@ -208,6 +209,27 @@ class TestDurableContentCarry:
                        "message_uid": stored["message_uid"]}
             _publish(db, carried)
             assert [m["content"] for m in _user_rows(db.get_messages(CHILD))] == ["draft two"]
+        finally:
+            db.close()
+
+    def test_a_uid_from_another_session_never_donates_its_text(self, tmp_path):
+        """The durable lookup is scoped to the donor session: a carried uid that exists only in
+        an unrelated conversation must not borrow that row's text across sessions (and the lookup
+        stays on the session-led messages index instead of scanning every session)."""
+        db = SessionDB(tmp_path / "state.db")
+        try:
+            db.create_session("unrelated", source="cli")
+            db.append_message("unrelated", "user", "text owned by another conversation")
+            foreign = db.get_messages("unrelated")[0]
+
+            db.create_session(SID, source="cli")
+            carried = {
+                "role": "user", "content": "", "timestamp": TS,
+                "message_uid": foreign["message_uid"],
+            }
+            _publish(db, carried)
+
+            assert [m["content"] for m in _user_rows(db.get_messages(CHILD))] == [""]
         finally:
             db.close()
 

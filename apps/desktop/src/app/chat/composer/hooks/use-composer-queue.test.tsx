@@ -12,17 +12,24 @@ import {
   isQueueParked,
   MAX_AUTO_DRAIN_ATTEMPTS,
   parkQueuedPrompts,
+  removeQueuedPrompt,
   resetFrozenQueuedTransportsForTests,
   simulateComposerQueueReloadForTests
 } from '@/store/composer-queue'
 import { $notifications, clearNotifications } from '@/store/notifications'
-import { reconcilePendingSubmissions } from '@/store/pending-submissions'
+import { reconcilePendingSubmissions, trackPendingSubmission } from '@/store/pending-submissions'
 import { $connection, setSessionsLoading } from '@/store/session'
 
 import type { QueueEditState } from '../composer-utils'
 import type { ChatBarProps } from '../types'
 
 import { useComposerQueue } from './use-composer-queue'
+
+vi.mock('@/store/composer-queue', async importOriginal => {
+  const actual = await importOriginal<typeof import('@/store/composer-queue')>()
+
+  return { ...actual, removeQueuedPrompt: vi.fn(actual.removeQueuedPrompt) }
+})
 
 // The park ↔ drain contract at the hook level. The store tests pin the pure
 // pieces (shouldAutoDrain, park bookkeeping); these pin the wiring — the
@@ -50,11 +57,12 @@ function renderQueueHook(
     busy?: boolean
     draft?: string
     onCancel?: () => void
+    onSubmit?: ChatBarProps['onSubmit']
     onSteer?: ChatBarProps['onSteer']
     replaceServerQueued?: (admissionId: string, text: string, submissionId: string) => Promise<unknown>
   } = {}
 ) {
-  const onSubmit = vi.fn<ChatBarProps['onSubmit']>(async () => true)
+  const onSubmit = overrides.onSubmit ?? vi.fn<ChatBarProps['onSubmit']>(async () => true)
   const onCancel = overrides.onCancel ?? vi.fn()
   const onSteer = overrides.onSteer
   const queueEditRef: { current: QueueEditState | null } = { current: null }
@@ -230,6 +238,63 @@ describe('useComposerQueue park integration', () => {
 
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
     expect(getQueuedPrompts(SESSION_KEY)).toHaveLength(0)
+  })
+
+  it('keeps a queue entry whose journal record has no owner receipt and re-sends it on retry', async () => {
+    vi.useFakeTimers()
+
+    try {
+      const entry = enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'retry after a 4009' })!
+
+      // What submit.ts does around a transient 4009: journal the attempt with
+      // no status BEFORE the RPC, then fail and leave the queue entry queued.
+      const onSubmit = vi.fn<ChatBarProps['onSubmit']>(async (text, options) => {
+        if (onSubmit.mock.calls.length === 1) {
+          trackPendingSubmission(SESSION_KEY, { id: options?.submission_id ?? entry.id, text })
+
+          return false
+        }
+
+        return true
+      })
+      const remove = vi.mocked(removeQueuedPrompt)
+
+      remove.mockClear()
+
+      renderQueueHook({ onSubmit })
+
+      await act(async () => {
+        await Promise.resolve()
+      })
+
+      // The statusless record only proves an attempt started: it must not
+      // retire the entry or drop the user's message.
+      expect(onSubmit).toHaveBeenCalledTimes(1)
+      expect(getQueuedPrompts(SESSION_KEY)).toHaveLength(1)
+      expect(remove).not.toHaveBeenCalledWith(SESSION_KEY, entry.id)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(750)
+        await Promise.resolve()
+      })
+
+      expect(onSubmit).toHaveBeenCalledTimes(2)
+      expect(onSubmit.mock.calls[1]?.[1]).toMatchObject({ submission_id: entry.id })
+      expect(getQueuedPrompts(SESSION_KEY)).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('still retires a queue entry the journal holds an owner receipt for, without re-sending', async () => {
+    const entry = enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'already admitted' })!
+
+    trackPendingSubmission(SESSION_KEY, { id: entry.id, text: entry.text, status: 'started' })
+
+    const { onSubmit } = renderQueueHook()
+
+    await waitFor(() => expect(getQueuedPrompts(SESSION_KEY)).toHaveLength(0))
+    expect(onSubmit).not.toHaveBeenCalled()
   })
 
   it('holds a parked queue at the idle settle (the Stop edge)', async () => {

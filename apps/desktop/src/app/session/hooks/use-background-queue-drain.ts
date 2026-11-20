@@ -181,7 +181,14 @@ export function useBackgroundQueueDrain({
         // unknown) and the local ACK may have been lost. Re-sending would run
         // the user's message twice — the queue is not an outbox. The pending
         // admission card owns the outcome; retire the redundant entry.
-        if (readPendingSubmissions(sessionKey)[queuedSubmissionId(liveEntry)]) {
+        const receipt = readPendingSubmissions(sessionKey)[queuedSubmissionId(liveEntry)]
+
+        // Only an owner receipt (queued/started/unknown/retired) proves this
+        // submission was admitted. A record with no status is the local
+        // pre-send tracker: an attempt that failed before the owner
+        // acknowledged it proves nothing, and retiring the entry here would
+        // silently drop the user's message. Keep it queued for the retry.
+        if (receipt?.status) {
           removeQueuedPrompt(sessionKey, liveEntry.id)
 
           return true

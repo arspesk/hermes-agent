@@ -12,9 +12,11 @@ import {
   MAX_AUTO_DRAIN_ATTEMPTS,
   migrateQueuedPrompts,
   parkQueuedPrompts,
+  removeQueuedPrompt,
   resetFrozenQueuedTransportsForTests
 } from '@/store/composer-queue'
 import { $notifications, clearNotifications } from '@/store/notifications'
+import { trackPendingSubmission } from '@/store/pending-submissions'
 import {
   $sessions,
   _resetSessionOwnerHintsForTests,
@@ -28,6 +30,12 @@ import type { SessionInfo } from '@/types/hermes'
 
 import { useBackgroundQueueDrain } from './use-background-queue-drain'
 import type { SubmitTextOptions } from './use-prompt-actions/utils'
+
+vi.mock('@/store/composer-queue', async importOriginal => {
+  const actual = await importOriginal<typeof import('@/store/composer-queue')>()
+
+  return { ...actual, removeQueuedPrompt: vi.fn(actual.removeQueuedPrompt) }
+})
 
 const lineageSession = (over: Partial<SessionInfo>): SessionInfo =>
   ({
@@ -318,6 +326,63 @@ describe('useBackgroundQueueDrain', () => {
 
     expect(submitText).toHaveBeenCalledTimes(2)
     expect(getQueuedPrompts('stored-session-a')).toHaveLength(0)
+  })
+
+  it('keeps a queue entry whose journal record has no owner receipt and re-sends it on retry', async () => {
+    vi.useFakeTimers()
+
+    const runtimeMap = { current: new Map([['stored-session-a', 'rt-session-a']]) }
+    const entry = enqueueQueuedPrompt('stored-session-a', { text: 'retry after a 4009', attachments: [] })!
+
+    // What submit.ts does around a transient 4009: journal the attempt with
+    // no status BEFORE the RPC, then fail and leave the queue entry in place.
+    const submitText = vi.fn(async (text: string, options?: SubmitTextOptions) => {
+      if (submitText.mock.calls.length === 1) {
+        trackPendingSubmission('stored-session-a', { id: options?.submission_id ?? entry.id, text })
+
+        return false
+      }
+
+      return true
+    })
+    const remove = vi.mocked(removeQueuedPrompt)
+
+    remove.mockClear()
+
+    render(<Harness runtimeMap={runtimeMap} submitText={submitText} />)
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    // The statusless record only proves an attempt started: it must not
+    // retire the entry or drop the user's message.
+    expect(submitText).toHaveBeenCalledTimes(1)
+    expect(getQueuedPrompts('stored-session-a')).toHaveLength(1)
+    expect(remove).not.toHaveBeenCalledWith('stored-session-a', entry.id)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(750)
+      await Promise.resolve()
+    })
+
+    expect(submitText).toHaveBeenCalledTimes(2)
+    expect(submitText.mock.calls[1]?.[1]).toMatchObject({ submission_id: entry.id })
+    expect(getQueuedPrompts('stored-session-a')).toHaveLength(0)
+  })
+
+  it('still retires a queue entry the journal holds an owner receipt for, without re-sending', async () => {
+    const runtimeMap = { current: new Map([['stored-session-a', 'rt-session-a']]) }
+    const submitText = vi.fn(async () => true)
+
+    const entry = enqueueQueuedPrompt('stored-session-a', { text: 'already admitted', attachments: [] })!
+
+    trackPendingSubmission('stored-session-a', { id: entry.id, text: entry.text, status: 'queued' })
+
+    render(<Harness runtimeMap={runtimeMap} submitText={submitText} />)
+
+    await waitFor(() => expect(getQueuedPrompts('stored-session-a')).toHaveLength(0))
+    expect(submitText).not.toHaveBeenCalled()
   })
 
   it('does not drain restored queues while the session list is still loading', async () => {

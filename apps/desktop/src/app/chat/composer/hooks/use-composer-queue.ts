@@ -512,7 +512,14 @@ export function useComposerQueue({
           // accepted these words (its ACK may have been lost). Never replay an
           // uncertain accepted input: retire the redundant queue entry and let
           // the pending admission card resolve.
-          if (readPendingSubmissions(drainQueueSessionKey)[queuedSubmissionId(entry)]) {
+          const receipt = readPendingSubmissions(drainQueueSessionKey)[queuedSubmissionId(entry)]
+
+          // Only an owner receipt (queued/started/unknown/retired) proves this
+          // submission was admitted. A record with no status is the local
+          // pre-send tracker: an attempt that failed before the owner
+          // acknowledged it proves nothing, and retiring the entry here would
+          // silently drop the user's message. Keep it queued for the retry.
+          if (receipt?.status) {
             removeQueuedPrompt(drainQueueSessionKey, entry.id)
 
             return null

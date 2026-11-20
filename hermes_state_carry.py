@@ -87,14 +87,17 @@ class SessionCarryMixin:
         except Exception:
             return  # Best-effort: a failed carry falls back to the publish-time stamp, never breaks publish.
 
-    def _carried_originals(self, conn, uids: list[str]) -> dict[str, Any]:
-        """The durable row each uid names, preferring real content then the live copy then the first id."""
+    def _carried_originals(self, conn, session_id: str, uids: list[str]) -> dict[str, Any]:
+        """The durable row each uid names IN *session_id*, preferring real content then the live copy then the
+        first id. Scoped to the donor session: the messages table's index leads with session_id, and a uid from
+        another conversation must never donate its text (an unscoped uid lookup full-scans every session)."""
         originals: dict[str, Any] = {}
         for start in range(0, len(uids), _UID_CHUNK):
             chunk = uids[start:start + _UID_CHUNK]
             rows = conn.execute(
                 f"SELECT message_uid, role, content, display_metadata, active, id FROM messages "
-                f"WHERE message_uid IN ({_placeholders(chunk)}) ORDER BY id", chunk).fetchall()
+                f"WHERE session_id = ? AND message_uid IN ({_placeholders(chunk)}) ORDER BY id",
+                (session_id, *chunk)).fetchall()
             best: dict[str, tuple[Any, ...]] = {}
             for row in rows:
                 score = (not _is_empty_content(self._decode_content(row["content"])), row["active"])
@@ -104,15 +107,16 @@ class SessionCarryMixin:
             originals.update({uid: row for uid, (_score, row) in best.items()})
         return originals
 
-    def _carry_durable_content(self, conn, messages: list[dict[str, Any]]) -> None:
+    def _carry_durable_content(self, conn, session_id: str, messages: list[dict[str, Any]]) -> None:
         """Give a carried user/assistant copy its durable original's stored text back when the copy lost it.
 
         A resumed/rotated agent hands back the live dicts compaction assembled. Three shapes silently stop
         being the same logical message as their durable original: the loader's view lens (sanitized and
         stripped, pr-137468), an emptied copy (content ``""`` while the uid, timestamp and typed-ask stamp
-        survive -- the rotation publishes a blank user bubble after the real one), and a copy whose image
-        parts were dropped in favour of the original's flattened text. The original is named by the dict's
-        ``message_uid`` and any difference beyond those shapes is a real edit and is kept as written.
+        survive -- kept as a defensive restore, since no in-repo producer is pinned to emptying a copy), and
+        a copy whose image parts were dropped in favour of the original's flattened text. The original is named by the dict's
+        ``message_uid`` within the donor *session_id* and any difference beyond those shapes is a real edit
+        and is kept as written.
         Best-effort: on any error the dicts are inserted as they are, and the failure is logged.
         """
         try:
@@ -123,7 +127,7 @@ class SessionCarryMixin:
                     carried.setdefault(uid, []).append(msg)
             if not carried:
                 return
-            originals = self._carried_originals(conn, list(carried))
+            originals = self._carried_originals(conn, session_id, list(carried))
             for uid, copies in carried.items():
                 row = originals.get(uid)
                 if row is None:
