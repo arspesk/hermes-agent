@@ -100,3 +100,26 @@ def test_a_steer_stored_with_the_prompt_shows_the_steer_text_from_its_sidecar(tm
         assert shown.count(PROMPT) == 1
     finally:
         db.close()
+
+
+def test_a_steer_compaction_anchored_is_never_the_turns_fallback_anchor():
+    """The one path the steer guard above could not see (port of the typing half of upstream #155354):
+    compaction summarized the turn's prompt away and anchored a steer recovered from a tool result. A bare
+    ``{"role": "user"}`` anchor had no steer type, so the re-anchor fell back onto it and the persist
+    override would store the prompt over the steer."""
+    from agent.context_compressor import SUMMARY_PREFIX
+    from agent.conversation_compression import _ensure_compressed_has_user_turn
+
+    def turn(n, tail=""):
+        return [{"role": "assistant", "content": "", "tool_calls": [
+                    {"id": f"c{n}", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": f"c{n}", "content": f"ok {n}{tail}"}]
+
+    original = [{"role": "user", "content": PROMPT}, *turn(1), *turn(2, format_steer_marker(STEER)), *turn(3)]
+    compressed = [{"role": "user", "content": f"{SUMMARY_PREFIX}\n\nEarlier work summarized."}, *turn(3)]
+
+    assert _ensure_compressed_has_user_turn(original, compressed) == "inserted"
+    (steer_at,) = [i for i, m in enumerate(compressed) if m.get("role") == "user" and STEER in str(m["content"])]
+
+    assert compressed[steer_at].get("display_kind") == "steer"
+    assert reanchor_current_turn_user_idx(compressed, PROMPT) != steer_at

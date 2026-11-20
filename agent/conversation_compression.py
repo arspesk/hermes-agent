@@ -2310,6 +2310,12 @@ def _merge_anchor_into_user_message(target: dict, anchor: dict) -> None:
         _replace_message_content(target, merged)
     for flag in _SYNTHETIC_USER_FLAGS:
         target.pop(flag, None)
+    # A typed anchor (e.g. a steer row) must stay typed after the fold, or the alternation repair
+    # merges the user's NEXT prompt into what is really a standalone steer delivery (port of the
+    # typing half of upstream #155354).
+    anchor_kind = anchor.get("display_kind")
+    if anchor_kind:
+        target["display_kind"] = anchor_kind
     # The anchor's text leads the composite, so the fold keeps the anchor's uid and records the
     # scaffolding turn's (merge witness).
     from agent.message_metadata import record_absorbed_message
@@ -2381,7 +2387,12 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
             continue
         steer_text = _extract_steer_text_from_message(message)
         if steer_text:
-            return _insert_real_user_anchor(compressed, {"role": "user", "content": steer_text})
+            from agent.prompt_builder import steer_user_row
+            # Typed + marker-wrapped like a live delivery (port of the typing half of upstream #155354): a
+            # bare dict loses its provenance on replay, alternation repair merges the user's NEXT prompt into
+            # it, and the turn's re-anchor falls back onto it, so the persist override stored the turn's
+            # prompt over the steer. The buffered-steer retirement half of that PR is not ported.
+            return _insert_real_user_anchor(compressed, steer_user_row(steer_text))
     from agent.message_metadata import append_message
     append_message(compressed, {"role": "user", "content": COMPRESSION_CONTINUATION_USER_CONTENT})
     return "placeholder_appended"

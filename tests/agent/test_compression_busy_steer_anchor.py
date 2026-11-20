@@ -10,6 +10,16 @@ request.
 
 import pytest
 
+# When the checkout lives inside ~/.hermes (default install layout), the lazy
+# agent.conversation_loop import inside _is_synthetic_compression_user_turn trips the
+# per-test home-IO guard via pm's payload-manifest probe (it reads <home>/manifest.json,
+# outside the checkout allow-list). Importing at collection time — before the guard is
+# armed — caches the module so every test in this file behaves the same on every layout.
+try:
+    import agent.conversation_loop
+except Exception:
+    pass
+
 from agent.context_compressor import (
     COMPRESSION_CONTINUATION_USER_CONTENT,
     SUMMARY_PREFIX,
@@ -75,8 +85,10 @@ def test_s1_steer_summarized_away_becomes_anchor_not_historical_request():
     assert outcome == "inserted"
     _assert_alternation(compressed)
     users = _user_rows(compressed)
-    assert STEER_B in users, users
-    assert REQUEST_A not in users, "historical request replayed as new input"
+    # The anchor is a typed steer row: its content is the marker-wrapped text,
+    # so membership is a substring check, not exact equality.
+    assert any(STEER_B in u for u in users), users
+    assert not any(REQUEST_A in u for u in users), "historical request replayed as new input"
     assert COMPRESSION_CONTINUATION_USER_CONTENT not in users
     # Steer text is used exactly once across the whole compressed transcript.
     assert sum(str(m.get("content")).count(STEER_B) for m in compressed) == 1
@@ -113,10 +125,9 @@ def test_s3_newer_real_user_turn_outranks_older_steer():
     assert outcome == "inserted"
     _assert_alternation(compressed)
     users = _user_rows(compressed)
-    assert REQUEST_C in users, users
-    assert STEER_B not in users, "older consumed steer replayed over newer user turn"
-    assert REQUEST_A not in users
-    assert not any(STEER_B in u for u in users)
+    assert any(REQUEST_C in u for u in users), users
+    assert not any(STEER_B in u for u in users), "older consumed steer replayed over newer user turn"
+    assert not any(REQUEST_A in u for u in users)
 
 
 def test_newer_steer_outranks_older_real_user_turn():
@@ -129,8 +140,8 @@ def test_newer_steer_outranks_older_real_user_turn():
     assert outcome == "inserted"
     _assert_alternation(compressed)
     users = _user_rows(compressed)
-    assert STEER_B in users
-    assert REQUEST_A not in users
+    assert any(STEER_B in u for u in users)
+    assert not any(REQUEST_A in u for u in users)
 
 
 @pytest.mark.parametrize(
@@ -145,3 +156,44 @@ def test_compressed_steer_presence_only_counts_tool_rows(role):
     assert STEER_MARKER_OPEN in quoted["content"]
     live = {"role": "tool", "tool_call_id": "c", "content": f"ok{format_steer_marker(STEER_B)}"}
     assert _compressed_has_busy_steer([live]) is True
+
+
+# --- #154763 (typing half of upstream #155354): the anchored steer must be a typed delivery.
+# The buffered-copy retirement half is not ported.
+
+
+def test_anchor_from_tool_borne_steer_is_a_typed_steer_row():
+    """The compaction anchor is a live delivery: it must carry the steer type and
+    the self-describing marker. A bare dict loses both on replay and gets merged
+    into the user's next prompt by alternation repair."""
+    from agent.prompt_builder import STEER_DISPLAY_KIND
+
+    original = [{"role": "user", "content": REQUEST_A}] + _tool_turns(0, 6, steer_at=2)
+    compressed = [_summary_row(), *_tool_turns(5, 1)]
+
+    outcome = _ensure_compressed_has_user_turn(original, compressed)
+
+    assert outcome == "inserted"
+    anchor = next(
+        m for m in compressed
+        if m.get("role") == "user" and STEER_B in str(m.get("content"))
+    )
+    assert anchor.get("display_kind") == STEER_DISPLAY_KIND
+    assert STEER_MARKER_OPEN in str(anchor["content"])
+
+
+def test_merged_anchor_keeps_steer_display_kind():
+    """A merged anchor must carry the steer type onto the composite row, or
+    alternation repair welds the user's NEXT prompt into the steer text."""
+    from agent.prompt_builder import STEER_DISPLAY_KIND
+
+    original = [{"role": "user", "content": REQUEST_A}] + _tool_turns(0, 6, steer_at=2)
+    # Trailing user scaffolding (no assistant follows) forces the merge branch.
+    compressed = [_summary_row(), {"role": "assistant", "content": "Working."},
+                  {"role": "user", "content": "todo snapshot", "_todo_snapshot_synthetic": True}]
+
+    outcome = _ensure_compressed_has_user_turn(original, compressed)
+
+    assert outcome == "merged"
+    assert compressed[-1].get("display_kind") == STEER_DISPLAY_KIND
+    assert "_todo_snapshot_synthetic" not in compressed[-1]
