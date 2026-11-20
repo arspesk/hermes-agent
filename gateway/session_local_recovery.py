@@ -328,13 +328,22 @@ def _merge_live_in_stored_order(display, live):
     Display deduplication keeps a carried message at its FIRST copy's position, so after a rotated
     compression the copied tail sits before the new summary. Clients take the live rows of a resume
     as the transcript (the CLI's ``conversation_history``, ``/undo``'s prefix, rollback, ACP replay),
-    so the live subsequence must be the stored one; archived rows only anchor between live rows."""
+    so the live subsequence must be the stored one; archived rows only anchor between live rows.
+
+    An archived row that is a compaction copy of a live row (same ``message_uid`` and timestamp) is left
+    out: the live row already paints that message. The lineage tool fold shows a carried tool result as
+    the parent's original, so without this the snapshot painted the original and the live stub both
+    (live receipt 20261119_212018_5e1bb7: 40 tool results twice, the user's clarify answers among them;
+    upstream #157218 drops the live clone instead, which would leave a live tool call without its result)."""
     current = {row['_row_id'] for row in live}
+    live_copies = {(row['message_uid'], row.get('timestamp')) for row in live if row.get('message_uid')}
     groups, pending, shown = [], [], 0
     for row in display:
         if row['_row_id'] in current:
             groups.append(pending)
             pending, shown = [], shown + 1
+        elif row.get('message_uid') and (row['message_uid'], row.get('timestamp')) in live_copies:
+            continue
         else:
             pending.append({**row, 'archived': True})
     shown_ids = {row['_row_id'] for row in display} & current
