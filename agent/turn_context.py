@@ -346,6 +346,7 @@ def reanchor_current_turn_user_idx(messages: list[Any], user_message: Any) -> in
     scaffolding, not the active ask.
     """
     from agent.context_compressor import user_originated_turn_view
+    from agent.prompt_builder import STEER_DISPLAY_KIND
 
     fallback = -1
     for i in range(len(messages) - 1, -1, -1):
@@ -362,8 +363,10 @@ def reanchor_current_turn_user_idx(messages: list[Any], user_message: Any) -> in
         if live_view.get("content") == user_message:
             return i
         # Prefer a real human turn over a synthetic handoff / continuation marker
-        # when the exact content was rewritten by merge-into-tail.
-        if fallback < 0:
+        # when the exact content was rewritten by merge-into-tail. A mid-turn steer is never
+        # this turn's request: anchored there, the persist override overwrote each steer with
+        # the turn's prompt.
+        if fallback < 0 and msg.get("display_kind") != STEER_DISPLAY_KIND:
             fallback = i
     return fallback
 
