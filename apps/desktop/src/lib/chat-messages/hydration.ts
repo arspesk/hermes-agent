@@ -123,6 +123,17 @@ function codexMessageItemText(message: SessionMessage): { commentary: string[]; 
   return { commentary, reply: replies.join('') }
 }
 
+/**
+ * The prompt a stored user row shows: what the person typed, without the
+ * `--- Context Warnings ---` / `--- Attached Context ---` footer the turn
+ * prologue appends to the row when it expands an `@` reference. The live
+ * snapshot (`inflight.user`) keeps the raw submitted text, so anything that
+ * pairs it with the stored row has to compare this, not the row's content.
+ */
+export function storedPromptText(row: Pick<SessionMessage, 'content' | 'display_content'>): string {
+  return displayContentForMessage('user', row.display_content !== undefined ? row.display_content : row.content)
+}
+
 function displayContentForMessage(role: SessionMessage['role'], content: unknown): string {
   const rawText = textFromUnknown(content)
 

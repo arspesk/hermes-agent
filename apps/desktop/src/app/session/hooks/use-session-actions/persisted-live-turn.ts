@@ -1,5 +1,5 @@
 import { textWithoutReferenceLines } from '@/components/assistant-ui/reference-kinds'
-import { assistantTextPart, type ChatMessage, chatMessageText, textPart } from '@/lib/chat-messages'
+import { assistantTextPart, type ChatMessage, chatMessageText, storedPromptText, textPart } from '@/lib/chat-messages'
 import { withoutCoveredAssistantPrefix } from '@/lib/chat-messages/coverage'
 import { parseErrorSurface } from '@/lib/error-surface'
 import type { SessionMessage, SessionResumeResult } from '@/types/hermes'
@@ -9,7 +9,14 @@ import { reconcileDurableHistory } from './utils'
 
 const rowId = (row: SessionMessage) => row.row_id ?? row.id
 const userText = (text: string) => textWithoutReferenceLines(text).trim()
+// An `@` reference makes the turn prologue rewrite the stored prompt (it appends a
+// `--- Context Warnings ---` or `--- Attached Context ---` block), while the live
+// snapshot keeps what was typed. Compare the stored row the way it is displayed.
+const storedUserText = (row: SessionMessage) => userText(storedPromptText(row))
 const hasTools = (row: SessionMessage) => Array.isArray(row.tool_calls) && row.tool_calls.length > 0
+
+const isStoredOccurrence = (message: ChatMessage) =>
+  message.rowId !== undefined || message.parts.some(part => part.sourceRowId !== undefined)
 
 const renderedText = (raw: string) => {
   const part = assistantTextPart(raw)
@@ -38,12 +45,15 @@ function candidateTurn(
     return null
   }
 
-  const turnMessages = messages.slice(displayStart + 1)
+  // Only stored occurrences are the durable turn. A long chat's refresh grafts the
+  // page onto the cached view, which carries the live reply past the page's end;
+  // counting that copy as durable painted it beside the local live row it came from.
+  const turnMessages = messages.slice(displayStart + 1).filter(isStoredOccurrence)
   const intervals: string[][] = [[]]
 
   for (const row of rows.slice(start + 1)) {
     if (row.role === 'user') {
-      if (userText(String(row.content ?? '')) !== userText(corrections[intervals.length - 1] ?? '')) {
+      if (storedUserText(row) !== userText(corrections[intervals.length - 1] ?? '')) {
         return null
       }
 
@@ -112,7 +122,7 @@ function locateTurn(
     if (
       row.role === 'user' &&
       row.display_kind !== 'steer' &&
-      userText(String(row.content ?? '')) === userText(inflight.user ?? '')
+      storedUserText(row) === userText(inflight.user ?? '')
     ) {
       candidate = candidateTurn(rows, messages, index, inflight.corrections ?? []) ?? candidate
     }
@@ -212,7 +222,17 @@ export function reconcilePersistedLiveTurn(
     return null
   }
 
-  let localStart = previous.findIndex(message => message.role === 'user' && message.rowId === turn.prompt.rowId)
+  // The prompt's durable row, or the send that wrote it: an owner-path receipt can
+  // land before the row exists, so the optimistic bubble may carry no row id yet,
+  // but the stored row records its submission id (`user-<submission id>` locally).
+  const sentAs = turn.prompt.submissionId ? `user-${turn.prompt.submissionId}` : undefined
+
+  let localStart = previous.findIndex(
+    message =>
+      message.role === 'user' &&
+      ((message.rowId !== undefined && message.rowId === turn.prompt.rowId) ||
+        (sentAs !== undefined && message.id === sentAs))
+  )
 
   if (localStart < 0) {
     const tools = new Set(
