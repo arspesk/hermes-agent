@@ -7,7 +7,8 @@ import re
 from typing import Any, Dict, Optional
 
 from agent.context_compressor import (
-    _LEAN_RECOVERY_HEADING, _LEAN_USER_MESSAGES_HEADING, ContextCompressor, is_compaction_summary_message,
+    _INFLIGHT_TASK_REPLAY_HEADER, _LEAN_RECOVERY_HEADING, _LEAN_USER_MESSAGES_HEADING, _SUMMARY_END_MARKER,
+    ContextCompressor, _content_text_for_contains, _part_text, _with_part_text, is_compaction_summary_message,
 )
 from agent.message_content import flatten_message_text
 
@@ -35,6 +36,40 @@ _COMPACTION_INTERNAL_FIELDS = (
 )
 
 
+def _restates_inflight_request(message: dict[str, Any]) -> bool:
+    """Whether the compressor appended the unfinished request to this carrier (the merged layout).
+
+    Anchored on the LAST end marker like ``ContextCompressor._has_merged_inflight_replay``, so a header
+    the summary merely quotes does not count; unlike it, the header need not follow the marker
+    directly, because the replay is appended after any live content the carrier already held.
+    """
+    _, marker, after = _content_text_for_contains(message.get("content")).rpartition(_SUMMARY_END_MARKER)
+    return bool(marker) and _INFLIGHT_TASK_REPLAY_HEADER in after
+
+
+def _without_inflight_replay(content: Any) -> Any:
+    """Carrier display content up to the restated in-flight request the compressor appended last.
+
+    The merged layout appends ``\\n\\n<header>\\n<request>`` to the carrier's tail, so everything from
+    the LAST header on is the restatement; anything before it is real prior-tail content and stays.
+    Returns ``""`` (or ``[]``) when the restatement was all there was.
+    """
+    if isinstance(content, str):
+        head, header, _ = content.rpartition(_INFLIGHT_TASK_REPLAY_HEADER)
+        return head.rstrip() if header else content
+    if isinstance(content, list):
+        last = max((i for i, item in enumerate(content)
+                    if _INFLIGHT_TASK_REPLAY_HEADER in (_part_text(item) or "")), default=None)
+        if last is None:
+            return content
+        before = (_part_text(content[last]) or "").rpartition(_INFLIGHT_TASK_REPLAY_HEADER)[0].rstrip()
+        kept = list(content[:last])
+        if before:
+            kept.append(_with_part_text(content[last], before))
+        return kept
+    return content
+
+
 def project_compaction_message_for_display(message: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Return authentic transcript content, or ``None`` for a pure handoff.
 
@@ -51,6 +86,13 @@ def project_compaction_message_for_display(message: dict[str, Any]) -> Optional[
     projected = ContextCompressor._strip_context_summary_handoff_message(message)
     if projected is None:
         return None
+    if _restates_inflight_request(message):
+        # The request restated after the end marker is the model's copy of a user row that is still
+        # stored and painted on its own; showing it here paints that request twice (#155495).
+        content = _without_inflight_replay(projected.get("content"))
+        if not content:
+            return None
+        projected = {**projected, "content": content}
 
     projected = projected.copy()
     for key in _COMPACTION_INTERNAL_FIELDS:
