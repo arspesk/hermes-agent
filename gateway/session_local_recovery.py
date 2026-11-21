@@ -109,6 +109,28 @@ def _checked_entry(authority, receipt, source, route):
     return entry
 
 
+def _terminal_receipt_gap(db, sid):
+    """True when *sid* will never get a receipt, so ``storage_unavailable`` (retry) is wrong.
+
+    Two shapes: a deleted conversation (its receipt went with it; the retirement fence stays), and
+    a compression segment. A segment's receipt lives on the lineage root (the id ``session.resume``
+    returns as ``stored_session_id``), so a client holding the segment id polls forever; a terminal
+    ``not_found`` ends the loop and the client re-resumes the conversation by its root. A live
+    session whose receipt is merely absent still answers ``storage_unavailable``."""
+    from hermes_state_mutation_retirement import retired_session
+    if retired_session(db, sid):
+        return True
+    lineage = db.get_compression_lineage(sid)
+    root = lineage[0] if lineage else sid
+    if root == sid:
+        return False
+    try:
+        local_receipt(db, root)
+    except RuntimeStoreError:
+        return False
+    return True
+
+
 def owned_receipt(authority, sid):
     """*sid*'s stored receipt with its LOCAL source, route and entry, once all are this owner's.
 
@@ -116,7 +138,12 @@ def owned_receipt(authority, sid):
     hashes it (``local_identity``; a legacy-adopted receipt is bound by its route alone), so a
     store that moved with its profile (another machine, a moved home) still owns its rows. Its
     owner is this store; the route namespace binds the profile."""
-    receipt = local_receipt(authority.db, sid)
+    try:
+        receipt = local_receipt(authority.db, sid)
+    except RuntimeStoreError as exc:
+        if exc.reason == 'storage_unavailable' and _terminal_receipt_gap(authority.db, sid):
+            raise RuntimeStoreError('not_found') from exc
+        raise
     chat_id = (receipt['legacy_session_id'] if 'legacy_session_id' in receipt else
                local_identity(receipt['profile_id'], receipt['principal_id'], receipt['request_id']))
     if receipt['session_id'] != sid or sid != chat_id:
