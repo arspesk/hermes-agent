@@ -113,22 +113,25 @@ def _terminal_receipt_gap(db, sid):
     """True when *sid* will never get a receipt, so ``storage_unavailable`` (retry) is wrong.
 
     Two shapes: a deleted conversation (its receipt went with it; the retirement fence stays), and
-    a compression segment. A segment's receipt lives on the lineage root (the id ``session.resume``
-    returns as ``stored_session_id``), so a client holding the segment id polls forever; a terminal
-    ``not_found`` ends the loop and the client re-resumes the conversation by its root. A live
-    session whose receipt is merely absent still answers ``storage_unavailable``."""
+    a compression segment. A segment's receipt lives on the conversation's logical owner (the id
+    ``session.resume`` returns as ``stored_session_id``), which is not always the compression root:
+    a conversation adopted mid-chain keeps its receipt on the segment it was adopted at. A client
+    holding a later segment id polls forever; a terminal ``not_found`` ends the loop and the client
+    re-resumes by the owner. A live session whose receipt is merely absent still answers
+    ``storage_unavailable``."""
     from hermes_state_mutation_retirement import retired_session
     if retired_session(db, sid):
         return True
-    lineage = db.get_compression_lineage(sid)
-    root = lineage[0] if lineage else sid
-    if root == sid:
-        return False
-    try:
-        local_receipt(db, root)
-    except RuntimeStoreError:
-        return False
-    return True
+    for owner in db.get_compression_lineage(sid):
+        if owner == sid:
+            continue
+        try:
+            receipt = local_receipt(db, owner)
+        except RuntimeStoreError:
+            continue
+        if sid in receipt.get('lineage', ()):
+            return True
+    return False
 
 
 def owned_receipt(authority, sid):
