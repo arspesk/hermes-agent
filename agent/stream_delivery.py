@@ -16,6 +16,16 @@ from agent.history_commentary import COMMENTARY_WITHHELD, commentary_items, visi
 logger = logging.getLogger("run_agent")
 
 
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """True when *fn* takes keyword *name* (or **kwargs): older interim callbacks predate it."""
+    import inspect
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
 def withhold_held_row(agent: Any, assistant_msg: dict[str, Any]) -> dict[str, Any]:
     """Type a held turn's model row ``display_kind="hidden"`` when it has visible text; returns it.
 
@@ -217,7 +227,7 @@ class StreamDeliveryMixin:
             self._delivered_interim_texts.add(normalized)
 
     def _deliver_interim(self, visible: str, *, already_streamed: bool, record: list[str],
-                         asks_clarify: bool = False) -> None:
+                         asks_clarify: bool = False, message_uid: str | None = None) -> None:
         """Hand ``visible`` to ``interim_assistant_callback`` and mark ``record`` delivered; swallows callback errors.
         Commentary is model text ``transform_llm_output`` never sees, so a held turn drops it. With interim
         messages off, prose in the same message as a ``clarify`` call still goes to
@@ -230,7 +240,12 @@ class StreamDeliveryMixin:
         if cb is None:
             return
         try:
-            cb(visible, already_streamed=already_streamed)
+            # The stored row's stable uid lets a client bind this sealed segment to its saved
+            # copy across reconnects and compaction (row ids are rewritten there, uids are not).
+            if message_uid and _accepts_kwarg(cb, "message_uid"):
+                cb(visible, already_streamed=already_streamed, message_uid=message_uid)
+            else:
+                cb(visible, already_streamed=already_streamed)
             for part in record:
                 self._record_delivered_interim_text(part)
         except Exception:
@@ -274,9 +289,11 @@ class StreamDeliveryMixin:
             return
         already_streamed = self._interim_content_fully_streamed(visible)
         self._enqueue_stream_hook("on_interim_message", text=visible, already_streamed=already_streamed)
+        uid = assistant_msg.get("message_uid")
         self._deliver_interim(visible, already_streamed=already_streamed,
                               record=[visible] if clarify_content else undelivered_parts or [visible],
-                              asks_clarify=asks_clarify)
+                              asks_clarify=asks_clarify,
+                              message_uid=uid if isinstance(uid, str) and uid else None)
 
     def _ensure_stream_writer_state(self) -> None:
         """Lazily create the single-writer guard fields (#65991).

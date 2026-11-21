@@ -786,10 +786,14 @@ def _invoke_agent(
 
     # Interim assistant text (commentary beside tool calls, pre-nudge final answer) is sealed
     # by the desktop as its own segment instead of being lost to message.complete.
-    def _interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
+    def _interim_assistant_cb(text: str, *, already_streamed: bool = False,
+                              message_uid: str | None = None) -> None:
         if getattr(agent, "_mute_notification_reply", False):
             return
-        _emit("message.interim", sid, {"text": text, "already_streamed": already_streamed})
+        payload = {"text": text, "already_streamed": already_streamed}
+        if message_uid:
+            payload["message_uid"] = message_uid  # the stored row's stable id, survives compaction
+        _emit("message.interim", sid, payload)
     agent.interim_assistant_callback = (
         _interim_assistant_cb if _load_interim_assistant_messages() else None)
     # A synthesized turn is typed at turn START so a crash persist writes a timeline event,
@@ -916,6 +920,29 @@ def _persisted_turn_receipt(st: _TurnRun, raw: Any, status: str) -> dict | None:
             committed_row_id(before) is not None and committed_row_id(before) == committed_row_id(after)))
 
 
+def _final_reply_uid(result: Any, raw: Any) -> str | None:
+    """Stable ``message_uid`` of the stored row holding this turn's final reply text, or None.
+
+    Row ids are rewritten by compaction; the uid is not, so the client binds the streamed
+    final bubble to its saved copy by this exact id instead of by comparing words."""
+    messages = result.get("messages") if isinstance(result, dict) else None
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text or not isinstance(messages, list):
+        return None
+    from agent.message_content import flatten_message_text
+    for message in reversed(messages):
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "user":
+            return None  # never reach past this turn's prompt
+        if message.get("role") != "assistant":
+            continue
+        uid = message.get("message_uid")
+        if isinstance(uid, str) and uid and flatten_message_text(message.get("content")).strip() == text:
+            return uid
+    return None
+
+
 def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None, cols: int):
     """``(payload, raw, status)`` for message.complete; retains/clears the inflight turn and
     settles the hosted-room terminal receipt."""
@@ -952,6 +979,8 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     payload = {"text": raw, "usage": _get_usage(agent), "status": status}
     if receipt:
         payload["persisted_turn"] = receipt
+    if final_uid := _final_reply_uid(result, raw):
+        payload["message_uid"] = final_uid
     if last_reasoning:
         payload["reasoning"] = last_reasoning
     if status_note:
