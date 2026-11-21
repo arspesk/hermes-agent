@@ -28,6 +28,9 @@ const COMPARED_FIELDS = [
   // Stable backend uid — durable identity like rowId, so a change must publish
   // (a compaction rewrite arrives as new rowIds carrying the same uids).
   'messageUid',
+  // Every stored row uid the bubble stands for (hydration folds, stream-named uids):
+  // durable identity too, so binding a live bubble to its row must publish.
+  'storedMessageUids',
   'persistedTurn',
   'durableComplete',
   'recovered',
@@ -184,6 +187,10 @@ const displayDescriptorsDiffer = (a: ChatMessage, b: ChatMessage) =>
   Boolean(a.contentRefused) !== Boolean(b.contentRefused) ||
   (a.contentRefused?.notice ?? null) !== (b.contentRefused?.notice ?? null)
 
+function sameStoredUids(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  return (a?.length ?? 0) === (b?.length ?? 0) && (a ?? []).every((uid, index) => uid === b?.[index])
+}
+
 export function chatMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean {
   if (
     a.id !== b.id ||
@@ -200,6 +207,7 @@ export function chatMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean 
     a.timestamp !== b.timestamp ||
     a.completedAt !== b.completedAt ||
     flagsDiffer(a, b) ||
+    !sameStoredUids(a.storedMessageUids, b.storedMessageUids) ||
     !chatReactionsEquivalent(a.reactions, b.reactions)
   ) {
     return false

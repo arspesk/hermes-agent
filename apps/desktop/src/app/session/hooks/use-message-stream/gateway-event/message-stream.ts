@@ -3,7 +3,14 @@ import { type BillingBlock, mergeUsage } from '@hermes/shared'
 import { noteTurnSettled } from '@/app/session/hooks/use-session-actions/settled-turns'
 import { burstVibeHearts } from '@/components/chat/vibe-hearts'
 import { translateNow } from '@/i18n'
-import { type GatewayEventPayload, markQueuedPromptStarted } from '@/lib/chat-messages'
+import {
+  type ChatMessage,
+  chatMessageText,
+  type GatewayEventPayload,
+  hasStoredMessageUid,
+  markQueuedPromptStarted,
+  withStoredMessageUid
+} from '@/lib/chat-messages'
 import { coerceGatewayText, coerceThinkingText } from '@/lib/chat-runtime'
 import { playCompletionSound } from '@/lib/completion-sound'
 import { parseErrorSurface } from '@/lib/error-surface'
@@ -27,6 +34,78 @@ import { clearActiveSessionTodos } from '@/store/todos'
 import { segmentStamp } from '../segment-identity'
 
 import type { GatewayEventContext } from './types'
+
+/** The stored row's stable `message_uid` a `message.interim` / `message.complete` names. */
+function storedRowUid(payload: GatewayEventPayload | undefined): string | undefined {
+  const uid = (payload as Record<string, unknown> | undefined)?.message_uid
+
+  return typeof uid === 'string' && uid ? uid : undefined
+}
+
+const normalized = (text: string) => text.replace(/\s+/g, ' ').trim()
+
+const hasStoredRow = (message: ChatMessage) =>
+  message.rowId !== undefined || message.messageUid !== undefined || message.parts.some(part => part.sourceRowId !== undefined)
+
+const toolCallIds = (message: ChatMessage) =>
+  message.parts.flatMap(part => (part.type === 'tool-call' && part.toolCallId ? [part.toolCallId] : []))
+
+/**
+ * Settle the turn's final reply against its stored row by exact `message_uid` (never by words).
+ *
+ * - A hydrated bubble already holds the uid (the app relaunched or reloaded mid-turn and drew the
+ *   turn from history): the bubble the completion just painted from the same text is that row's
+ *   second copy, so it goes. Its tool calls must all be on the stored bubble, else it holds more.
+ * - Otherwise bind the newest reply bubble carrying the final text to the uid, so a later history
+ *   load after a compaction or reconnect folds it by id (ChatMessage.storedMessageUids).
+ */
+export function bindFinalReplyUid<S extends { messages: ChatMessage[] }>(state: S, uid: string, text: string): S {
+  const wanted = normalized(text)
+  const lastUser = state.messages.findLastIndex(message => message.role === 'user')
+
+  const stored = state.messages.find(
+    message => message.role === 'assistant' && hasStoredRow(message) && hasStoredMessageUid(message, uid)
+  )
+
+  if (stored) {
+    const storedTools = new Set(toolCallIds(stored))
+
+    const messages = state.messages.filter(
+      (message, index) =>
+        message === stored ||
+        !(
+          index > lastUser &&
+          message.role === 'assistant' &&
+          !hasStoredRow(message) &&
+          normalized(chatMessageText(message)) === wanted &&
+          toolCallIds(message).every(id => storedTools.has(id))
+        )
+    )
+
+    return messages.length === state.messages.length ? state : { ...state, messages }
+  }
+
+  if (state.messages.some(message => message.role === 'assistant' && hasStoredMessageUid(message, uid))) {
+    return state
+  }
+
+  const target = state.messages.findLastIndex(
+    (message, index) =>
+      index > lastUser &&
+      message.role === 'assistant' &&
+      !message.hidden &&
+      normalized(chatMessageText(message)).endsWith(wanted)
+  )
+
+  if (target < 0) {
+    return state
+  }
+
+  const messages = [...state.messages]
+  messages[target] = withStoredMessageUid(messages[target]!, uid)
+
+  return { ...state, messages }
+}
 
 function firstBillingLine(text: string): string {
   return (text || '').split('\n')[0]?.trim() ?? ''
@@ -279,7 +358,7 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
       const text = coerceGatewayText(payload?.text)
 
       if (text) {
-        finalizeInterimAssistantMessage(sessionId, text, occurredAt, segmentStamp(payload))
+        finalizeInterimAssistantMessage(sessionId, text, occurredAt, segmentStamp(payload), storedRowUid(payload))
       }
     }
 
@@ -437,6 +516,12 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
       payload?.response_reused === true,
       typeof payload?.failure_reason === 'string' ? payload.failure_reason : undefined
     )
+
+    const finalUid = storedRowUid(payload)
+
+    if (finalUid && finalText) {
+      updateSessionState(sessionId, state => bindFinalReplyUid(state, finalUid, finalText))
+    }
 
     if (payload?.status === 'complete') {
       noteFreeTierTurnComplete()

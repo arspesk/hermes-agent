@@ -1,5 +1,6 @@
 export { sameAttachmentTurn } from './attachment-turn'
 export { storedPromptText, toChatMessages } from './hydration'
+export { hasStoredMessageUid, storedUidsOf, withStoredMessageUid } from './stored-uid'
 export {
   appendAssistantTextPart,
   appendReasoningPart,

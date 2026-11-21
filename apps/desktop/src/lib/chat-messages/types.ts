@@ -82,6 +82,11 @@ export type ChatMessage = {
    *  it survives compaction rewrites, so overlap/dedupe keys off it with
    *  `rowId` as fallback. Absent for live/optimistic rows and older backends. */
   messageUid?: string
+  /** Every stored assistant-side row uid this bubble stands for: the hydration fold's rows, or
+   *  the uids the live stream named (`message.interim` / `message.complete` `message_uid`). A
+   *  live bubble whose uids a stored row already holds is that row's copy, matched exactly
+   *  across compaction and reconnects instead of by comparing words. */
+  storedMessageUids?: string[]
   /** The send a stored prompt row holds (`display_metadata.submission_id`); its live copy's id is `user-<it>`. */
   submissionId?: string
   /** Backend transcript rows this message represents — the hydration fold

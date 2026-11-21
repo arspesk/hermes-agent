@@ -40,7 +40,8 @@ export interface GatewayEventDeps {
     sessionId: string,
     text: string,
     occurredAt?: number,
-    stamp?: null | SegmentStamp
+    stamp?: null | SegmentStamp,
+    messageUid?: string
   ) => void
   hydrateFromStoredSession: (
     attempts?: number,

@@ -20,9 +20,11 @@ import {
   queuedPromptAwaitsNextTurn,
   reasoningPart,
   renderMediaTags,
+  hasStoredMessageUid,
   sealOpenToolParts,
   toolEventOwnerMessageId,
-  upsertToolPart
+  upsertToolPart,
+  withStoredMessageUid
 } from '@/lib/chat-messages'
 import type { ErrorSurface } from '@/lib/error-surface'
 import {
@@ -667,7 +669,13 @@ export function useMessageStream({
   )
 
   const finalizeInterimAssistantMessage = useCallback(
-    (sessionId: string, text: string, occurredAt = Date.now() / 1000, stamp?: null | SegmentStamp) => {
+    (
+      sessionId: string,
+      text: string,
+      occurredAt = Date.now() / 1000,
+      stamp?: null | SegmentStamp,
+      messageUid?: string
+    ) => {
       if (stamp) {
         const admitted = admitSegmentSeal(segmentCursorsRef.current.get(sessionId), stamp)
         segmentCursorsRef.current.set(sessionId, admitted.cursor)
@@ -690,6 +698,7 @@ export function useMessageStream({
         }
 
         const streamId = state.streamId
+        const withUid = (message: ChatMessage): ChatMessage => withStoredMessageUid(message, messageUid)
 
         const replaceTextPart = (parts: ChatMessagePart[]) => {
           const visibleText = stripGeneratedImageEchoes(authoritativeText, generatedImageEchoSources(parts)).trim()
@@ -708,18 +717,30 @@ export function useMessageStream({
 
         let nextMessages = state.messages
 
+        // The stored row this seal names is already on screen (a hydrated copy after a
+        // relaunch or compaction, or a redelivered seal): refresh it, never paint it again.
+        const sameStoredRow = messageUid
+          ? nextMessages.find(m => m.role === 'assistant' && hasStoredMessageUid(m, messageUid))
+          : undefined
+
         if (streamId && nextMessages.some(m => m.id === streamId)) {
           // Seal the streaming bubble in place, marked interim so it renders
           // without an action footer (see ChatMessage.interim).
           nextMessages = nextMessages.map(m =>
             m.id === streamId
-              ? {
+              ? withUid({
                   ...m,
                   parts: completeOpenTimelineParts(replaceTextPart(m.parts), occurredAt),
                   completedAt: occurredAt,
                   pending: false,
                   interim: true
-                }
+                })
+              : m
+          )
+        } else if (sameStoredRow) {
+          nextMessages = nextMessages.map(m =>
+            m.id === sameStoredRow.id
+              ? withUid({ ...m, parts: completeOpenTimelineParts(m.parts, occurredAt), pending: false })
               : m
           )
         } else {
@@ -744,13 +765,13 @@ export function useMessageStream({
           if (prevSameText) {
             nextMessages = nextMessages.map(m =>
               m.id === prevSameText.id
-                ? {
+                ? withUid({
                     ...m,
                     parts: completeOpenTimelineParts(replaceTextPart(m.parts), occurredAt),
                     completedAt: occurredAt,
                     pending: false,
                     interim: true
-                  }
+                  })
                 : m
             )
           } else {
@@ -765,7 +786,8 @@ export function useMessageStream({
                 completedAt: occurredAt,
                 pending: false,
                 interim: true,
-                branchGroupId: state.pendingBranchGroup ?? undefined
+                branchGroupId: state.pendingBranchGroup ?? undefined,
+                ...(messageUid ? { storedMessageUids: [messageUid] } : {})
               }
             ]
           }

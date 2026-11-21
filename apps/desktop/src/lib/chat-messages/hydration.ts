@@ -402,6 +402,16 @@ const storedMessageUid = (message: SessionMessage): string | undefined =>
 const messageUidField = (messageUid: string | undefined): { messageUid?: string } =>
   messageUid === undefined ? {} : { messageUid }
 
+// Assistant bubbles list every stored row uid they fold (ChatMessage.storedMessageUids).
+const storedUidsField = (
+  role: ChatMessage['role'],
+  uids: readonly (string | undefined)[]
+): { storedMessageUids?: string[] } => {
+  const present = [...new Set(uids.filter((uid): uid is string => typeof uid === 'string' && uid !== ''))]
+
+  return role === 'assistant' && present.length ? { storedMessageUids: present } : {}
+}
+
 export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
   const result: ChatMessage[] = []
   let pendingToolParts: ChatMessagePart[] = []
@@ -466,6 +476,16 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     pendingToolUids = []
   }
 
+  /** Record stored row uids a folded assistant bubble stands for (see ChatMessage.storedMessageUids). */
+  const noteStoredUids = (message: ChatMessage, uids: readonly (string | undefined)[]) => {
+    const known = message.storedMessageUids ?? []
+    const fresh = uids.filter((uid): uid is string => typeof uid === 'string' && uid !== '' && !known.includes(uid))
+
+    if (fresh.length) {
+      message.storedMessageUids = [...known, ...fresh]
+    }
+  }
+
   /** Attribute `rows` backend rows to a folded message (absent field means one). */
   const absorbRows = (message: ChatMessage | undefined, rows: number) => {
     if (message && rows > 0) {
@@ -496,6 +516,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     active.durableComplete = false
     active.timestamp = earliestTimestamp(active.timestamp, timestamp, ...parts.map(part => part.timestamp))
     absorbRows(active, pendingToolRows)
+    noteStoredUids(active, pendingToolUids)
 
     if (active.messageUid === undefined && pendingToolUids.length > 0) {
       active.messageUid = pendingToolUids[0]
@@ -516,7 +537,9 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         parts: pendingToolParts,
         durableComplete: false,
         ...(pendingToolRows > 1 ? { serverRowSpan: pendingToolRows } : {}),
-        ...(pendingToolUids.length > 0 ? { messageUid: pendingToolUids[0] } : {}),
+        ...(pendingToolUids.length > 0
+          ? { messageUid: pendingToolUids[0], storedMessageUids: [...new Set(pendingToolUids)] }
+          : {}),
         timestamp: pendingToolTimestamp
       })
       activeAssistantIndex = result.length - 1
@@ -686,6 +709,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     }
 
     let pendingAbsorbedRows = 0
+    let pendingAbsorbedUids: string[] = []
 
     // A machine notice stored as an assistant row (the failed-turn boundary) is
     // Hermes speaking: it must not join the tool-call reply it follows.
@@ -694,6 +718,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         if (!appendPartsToActiveAssistant(pendingToolParts, message.timestamp ?? pendingToolTimestamp)) {
           parts.unshift(...pendingToolParts)
           pendingAbsorbedRows = pendingToolRows
+          pendingAbsorbedUids = [...pendingToolUids]
         }
 
         clearPendingTools()
@@ -709,6 +734,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
       if (activeAssistant && (currentHasToolCall || activeHasToolCall)) {
         foldIntoToolBubble(activeAssistant, message, parts, durableComplete)
+        noteStoredUids(activeAssistant, [messageUid])
         activeAssistant.timestamp = earliestTimestamp(
           activeAssistant.timestamp,
           message.timestamp,
@@ -756,6 +782,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       timestamp: earliestTimestamp(message.timestamp, ...parts.map(part => part.timestamp)),
       ...(rowId !== undefined ? { rowId } : {}),
       ...messageUidField(messageUid),
+      ...storedUidsField(displayRole, [...pendingAbsorbedUids, messageUid]),
       ...promptSubmission(message),
       ...(pendingAbsorbedRows > 0 ? { serverRowSpan: pendingAbsorbedRows + 1 } : {}),
       ...(reactions.length ? { reactions } : {}),
