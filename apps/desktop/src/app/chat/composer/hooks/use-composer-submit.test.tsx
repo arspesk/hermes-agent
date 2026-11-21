@@ -74,6 +74,7 @@ function renderSubmitHook({
   const onSteerHidden = vi.fn(async () => true)
   const onSubmit = vi.fn(async () => true)
   const queueCurrentDraft = vi.fn(() => true)
+  const interruptWithCurrentDraft = vi.fn(async () => true)
   let updatePaneVisible: Dispatch<SetStateAction<boolean>> | undefined
 
   const clearDraft = vi.fn(() => {
@@ -125,6 +126,7 @@ function renderSubmitHook({
         exitQueuedEdit: vi.fn(() => false),
         focusInput,
         inputDisabled,
+        interruptWithCurrentDraft,
         loadIntoComposer,
         onCancel,
         onSteer,
@@ -147,6 +149,7 @@ function renderSubmitHook({
     editor,
     focusInput,
     hook,
+    interruptWithCurrentDraft,
     onCancel,
     onSteer,
     onSteerHidden,
@@ -555,12 +558,13 @@ describe('useComposerSubmit busy-turn routing', () => {
     expect(onCancel).not.toHaveBeenCalled()
   })
 
-  it('queues an attachment-bearing follow-up while busy', () => {
+  it.each(['steer', 'queue'] as const)('queues an attachment-bearing follow-up while busy under %s', mode => {
     const attachment: ComposerAttachment = { id: 'doc', kind: 'file', label: 'notes.txt' }
 
-    const { hook, onCancel, onSteer, onSubmit, queueCurrentDraft } = renderSubmitHook({
+    const { hook, interruptWithCurrentDraft, onCancel, onSteer, onSubmit, queueCurrentDraft } = renderSubmitHook({
       attachments: [attachment],
       busy: true,
+      busyInputMode: mode,
       text: 'read this'
     })
 
@@ -569,6 +573,32 @@ describe('useComposerSubmit busy-turn routing', () => {
     })
 
     expect(queueCurrentDraft).toHaveBeenCalledTimes(1)
+    expect(interruptWithCurrentDraft).not.toHaveBeenCalled()
+    expect(onSteer).not.toHaveBeenCalled()
+    expect(onSubmit).not.toHaveBeenCalled()
+    expect(onCancel).not.toHaveBeenCalled()
+  })
+
+  // A screenshot sent mid-turn under the interrupt policy used to sit in the
+  // queue until the live turn ended on its own (2026-11-21): it must stop the
+  // turn and run next, through the reach-the-queue interrupt (never the
+  // Stop-button halt, which parks the queue).
+  it('interrupts with an attachment-bearing follow-up under the interrupt policy', () => {
+    const attachment: ComposerAttachment = { id: 'shot', kind: 'image', label: 'screenshot.png' }
+
+    const { hook, interruptWithCurrentDraft, onCancel, onSteer, onSubmit, queueCurrentDraft } = renderSubmitHook({
+      attachments: [attachment],
+      busy: true,
+      busyInputMode: 'interrupt',
+      text: 'same happened with this thread'
+    })
+
+    act(() => {
+      hook.result.current.submitDraft()
+    })
+
+    expect(interruptWithCurrentDraft).toHaveBeenCalledTimes(1)
+    expect(queueCurrentDraft).not.toHaveBeenCalled()
     expect(onSteer).not.toHaveBeenCalled()
     expect(onSubmit).not.toHaveBeenCalled()
     expect(onCancel).not.toHaveBeenCalled()

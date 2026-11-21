@@ -616,6 +616,32 @@ export function useComposerQueue({
     [activeQueueSessionKey, busy, onCancel, queueEdit, runDrain]
   )
 
+  // Busy Enter on a payload a redirect cannot carry (attachments) under the
+  // `interrupt` busy policy: the user asked for stop-and-correct, so the words
+  // must not sit behind the live turn until it ends on its own. Queue the draft
+  // (the only durable copy), lift it to the head, then interrupt with the raw
+  // onCancel — the same reach-the-queue path as send-now, so the settle drain
+  // sends it next instead of parking it like a Stop would.
+  const interruptWithCurrentDraft = useCallback(async (): Promise<boolean> => {
+    const key = activeQueueSessionKey
+    const entryId = randomUuid()
+    const queued = await Promise.resolve(queueCurrentDraft(entryId))
+
+    if (!queued) {
+      return false
+    }
+
+    if (key) {
+      promoteQueuedPrompt(key, entryId)
+      unparkQueuedPrompts(key)
+    }
+
+    triggerHaptic('submit')
+    void Promise.resolve(onCancel())
+
+    return true
+  }, [activeQueueSessionKey, onCancel, queueCurrentDraft])
+
   // Deliver a queued entry as a mid-turn redirect — the queue-panel sibling of
   // the composer's steer-on-Enter. No interrupt, no drain lock: a redirect
   // rides the live turn (the gateway either restarts the active request with
@@ -835,6 +861,7 @@ export function useComposerQueue({
     drainNextQueued,
     editingQueuedPrompt,
     exitQueuedEdit,
+    interruptWithCurrentDraft,
     queueCurrentDraft,
     queueEdit,
     queueParked,

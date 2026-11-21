@@ -363,6 +363,7 @@ export function ChatBar({
     drainNextQueued,
     editingQueuedPrompt,
     exitQueuedEdit,
+    interruptWithCurrentDraft,
     queueCurrentDraft,
     queueEdit,
     queueParked,
@@ -441,6 +442,7 @@ export function ChatBar({
     exitQueuedEdit,
     focusInput,
     inputDisabled,
+    interruptWithCurrentDraft,
     loadIntoComposer,
     // The submit engine's only cancel call is the Stop-button branch (busy +
     // empty composer) — an explicit halt, so it parks the queue.

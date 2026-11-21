@@ -62,6 +62,8 @@ interface UseComposerSubmitArgs {
   exitQueuedEdit: (action: 'cancel' | 'save') => boolean
   focusInput: () => void
   inputDisabled: boolean
+  /** Queue the draft at the head and interrupt the live turn so it runs next (reach-the-queue, never a park). */
+  interruptWithCurrentDraft?: () => Promise<boolean>
   loadIntoComposer: (text: string, attachments: ComposerAttachment[]) => void
   onCancel: ChatBarProps['onCancel']
   onSteer: ChatBarProps['onSteer']
@@ -103,6 +105,7 @@ export function useComposerSubmit({
   exitQueuedEdit,
   focusInput,
   inputDisabled,
+  interruptWithCurrentDraft,
   loadIntoComposer,
   onCancel,
   onSteer,
@@ -376,11 +379,17 @@ export function useComposerSubmit({
       } else if (busyInputMode !== null) {
         steerDraft(busyInputMode)
       }
+    } else if (payloadPresent && !blockingPrompt && busyInputMode === 'interrupt' && interruptWithCurrentDraft) {
+      // Attachments can't ride a redirect (no tool-result image carriage), but
+      // the interrupt policy still means "stop and take this now": queue the
+      // payload at the head and interrupt, so it runs as the very next turn
+      // instead of waiting for the live one to finish on its own.
+      void interruptWithCurrentDraft()
     } else if (payloadPresent) {
-      // Attachments can't ride a redirect (no tool-result image carriage) —
-      // queue the whole payload for the next turn. Same for a turn parked on
-      // an approval/sudo/secret prompt: a steer can't reach the model while
-      // the tool batch is blocked, so the message runs as the next turn.
+      // Attachments under the steer/queue policies queue for the next turn.
+      // Same for a turn parked on an approval/sudo/secret prompt: a steer
+      // can't reach the model while the tool batch is blocked, and stopping
+      // it would eat the prompt, so the message runs as the next turn.
       queueCurrentDraft()
     } else {
       // Stop button (the only way to reach here while busy with an empty

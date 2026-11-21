@@ -352,6 +352,41 @@ describe('useComposerQueue park integration', () => {
     expect(onSubmit.mock.calls[0]?.[0]).toBe('send me now')
   })
 
+  // Busy Enter with a screenshot under the interrupt policy (2026-11-21): the
+  // draft must run as the very next turn, ahead of older queued entries and
+  // through a park an earlier Stop left behind, instead of waiting for the
+  // live turn to end on its own.
+  it('interruptWithCurrentDraft queues the draft at the head and interrupts so it drains next', async () => {
+    enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'older queued' })
+    parkQueuedPrompts(SESSION_KEY)
+
+    const { draftRef, hook, onCancel, onSubmit } = renderQueueHook({ busy: true, draft: 'same happened here' })
+
+    await act(async () => {
+      expect(await hook.result.current.interruptWithCurrentDraft()).toBe(true)
+    })
+
+    expect(draftRef.current).toBe('')
+    expect(onCancel).toHaveBeenCalledTimes(1)
+    expect(isQueueParked(SESSION_KEY)).toBe(false)
+    expect(getQueuedPrompts(SESSION_KEY).map(entry => entry.text)).toEqual(['same happened here', 'older queued'])
+
+    hook.rerender({ busy: false })
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled())
+    expect(vi.mocked(onSubmit).mock.calls[0]?.[0]).toBe('same happened here')
+  })
+
+  it('interruptWithCurrentDraft leaves the live turn alone when nothing could be queued', async () => {
+    const { hook, onCancel } = renderQueueHook({ busy: true, draft: '   ' })
+
+    await act(async () => {
+      expect(await hook.result.current.interruptWithCurrentDraft()).toBe(false)
+    })
+
+    expect(onCancel).not.toHaveBeenCalled()
+  })
+
   it('steerQueuedNow delivers via onSteer without cancelling and removes the entry', async () => {
     const entry = enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'steer me' })
     const onSteer = vi.fn(async () => true)

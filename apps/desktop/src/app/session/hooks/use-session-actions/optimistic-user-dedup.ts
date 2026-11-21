@@ -116,11 +116,30 @@ export function committedTwinAfterRotation(local: ChatMessage, committed: ChatMe
 }
 
 /**
- * Whether a committed user row is this optimistic send's twin: exact identity,
- * or the rotation/interrupt twin proven by time, and the same words (reference
- * lines folded away) or the same attachment turn.
+ * The send identity both sides carry: the optimistic bubble is `user-<id>`
+ * (and may hold `submissionId`), and the stored row records the same id in
+ * `display_metadata.submission_id`. Unlike text, it survives every backend
+ * rewrite of the stored prompt (attachment markers, memory blocks, plugin
+ * notes appended to a multimodal turn) and every compaction renumbering.
+ */
+export function sameSubmission(local: ChatMessage, committed: ChatMessage): boolean {
+  const id = committed.submissionId
+
+  return Boolean(
+    id && local.role === committed.role && (local.submissionId === id || local.id === `user-${id}`)
+  )
+}
+
+/**
+ * Whether a committed user row is this optimistic send's twin: the same
+ * submission id, or exact row identity / the rotation-interrupt twin proven by
+ * time with the same words (reference lines folded away) or attachment turn.
  */
 export function optimisticUserFoldsInto(local: ChatMessage, committed: ChatMessage): boolean {
+  if (sameSubmission(local, committed)) {
+    return true
+  }
+
   if (!conflictingTranscriptIdentity(local, committed) || committedTwinAfterRotation(local, committed)) {
     return (
       textWithoutReferenceLines(chatMessageText(committed)) ===
