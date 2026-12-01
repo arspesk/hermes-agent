@@ -40,8 +40,8 @@ export function readControlFrame(text: string): Record<string, unknown> | null {
  *
  * noVNC owns the socket: its `Websock` feeds EVERY message through `new Uint8Array(event.data)`,
  * so a text frame becomes a run of zero bytes inside its RFB parser and desynchronises the
- * stream. The bridge's control frames (`input_capability`, `host_state`) are text, so the pane
- * reads them itself. noVNC binds `onmessage` synchronously inside the RFB constructor, so
+ * stream. The bridge's control frames (`input_capability`, `host_state`, `host_session`) are
+ * text, so the pane reads them itself. noVNC binds `onmessage` synchronously inside the RFB constructor, so
  * wrapping it immediately afterwards keeps every text frame out of noVNC while binary frames
  * flow into it untouched.
  */

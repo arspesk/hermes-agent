@@ -160,14 +160,13 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
   // The bridge's per-connection answers, both delivered as text frames beside the RFB bytes:
   // whether THIS connection can forward input at all (and why not), and what the console is doing.
   const [input, setInput] = useState<InputCapability | null>(null)
+  // Per-connection console-session state. `host_state` is HOST-GLOBAL — another viewer can be the
+  // one sitting in a login window — so it may raise the banner, but only THIS connection's own
+  // evidence (`host_session`, sent by its bridge when pixels from this socket prove the console
+  // took over) may clear it. Once cleared it stays cleared for this connection: re-showing it was
+  // what made the pane redial into a fresh login-window session (#903).
   const [hostConsole, setHostConsole] = useState<HostConsoleState>({ locked: null, virtualLogin: null })
-  // EVERY password-only connection lands in a separate login-window session first; once the user
-  // logs in there, the same connection becomes the real console. Reconnect once at that handover
-  // so the pane is not left holding a stream that stopped painting (the bridge's request watchdog
-  // is the other half of that fix).
-  const [switchTick, setSwitchTick] = useState(0)
-  const handledSwitch = useRef(0)
-  const sawVirtualLogin = useRef(false)
+  const [consoleTookOver, setConsoleTookOver] = useState(false)
   const attachGeneration = useRef(0)
   const dialedAt = useRef(0)
   const rapidEvictions = useRef(0)
@@ -263,6 +262,8 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
       setError(null)
       // Whatever the last connection negotiated does not describe this one.
       setInput(null)
+      // Nor does its console session: a new socket has no switch evidence of its own yet.
+      setConsoleTookOver(false)
 
       try {
         // Load the client BEFORE dialing: noVNC's Websock installs its own `onopen`, so a socket that
@@ -348,14 +349,18 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
             const virtualLogin = typeof payload.virtual_login === 'boolean' ? payload.virtual_login : null
             setHostConsole({ locked, virtualLogin })
 
-            if (virtualLogin === true) {
-              sawVirtualLogin.current = true
-            } else if (virtualLogin === false && sawVirtualLogin.current) {
-              // The login window became the console: this connection may have lost its frame flow
-              // across the handover. Reconnect once into the session that just took over.
-              sawVirtualLogin.current = false
-              setSwitchTick(tick => tick + 1)
+            return
+          }
+
+          if (payload.op === 'host_session') {
+            // This connection's own bridge saw the console take over ITS upstream (pixels / a new
+            // framebuffer geometry after the host reported the switch). Clear the banner and keep
+            // the RFB connection: a redial would land in a fresh login window (#903).
+            if (payload.switch === true) {
+              setConsoleTookOver(true)
             }
+
+            return
           }
         })
         client.addEventListener('connect', () => {
@@ -472,17 +477,6 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
       }
     }
   }, [iHold, input])
-
-  // Reconnect once when the login window becomes the console (virtual_login true -> false). One
-  // reconnect per handover: a stream that keeps reporting handovers cannot loop.
-  useEffect(() => {
-    if (!switchTick || handledSwitch.current === switchTick) {
-      return
-    }
-
-    handledSwitch.current = switchTick
-    void attach(false)
-  }, [attach, switchTick])
 
   const start = useCallback(async () => {
     setBusy(true)
@@ -783,9 +777,11 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
           </div>
         ) : null}
         <div className="pointer-events-none absolute inset-x-0 top-0 flex flex-col">
-          {hostConsole.virtualLogin ? (
+          {hostConsole.virtualLogin && !consoleTookOver ? (
             // A locked Mac gives a password-only viewer its OWN login-window session. It is not
-            // the console, and it will not start showing it by itself once the console unlocks.
+            // the console, and it will not start showing it by itself once the console unlocks —
+            // but the SAME connection becomes the console when the human logs in there, so the
+            // banner clears on this connection's own evidence and the socket is kept.
             <div className="bg-amber-950/85 px-3 py-1.5 text-center text-xs text-amber-100">
               {t.screen.virtualLoginBanner}
             </div>
