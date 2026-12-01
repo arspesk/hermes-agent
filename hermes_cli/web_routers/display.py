@@ -81,10 +81,17 @@ _UNREADABLE_LEASE = object()
 #: viewer the host-global ``virtual_login`` edge says nothing about any single connection, so the
 #: honest answer there is "unconfirmed" rather than either viewer's banner being cleared.
 _attached_viewers: dict = {}
+#: Membership generation per console: bumped on EVERY attach and detach, so a viewer that sampled
+#: ``virtual_login=true`` can tell whether the membership it sampled still holds when the false edge
+#: arrives. A join or leave between the two edge observations means the edge cannot be that
+#: viewer's own, and the claim is withheld. Never popped: the counter must stay monotonic for the
+#: process, or a reused key could make an old sample look current again.
+_viewer_generations: dict = {}
 
 
 def _attach_viewer(key) -> None:
     _attached_viewers[key] = _attached_viewers.get(key, 0) + 1
+    _viewer_generations[key] = _viewer_generations.get(key, 0) + 1
 
 
 def _detach_viewer(key) -> None:
@@ -93,11 +100,17 @@ def _detach_viewer(key) -> None:
         _attached_viewers[key] = remaining
     else:
         _attached_viewers.pop(key, None)
+    _viewer_generations[key] = _viewer_generations.get(key, 0) + 1
 
 
 def _sole_viewer(key) -> bool:
     """True when THIS host console has exactly one display viewer attached."""
     return _attached_viewers.get(key, 0) == 1
+
+
+def _viewer_generation(key) -> int:
+    """The console's membership generation: changes on every attach and detach."""
+    return _viewer_generations.get(key, 0)
 
 
 def _lease_stamp(path: Optional[Path]):
@@ -548,17 +561,22 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
     # watchdog — and both run on this loop, so a plain dict is enough.
     upstream: dict = {"writer": None}
 
-    async def note_console_takeover() -> None:
-        """Tell the pane the login window became the console while it was the ONLY viewer.
+    async def note_console_takeover(sampled_generation: int) -> None:
+        """Tell the pane the login window became the console, if the sample still proves it.
 
         ``host_state``'s ``virtual_login`` is host-global, so the edge on its own proves nothing
-        about one connection: with a second viewer attached the other one may still be sitting in
-        a login window. Only the sole-viewer edge is real evidence — there is no virtual login
-        session anywhere — and only then does the gateway claim the takeover for this viewer.
+        about one connection. The claim needs the membership it was sampled under: no viewer may
+        have joined or left between the true sample and the false one, and this viewer must still
+        be the only one attached. Both are re-checked HERE, under the send lock and immediately
+        before the write, because the poll awaited a thread and the ``host_state`` write since the
+        sample — either await is a window for the membership to change.
         """
-        _log.info("display ws: console session switched (sole viewer, viewer=%s display=%s)",
-                  _viewer_label(viewer_id), _display_summary())
-        await send_control({"op": "host_session", "console": True})
+        async with send_lock:
+            if _viewer_generation(viewers_key) != sampled_generation or not _sole_viewer(viewers_key):
+                return  # a join or leave happened between the edge's two observations: no evidence
+            _log.info("display ws: console session switched (sole viewer, viewer=%s display=%s)",
+                      _viewer_label(viewer_id), _display_summary())
+            await ws.send_text(json.dumps({"op": "host_session", "console": True}))
 
     authenticated = asyncio.Event()
     viewer_handshake = ViewerHandshake() if endpoint else None
@@ -728,7 +746,14 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         from tools.bot_desktop import host_display
 
         last: Optional[dict] = None
+        #: The membership this viewer's most recent ``virtual_login=true`` observation was taken
+        #: under, and whether it was the sole viewer then. A true→false edge only becomes a claim
+        #: when neither changed by the time the claim would be sent.
+        true_sample: dict = {"generation": None, "sole": False}
         while True:
+            # Sampled BEFORE the off-loop read: an attach or detach while the console state is
+            # being read bumps the generation, so that true sample can never later look current.
+            generation = _viewer_generation(viewers_key)
             try:
                 state = await asyncio.to_thread(host_display.host_state)
             except Exception:  # ioreg is best effort; never end a stream over it
@@ -738,13 +763,18 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 "locked": None if state is None else state["locked"],
                 "virtual_login": None if state is None else state["virtual_login"],
             }
-            takeover = (last is not None and last.get("virtual_login") is True
-                        and payload["virtual_login"] is False and _sole_viewer(viewers_key))
+            if payload["virtual_login"] is True:
+                true_sample["generation"] = generation
+                true_sample["sole"] = _sole_viewer(viewers_key)
+            takeover_generation = None
+            if (last is not None and last.get("virtual_login") is True
+                    and payload["virtual_login"] is False and true_sample["sole"]):
+                takeover_generation = true_sample["generation"]
             if payload != last:
                 last = payload
                 await send_control(payload)
-            if takeover:
-                await note_console_takeover()
+            if takeover_generation is not None:
+                await note_console_takeover(takeover_generation)
             await asyncio.sleep(_HOST_STATE_INTERVAL_S)
 
     tasks = [asyncio.create_task(rfb_to_ws()), asyncio.create_task(ws_to_rfb()),
