@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import io
 import struct
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -580,7 +581,11 @@ def test_the_bridge_converts_pixels_off_the_event_loop(tmp_path, monkeypatch):
 
 
 def test_the_bridge_logs_the_connection_lifecycle(tmp_path, monkeypatch, caplog):
-    """The sessions that froze live logged nothing at all; every close must now be explainable."""
+    """The sessions that froze live logged nothing at all; every close must now be explainable.
+
+    The viewer id is a capability (whoever presents it takes the lease), so the lines carry the
+    same short hash the lease publishes — never the raw id.
+    """
     import logging
 
     server = _ScreenSharing()
@@ -606,21 +611,97 @@ def test_the_bridge_logs_the_connection_lifecycle(tmp_path, monkeypatch, caplog)
             if server.handlers:
                 await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
 
-    with caplog.at_level(logging.INFO, logger="hermes_cli.web_routers.display"):
+    with caplog.at_level(logging.INFO, logger="gateway.display"):
         asyncio.run(run())
 
-    lines = [record.getMessage() for record in caplog.records
-             if record.name == "hermes_cli.web_routers.display"]
+    lines = [record.getMessage() for record in caplog.records if record.name == "gateway.display"]
     connect = next(line for line in lines if line.startswith("display ws connect:"))
     proxy = next(line for line in lines if line.startswith("display ws proxy:"))
     close = next(line for line in lines if line.startswith("display ws close:"))
 
-    assert "viewer-7" in connect
+    # The gateway component, so the configured gateway.log handler keeps it (see hermes_logging's
+    # COMPONENT_PREFIXES: ``gateway`` is what routes a record into gateway.log).
+    assert caplog.records and all(record.name == "gateway.display" for record in caplog.records
+                                 if "display ws" in record.getMessage())
+    assert lease.viewer_hash("viewer-7") in connect
+    assert "viewer-7" not in connect, "the viewer id is a capability and never reaches a log line"
     assert "display=3" in proxy and "2560x1440" in proxy and "Beyond TV" in proxy
-    assert "viewer-7" in close and "mode=proxy" in close
+    assert lease.viewer_hash("viewer-7") in close and "mode=proxy" in close
     assert "frames=" in close and "bytes=" in close and "code=" in close
     assert not any(record.levelno >= logging.WARNING for record in caplog.records
-                   if record.name == "hermes_cli.web_routers.display")
+                   if record.name == "gateway.display")
+    _assert_no_errors(server)
+
+
+def test_a_switch_during_the_off_loop_render_never_sends_the_old_crop(tmp_path, monkeypatch):
+    """The picker race, made deterministic.
+
+    The reader awaits the worker thread between ``take_paints`` and ``apply_paints``, and a text
+    frame can switch displays inside that window. Before round 5 the parse loop had already queued
+    the next request for the OLD display, and the switch's request went upstream right behind it —
+    the server then saw ``(997, 0, 2560, 1440)`` where the pane wanted ``(0, 1440, 1280, 720)``.
+    Here the stale conversion is held open until the switch has been written, so the ordering is
+    no longer a matter of scheduler luck.
+    """
+    import threading
+
+    server = _ScreenSharing()
+    for info in DISPLAYS:
+        server.frames[info.id] = _frame(info.id, np.full((RECTS[info.id].h, RECTS[info.id].w, 3),
+                                                        (10, 20, 30), np.uint8))
+    real = rt.render_paints
+    rendering = threading.Event()
+    release = threading.Event()
+
+    def _held(paints, pixel_format):
+        rendering.set()
+        if not release.wait(5):
+            raise AssertionError("the render was never released")
+        return real(paints, pixel_format)
+
+    monkeypatch.setattr(display, "render_paints", _held)
+
+    async def run():
+        running = await asyncio.start_server(server._serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        ws = _Ws()
+        task = asyncio.create_task(display._bridge(ws, {"hermes_home": str(tmp_path), "viewer_id": "v"}))
+        try:
+            await ws.handshake()
+            await asyncio.wait_for(ws.outgoing.get(), 5)  # ServerInit
+            ws.send(struct.pack(">BxH", 2, 2) + struct.pack(">ii", 1, 7)
+                    + struct.pack(">BBHHHH", 3, 0, 0, 0, FB_W, FB_H))
+            first = await _upstream_messages(server, 3)
+            assert struct.unpack(">HHHH", first[2:10]) == (997, 0, 2560, 1440)
+
+            await asyncio.to_thread(rendering.wait, 5)   # its answer is being converted
+            ws.send_viewer_text('{"op": "display", "id": 2}')
+
+            switched = await _upstream_messages(server, 3)
+            assert struct.unpack(">HHHH", switched[2:10]) == (0, 1440, 1280, 720), \
+                "the switch's request is the next thing upstream sees"
+
+            release.set()
+            await asyncio.sleep(0.3)                     # let the stale conversion land
+            late = []
+            while True:
+                try:
+                    late.append(server.received.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            old_crop = [m for m in late if m[0] == 3
+                        and struct.unpack(">HHHH", m[2:10]) == (997, 0, 2560, 1440)]
+            assert not old_crop, f"a request for the old crop reached upstream: {old_crop!r}"
+        finally:
+            release.set()
+            ws.disconnect(1000)
+            await asyncio.wait_for(task, 5)
+            running.close()
+            await running.wait_closed()
+            if server.handlers:
+                await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
+
+    asyncio.run(run())
     _assert_no_errors(server)
 
 
@@ -662,11 +743,115 @@ def test_the_bridge_re_asks_upstream_when_a_switch_swallows_the_answer(tmp_path,
     _assert_no_errors(server)
 
 
-def test_the_display_logger_reaches_a_handler_without_a_verbose_flag():
-    """Item 7: the frozen sessions logged NOTHING, because INFO was dropped with the root unhandled."""
+_GATEWAY_LOG_PROBE = r"""
+import logging
+import sys
+from pathlib import Path
+
+home, order = Path(sys.argv[1]), sys.argv[2]
+if order == "display-first":
+    from hermes_cli.web_routers import display  # noqa: F401  (imported BEFORE logging exists)
+
+import hermes_logging
+from hermes_logging import setup_logging
+
+if order == "logging-first":
+    setup_logging(hermes_home=home, mode="gateway", force=True)
+    from hermes_cli.web_routers import display  # noqa: F401  (imported AFTER logging exists)
+else:
+    setup_logging(hermes_home=home, mode="gateway", force=True)
+
+logger = logging.getLogger("gateway.display")
+print("handlers=%d propagate=%s" % (len(logger.handlers), logger.propagate))
+logger.info("display ws connect: viewer=probe-connect profile=%s transport=local", home)
+logger.info("display ws close: viewer=probe-close mode=proxy")
+hermes_logging.flush_log_queue()
+"""
+
+
+@pytest.fixture
+def gateway_logging(tmp_path):
+    """Real ``mode="gateway"`` logging into *tmp_path*, undone afterwards."""
     import logging
 
-    logger = logging.getLogger("hermes_cli.web_routers.display")
+    import hermes_logging
 
-    assert logger.isEnabledFor(logging.INFO), "an INFO line must not need --verbose to exist"
-    assert logger.handlers or logging.getLogger().handlers, "something must print it"
+    root = logging.getLogger()
+    saved_level = root.level
+    hermes_logging._reset_queued_handlers()
+    try:
+        yield tmp_path / "logs" / "gateway.log"
+    finally:
+        hermes_logging._reset_queued_handlers()
+        hermes_logging._logging_initialized = False
+        root.setLevel(saved_level)
+
+
+@pytest.mark.parametrize("order", ["display-first", "logging-first"])
+def test_gateway_mode_routes_the_display_logger_whatever_the_import_order(tmp_path, order):
+    """The module installs no handler of its own: the configured gateway handler owns the file.
+
+    Imported first, the module used to pin its own stderr handler and turn propagation off, so
+    ``gateway.log`` never saw a line. Both orders must land it there, exactly once.
+    """
+    import os
+    import subprocess
+    import sys
+
+    home = tmp_path / "home"
+    home.mkdir()
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    done = subprocess.run([sys.executable, "-c", _GATEWAY_LOG_PROBE, str(home), order],
+                          capture_output=True, text=True, env=env, timeout=120, check=False)
+    assert done.returncode == 0, done.stderr[-2000:]
+
+    gateway_log = (home / "logs" / "gateway.log").read_text(encoding="utf-8-sig")
+    assert gateway_log.count("display ws connect: viewer=probe-connect") == 1, gateway_log
+    assert gateway_log.count("display ws close: viewer=probe-close") == 1, gateway_log
+    # The module's own logger is bare in the probe process, in both import orders.
+    assert "handlers=0 propagate=True" in done.stdout, done.stdout
+
+
+def test_the_bridge_lifecycle_reaches_the_configured_gateway_log(tmp_path, monkeypatch,
+                                                                gateway_logging):
+    """The real bridge, gateway logging configured: connect and close in ``gateway.log`` once each.
+
+    Asserted by reading the handler's own file, not by trusting a call site.
+    """
+    import hermes_logging
+
+    server = _ScreenSharing()
+    server.frames[3] = _frame(3, np.full((RECTS[3].h, RECTS[3].w, 3), (10, 20, 30), np.uint8))
+    hermes_logging.setup_logging(hermes_home=tmp_path, mode="gateway", force=True)
+
+    async def run():
+        running = await asyncio.start_server(server._serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        ws = _Ws()
+        task = asyncio.create_task(display._bridge(ws, {"hermes_home": str(tmp_path),
+                                                       "viewer_id": "viewer-9"}))
+        try:
+            await ws.handshake()
+            await asyncio.wait_for(ws.outgoing.get(), 5)
+            ws.send(struct.pack(">BxH", 2, 2) + struct.pack(">ii", 1, 7)
+                    + struct.pack(">BBHHHH", 3, 0, 0, 0, FB_W, FB_H))
+            await _next_message(ws, lambda data: len(data) >= 16
+                                and struct.unpack(">i", data[12:16])[0] == rt.ENCODING_TIGHT)
+            ws.disconnect(1000)
+            await asyncio.wait_for(task, 5)
+        finally:
+            running.close()
+            await running.wait_closed()
+            if server.handlers:
+                await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
+
+    asyncio.run(run())
+    hermes_logging.flush_log_queue()
+
+    gateway_log = gateway_logging.read_text(encoding="utf-8-sig")
+    assert gateway_log.count("display ws connect: viewer=") == 1, gateway_log
+    assert gateway_log.count("display ws close: viewer=") == 1, gateway_log
+    assert lease.viewer_hash("viewer-9") in gateway_log
+    assert "viewer-9" not in gateway_log, "the raw viewer id is a capability"
+    _assert_no_errors(server)

@@ -750,9 +750,12 @@ class HostScreenPipeline:
         self._viewer_credit = 0
         self._want_full = True
         self._request_outstanding = False
-        self._request_sent_at = 0.0
+        self._request_sent_at: Optional[float] = None  # None = queued, not written yet
+        self._request_seq = 0          # one tick per queued request: which one an answer belongs to
         self._request_retries = 0
+        self._in_update = False        # inside one update's parse (the caller owns the next request)
         self._frames_sent = 0
+        self._desktop_resizes = 0      # DesktopSize rects accepted on THIS upstream
 
     # ---- viewer side ---------------------------------------------------------------------
 
@@ -770,7 +773,9 @@ class HostScreenPipeline:
                 if ENCODING_TIGHT in encodings and self._can_proxy():
                     self.quality_level = quality_level_from_encodings(encodings)
                     self._enter_proxy()
-                    return bytes(self._upstream_out)
+                    # Drained, not copied: the bridge writes exactly these bytes upstream now. A
+                    # copy left in the queue would be sent a second time by the next pump.
+                    return self.take_upstream()
                 self.mode = Mode.PASSTHROUGH
                 held, self._held_client = self._held_client, []
                 self._held_bytes = 0
@@ -908,9 +913,25 @@ class HostScreenPipeline:
 
     def _on_server_message(self, message: ServerMessage) -> None:
         if message.update is not None:
-            self._apply_update(message.update)
-            self._request_outstanding = False
-            self._request_next()
+            # The answer to the request that was outstanding when it started arriving. A
+            # DesktopSize rect inside it re-arms a request of its own (the new crop), and that one
+            # must not be cancelled by the bookkeeping below.
+            answered = self._request_seq
+            self._in_update = True
+            try:
+                self._apply_update(message.update)
+            finally:
+                self._in_update = False
+            if self._request_seq == answered:
+                self._request_outstanding = False
+                self._request_sent_at = None
+                if not self._paints:
+                    # An answer with nothing left to paint (every rect clipped away, ...) still
+                    # consumed the request: choose the next one now, or the stream waits for ever
+                    # on a request nobody will repeat. Paints that ARE queued are chosen from after
+                    # the caller applies them (see ``apply_paints``) — never from here, where
+                    # coverage is still the pre-paint cover.
+                    self.request_next()
             return
         if message.kind == 150:
             return
@@ -954,7 +975,14 @@ class HostScreenPipeline:
         chosen = next((d for d in laid_out if d.id == self._selected_id), None)
         if chosen is None:
             chosen = next((d for d in laid_out if d.main), laid_out[0])
+        self._desktop_resizes += 1
         self._select(chosen, announce=True)
+
+    @property
+    def desktop_resizes(self) -> int:
+        """DesktopSize rects accepted on THIS upstream: per-connection evidence that the session
+        behind it changed resolution (a login window and the console need not share one)."""
+        return self._desktop_resizes
 
     def _flush_paints(self) -> None:
         """Convert and apply queued paints on the calling thread (the mixed-update path only)."""
@@ -991,6 +1019,12 @@ class HostScreenPipeline:
 
         ``False`` when a display switch landed while the pixels were being converted: the batch
         carries the OLD geometry and the canvas it belongs to is gone.
+
+        On success the next upstream request is chosen HERE — after this generation's paints have
+        marked their cover — not in the parse loop that saw them arrive. Older code sampled the
+        cover before the deferred conversion ran, so a fully painted display still looked
+        uncovered and the bridge asked for the whole frame again; worse, a display switch could
+        flush the OLD crop's request upstream next to the new display's.
         """
         import numpy as np
 
@@ -1000,6 +1034,10 @@ class HostScreenPipeline:
             band = np.frombuffer(rgb, dtype=np.uint8).reshape(rect.h, rect.w, 3)
             self._fb[rect.y:rect.y + rect.h, rect.x:rect.x + rect.w] = band
             self._mark(rect)
+        # Inside one multi-rect update the parse loop owns the choice (a copy rect may still depend
+        # on these pixels); paints queued meanwhile belong to the next batch and defer to it.
+        if not self._in_update and not self._paints:
+            self.request_next()
         return True
 
     def _copy_rect(self, item: CopyRect) -> None:
@@ -1033,21 +1071,41 @@ class HostScreenPipeline:
     def _covered(self) -> bool:
         return bool(self._cover is not None and self._cover.all())
 
-    def _request_full(self) -> None:
+    def _queue_request(self, incremental: bool) -> None:
+        """Queue one upstream update request and arm its bookkeeping.
+
+        The watchdog's clock is NOT started here: a request that has not been written yet has not
+        timed out. The bridge starts it with :meth:`request_sent` after the write, so a slow write
+        can never make the watchdog re-send a request the server is still about to receive.
+        """
         if self.display is None or self.display.rect is None:
             return
-        self._upstream_out += framebuffer_update_request(False, self.display.rect)
+        self._upstream_out += framebuffer_update_request(incremental, self.display.rect)
         self._request_outstanding = True
-        self._request_sent_at = time.monotonic()
+        self._request_sent_at = None
+        self._request_seq += 1
 
-    def _request_next(self) -> None:
+    def _request_full(self) -> None:
+        self._queue_request(False)
+
+    def request_next(self) -> None:
+        """Choose the next upstream request — only once this generation's paints are applied.
+
+        The bridge calls this at its post-apply boundary; :meth:`apply_paints` calls it for the
+        offline path, and an update whose rects all clipped away calls it directly. Choosing it
+        inside the parse loop samples ``_covered()`` before the deferred conversion marks the
+        cover, so the bridge asks for a full frame it already has.
+        """
         if self.mode is not Mode.PROXY or self.display is None or self.display.rect is None:
             return
         if self._request_outstanding:
             return
-        self._upstream_out += framebuffer_update_request(self._covered(), self.display.rect)
-        self._request_outstanding = True
-        self._request_sent_at = time.monotonic()
+        self._queue_request(self._covered())
+
+    def request_sent(self) -> None:
+        """The bridge has written the outstanding request: its watchdog starts now."""
+        if self._request_outstanding and self._request_sent_at is None:
+            self._request_sent_at = time.monotonic()
 
     @property
     def request_retries(self) -> int:
@@ -1058,20 +1116,29 @@ class HostScreenPipeline:
         """Re-send the outstanding update request when its answer never arrived.
 
         Returns the bytes to write upstream (``b""`` while the request is still in flight or when
-        nothing is outstanding). ``elapsed`` is for tests; production passes ``None``.
+        nothing is outstanding). ``elapsed`` is for tests; production passes ``None``, and then a
+        request that has not been written yet (``_request_sent_at is None``) is never re-sent.
         """
         if self.mode is not Mode.PROXY or not self._request_outstanding:
             return b""
         if self.display is None or self.display.rect is None:
             return b""
-        waited = time.monotonic() - self._request_sent_at if elapsed is None else elapsed
+        if elapsed is None:
+            if self._request_sent_at is None:
+                return b""  # queued, not written: nothing has timed out yet
+            waited = time.monotonic() - self._request_sent_at
+        else:
+            waited = elapsed
         if waited < REQUEST_WATCHDOG_S:
             return b""
         self._request_retries += 1
         self._request_outstanding = False
-        # `_request_next` asks incrementally only when every tile has been painted, so a session
-        # switch that also changed the geometry asks for the whole display again.
-        self._request_next()
+        # The retry is cut from the display that is selected NOW and it is the only thing this
+        # call may return: a request still sitting in the queue was built for whatever crop was
+        # selected when it was queued, and writing it here would ask the server for a rectangle
+        # the viewer is no longer looking at.
+        self._upstream_out.clear()
+        self._queue_request(self._covered())
         return self.take_upstream()
 
     # ---- display switching ---------------------------------------------------------------
@@ -1109,6 +1176,11 @@ class HostScreenPipeline:
         self._want_full = True
         self._viewer_credit = 0
         self._request_outstanding = False
+        self._request_sent_at = None
+        # A request still sitting in the queue was built from the OLD display's crop. It must never
+        # be written: the server would answer a rectangle this viewer is no longer looking at, and
+        # the new display's request would follow it upstream in the same write.
+        self._upstream_out.clear()
         if announce and self.mode is Mode.PROXY:
             self._viewer_out.append(desktop_size_update(width, height))
         if self.mode is Mode.PROXY:

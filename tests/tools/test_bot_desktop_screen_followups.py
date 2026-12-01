@@ -352,3 +352,93 @@ def test_a_desktop_size_rect_re_lays_out_and_re_announces(monkeypatch):
     assert struct.unpack(">i", announced[0][12:16])[0] == rt.PSEUDO_DESKTOP_SIZE
     assert struct.unpack(">HH", announced[0][8:12]) == (1280, 720)
     assert pipeline.display.id == 2
+
+
+# ---- round 5: the next request is chosen after this generation's paints are applied -----------
+
+
+def request_rect(message: bytes) -> tuple[int, int, int, int]:
+    return struct.unpack(">HHHH", message[2:10])
+
+
+def test_the_next_request_waits_for_the_paints_it_would_sample(monkeypatch):
+    """The picker race: the next request must not be chosen from the PRE-paint cover.
+
+    The parse loop used to pick it the moment an update arrived, before the deferred conversion
+    marked any tile — so a fully painted display still looked uncovered and the bridge asked for
+    the whole frame again.
+    """
+    pipeline = ready_pipeline(2)
+    pipeline.feed_server(raw_update(CLOCK_RECT, (10, 20, 30)))
+
+    assert pipeline.take_upstream() == b"", "nothing is asked for before the paints are applied"
+
+    batch = pipeline.take_paints()
+    rendered = rt.render_paints(batch.paints, pipeline.pixel_format)
+    assert pipeline.apply_paints(batch, rendered) is True
+
+    request = pipeline.take_upstream()
+    assert request[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST])
+    assert request[1] == 1, "the display is covered now, so the next request is incremental"
+    assert request_rect(request) == (0, 1440, 1280, 720)
+
+
+def test_an_update_with_nothing_to_paint_still_asks_for_the_next_frame():
+    """No-paint answers must make progress: the swallowed-request watchdog is not a flow engine."""
+    pipeline = ready_pipeline(2)
+    # A rect that no display covers (the merged framebuffer's empty corner): it clips away.
+    outside = rt.Rect(3500, 10, 40, 40)
+    pipeline.feed_server(raw_update(outside, (1, 2, 3)))
+
+    request = pipeline.take_upstream()
+    assert request[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST]), \
+        "an answer with nothing to paint still needs a follow-up request"
+    assert request_rect(request) == (0, 1440, 1280, 720)
+
+
+def test_switching_display_drops_a_request_queued_for_the_old_crop():
+    """The old crop's request must never reach the wire next to the new display's request."""
+    pipeline = ready_pipeline(2)
+    pipeline.feed_server(raw_update(CLOCK_RECT, (10, 20, 30)))
+    batch = pipeline.take_paints()
+    pipeline.apply_paints(batch, rt.render_paints(batch.paints, pipeline.pixel_format))
+    assert pipeline.take_upstream(), "one request is queued for display 2"
+
+    pipeline.feed_server(raw_update(CLOCK_RECT, (4, 5, 6)))
+    batch = pipeline.take_paints()
+    pipeline.apply_paints(batch, rt.render_paints(batch.paints, pipeline.pixel_format))
+    assert pipeline._upstream_out, "one request is now QUEUED and not yet written"
+
+    assert pipeline.select_display(3) is True
+
+    queued = pipeline.take_upstream()
+    assert queued[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST])
+    assert request_rect(queued) == (997, 0, 2560, 1440), "only the new display's crop"
+    assert len(queued) == 10, "exactly one request: the old crop's was dropped"
+
+
+def test_the_watchdog_clock_starts_when_the_request_is_written(monkeypatch):
+    """A queued-but-unwritten request has not timed out; a written one has."""
+    monkeypatch.setattr(rt, "REQUEST_WATCHDOG_S", 0.0)
+    pipeline = ready_pipeline(2)   # its first full request is queued (and drained by the helper)
+    assert pipeline.watch_request() == b"", "not written yet: nothing can have timed out"
+
+    pipeline.request_sent()
+    retry = pipeline.watch_request()
+    assert retry[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST])
+    assert pipeline.request_retries == 1
+
+
+def test_a_retry_is_cut_from_the_current_crop_and_rides_alone(monkeypatch):
+    """A retry must never carry a request that was queued for an older display."""
+    monkeypatch.setattr(rt, "REQUEST_WATCHDOG_S", 0.0)
+    pipeline = ready_pipeline(3)
+
+    assert pipeline.select_display(2) is True   # the switch queues display 2's request
+    pipeline.request_sent()                     # and the bridge writes it
+    retry = pipeline.watch_request()            # its answer never came
+
+    assert request_rect(retry) == (0, 1440, 1280, 720), "the retry follows the selected display"
+    assert len(retry) == 10, "only the retry: no queued bytes ride along"
+    assert pipeline.take_upstream() == b""
+
