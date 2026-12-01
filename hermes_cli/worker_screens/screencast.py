@@ -10,6 +10,11 @@ Acking no faster than ``frame_min_interval`` therefore caps a stream at ~2 fps (
 instead of letting a busy test page burn a core. When the last viewer leaves, the stream task is
 cancelled, which stops the screencast and closes the session in its ``finally`` — no viewer, no
 work.
+
+The dial is pinned to the page's own loopback listener: the URL must name a literal loopback address
+(:mod:`hermes_cli.worker_screens.transport`), the TCP connection is opened here to exactly that
+address, and the WebSocket client is handed the connected socket with proxies off. No hostname is
+resolved, no environment proxy is consulted, and a redirect is refused rather than followed.
 """
 
 from __future__ import annotations
@@ -19,7 +24,14 @@ import base64
 import contextlib
 import json
 import logging
+import socket
 from typing import Any, Awaitable, Callable, Optional
+
+from hermes_cli.worker_screens.transport import (
+    LoopbackEndpoint,
+    NotLoopback,
+    loopback_endpoint,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -51,14 +63,31 @@ class CdpSession:
 
     @classmethod
     async def open(cls, ws_url: str, *, open_timeout: float = _OPEN_TIMEOUT_S):
+        """Dial the page's own loopback socket, and nothing else.
+
+        The URL must name a literal loopback address (:mod:`hermes_cli.worker_screens.transport`);
+        that address is connected here and the socket is handed to the WebSocket client as a
+        preexisting one, with proxies off. The client will not follow a redirect on a preexisting
+        socket, so a redirect cannot move this server to another host either.
+        """
         import websockets
 
-        ws = await websockets.connect(
-            ws_url,
-            max_size=None,
-            open_timeout=open_timeout,
-            close_timeout=_CLOSE_TIMEOUT_S,
-        )
+        endpoint = loopback_endpoint(
+            ws_url
+        )  # raises NotLoopback before a socket exists
+        sock = await _dial_loopback(endpoint, open_timeout)
+        try:
+            ws = await websockets.connect(
+                ws_url,
+                sock=sock,
+                proxy=None,
+                max_size=None,
+                open_timeout=open_timeout,
+                close_timeout=_CLOSE_TIMEOUT_S,
+            )
+        except BaseException:
+            sock.close()  # not handed to a transport (timeout, cancel, refused): must not leak
+            raise
         return cls(ws)
 
     async def _read(self) -> None:
@@ -115,6 +144,30 @@ class CdpSession:
 
 
 Connect = Callable[[str], Awaitable[CdpSession]]
+
+
+async def _dial_loopback(endpoint: LoopbackEndpoint, timeout: float) -> socket.socket:
+    """A connected TCP socket to *endpoint*, opened here and cancellation-safe.
+
+    Only the literal address the URL named is contacted: the family comes from the address itself
+    and ``loop.sock_connect`` never resolves a name (it refuses an address that would need to be).
+    A socket that will not be handed to a transport — a timeout or a cancelled open included — is
+    closed rather than leaked.
+    """
+    loop = asyncio.get_running_loop()
+    sock = socket.socket(
+        socket.AF_INET6 if ":" in endpoint.address else socket.AF_INET,
+        socket.SOCK_STREAM,
+    )
+    sock.setblocking(False)
+    try:
+        await asyncio.wait_for(
+            loop.sock_connect(sock, (endpoint.address, endpoint.port)), timeout
+        )
+    except BaseException:
+        sock.close()
+        raise
+    return sock
 
 
 async def _connect(ws_url: str) -> CdpSession:

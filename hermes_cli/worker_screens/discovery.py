@@ -13,8 +13,9 @@ board's own record: the dispatcher writes the worker PIDs it spawned into ``task
 (``spawned`` / ``worker_bound``) and ``task_runs`` says which run is still running. Both lookups
 walk the same chain, so a process under the worker (pytest, a shell, Chrome) resolves too.
 
-Read-only: no CDP command is sent, and only ``127.0.0.1`` is ever dialled — a DevTools URL on any
-other host is dropped, because this list feeds a viewer that must never be aimed at another box.
+Read-only: no CDP command is sent, and only a literal loopback address is ever dialled — a DevTools
+URL on any other host, or under a name, is dropped, because this list feeds a viewer that must never
+be aimed at another box.
 """
 
 from __future__ import annotations
@@ -28,10 +29,11 @@ import sqlite3
 import subprocess
 import tempfile
 import time
-import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
+
+from hermes_cli.worker_screens.transport import NotLoopback, loopback_endpoint
 
 _log = logging.getLogger(__name__)
 
@@ -41,7 +43,6 @@ _HTTP_TIMEOUT_S = 0.6
 _PS_TIMEOUT_S = 10.0
 _MAX_HTTP_BODY = 1_000_000
 _KANBAN_EVENT_AGE_S = 24 * 60 * 60
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _USER_DATA_DIR = re.compile(r"--user-data-dir=(?:\"([^\"]+)\"|'([^']+)'|(\S+))")
 #: Temp roots a headless test Chrome's profile dir can live under: $TMPDIR (macOS: /var/folders/…,
 #: Linux: /tmp) and the two spellings of /tmp. Only their direct children are checked; the
@@ -294,16 +295,16 @@ def _card_for_pid(
 
 
 def _loopback_ws(ws_url: str, port: int) -> bool:
-    """True when *ws_url* is a page socket on the loopback interface we discovered."""
+    """True when *ws_url* is a page socket on the port we discovered and the dial will accept it.
+
+    Shares :func:`transport.loopback_endpoint` with the screencast's dial, so a row is never listed
+    that the dial would then refuse (it only ever takes a literal loopback IP, not a name).
+    """
     try:
-        parsed = urllib.parse.urlparse(ws_url)
-        return (
-            parsed.scheme == "ws"
-            and parsed.hostname in _LOOPBACK_HOSTS
-            and parsed.port == port
-        )
-    except ValueError:
+        endpoint = loopback_endpoint(ws_url)
+    except NotLoopback:
         return False
+    return endpoint.port == port
 
 
 def _port_targets(

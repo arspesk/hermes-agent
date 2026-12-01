@@ -11,12 +11,20 @@ Auth follows the dashboard: ``/api/*`` is behind its auth middleware, the page (
 path, like the dashboard's own ``/``) carries the loopback session token when that mode injects
 one and relies on the login cookie when it does not. The WS upgrade additionally runs the
 dashboard's host/origin/peer boundary and consumes a ticket minted for one discovered browser.
+
+A viewer a browser tab opened signs out with that tab, exactly like a screen viewer: the ticket
+records the browser credential generation the mint request was admitted under (the session token,
+or the Webapp login's binding behind the sign-in gate), a ticket minted under a replaced credential
+opens nothing, and the socket is tracked under that generation so ``hermes webapp --sign-out``
+closes it (``hermes_cli.browser_credential`` / ``hermes_cli.web_session_sockets``). A ticket a
+native client mints carries no browser credential and is left alone.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 import logging
 from typing import Any, Optional
@@ -99,6 +107,64 @@ def _page_token() -> str:
     return "" if withheld else str(getattr(web_server, "_SESSION_TOKEN", "") or "")
 
 
+def _presented_session_token(request: Request) -> str:
+    """The session token this request presented (the header, or the legacy Bearer), or ``""``.
+
+    Both shapes are what ``web_server._has_valid_session_token`` accepts; this returns the value so
+    the *generation* recorded on a ticket is derived from the same one read, not from a second read
+    of the live credential (a sign-out between the two must not hand a tab the new one).
+    """
+    from hermes_cli import web_server
+
+    presented = request.headers.get(web_server._SESSION_HEADER_NAME, "")
+    if presented:
+        return presented
+    authorization = request.headers.get("authorization", "")
+    prefix = "Bearer "
+    return authorization[len(prefix) :] if authorization.startswith(prefix) else ""
+
+
+def _verified_browser_admission(request: Request) -> dict[str, str]:
+    """The browser credential generation that admitted *request*, when one did.
+
+    ``display``'s viewer tickets carry the same field: a viewer a browser tab opens signs out with
+    that tab. The value is read off the request the auth gate already verified — the loopback
+    session token it presented (compared here, constant-time, with the credential in use) or the
+    binding a Webapp login carries behind the sign-in gate. Nothing a viewer sends can name it: a
+    native client, and a dashboard login that is not bound to the credential, mint no binding at
+    all.
+    """
+    from hermes_cli import browser_credential
+    from hermes_cli.webapp_sign_in import sign_in_of
+
+    if (signed_in := sign_in_of(request)) is not None:
+        return {"admitted_with": signed_in}
+    if getattr(request.state, "session", None) is not None:
+        return {}
+    if getattr(request.state, "native_http_principal", None) is not None:
+        return {}
+    token = browser_credential.current()
+    presented = _presented_session_token(request)
+    if presented and hmac.compare_digest(presented.encode(), token.encode()):
+        return {"admitted_with": browser_credential.generation_of(token)}
+    return {}
+
+
+def _signed_out(ws: WebSocket, info: dict) -> bool:
+    """True when the tab that minted this ticket has signed out since; otherwise the socket is
+    tracked under that tab's browser credential, so signing out closes it too."""
+    from hermes_cli.browser_credential import is_current
+    from hermes_cli.web_session_sockets import track
+
+    admitted = info.get("admitted_with")
+    if admitted is None:
+        return False
+    if not is_current(admitted):
+        return True
+    track(ws, admitted)
+    return False
+
+
 @router.get("/api/worker-screens/browsers")
 async def list_browsers() -> dict:
     """Browsers a Kanban run started right now: card id, URL and a key to watch."""
@@ -119,7 +185,7 @@ async def mint_view_ticket(request: Request, key: str = "") -> JSONResponse:
         user_id=identity["user_id"],
         provider="worker-screens",
         issuer=identity["issuer"],
-        extra={"key": target.key},
+        extra={"key": target.key, **_verified_browser_admission(request)},
     )
     return JSONResponse(
         {"ticket": ticket, "ttl_seconds": TTL_SECONDS},
@@ -141,6 +207,12 @@ async def view_ws(ws: WebSocket) -> None:
             code=_CLOSE_BAD_TICKET,
             reason="worker-screens ticket missing, expired or used",
         )
+        return
+    # The ticket's browser credential must still be the one in use: a tab that signed out opens
+    # nothing afterwards, and a live socket is tracked so signing out closes it. Checked before the
+    # key is re-resolved, so a signed-out tab never causes a discovery pass or a CDP dial.
+    if _signed_out(ws, info):
+        await ws.close(code=_CLOSE_BAD_TICKET, reason="Signed out")
         return
     target = await asyncio.to_thread(discovery.resolve_target, str(info["key"]))
     if target is None:
