@@ -301,13 +301,42 @@ def _has_valid_session_token(request: Request) -> bool:
 
     The dedicated header avoids collisions with reverse proxies that already use
     ``Authorization`` (Caddy ``basic_auth``); the legacy Bearer path stays for
-    older dashboard bundles.
+    older dashboard bundles. On a match it records the verified credential's generation on the
+    request (:func:`verified_browser_generation`), so a grant minted later in the same request names
+    the credential that admitted it instead of a later read of the credential.
     """
+    from hermes_cli import browser_credential
+
+    token = _SESSION_TOKEN
     session_header = request.headers.get(_SESSION_HEADER_NAME, "")
-    if session_header and hmac.compare_digest(session_header.encode(), _SESSION_TOKEN.encode()):
-        return True
-    auth = request.headers.get("authorization", "")
-    return hmac.compare_digest(auth.encode(), f"Bearer {_SESSION_TOKEN}".encode())
+    matched = bool(session_header) and hmac.compare_digest(
+        session_header.encode(), token.encode()
+    )
+    if not matched:
+        auth = request.headers.get("authorization", "")
+        matched = hmac.compare_digest(auth.encode(), f"Bearer {token}".encode())
+    if not matched:
+        return False
+    request.state.browser_credential_generation = browser_credential.generation_of(token)
+    return True
+
+
+#: Request state the auth gate records the browser credential generation it verified a request against
+#: under (``hermes_cli.browser_credential.generation_of``). See :func:`verified_browser_generation`.
+BROWSER_GENERATION_STATE = "browser_credential_generation"
+
+
+def verified_browser_generation(request: Request) -> Optional[str]:
+    """The browser credential generation the auth gate verified *request* against, or None.
+
+    Written by the gate that admitted the request (``_has_valid_session_token``), never by a route and
+    never by anything the caller sends. A route that mints a revocable grant binds it to the credential
+    that actually admitted the request: re-deriving it after an ``await`` would name a credential
+    replaced while the request ran, or — when the comparison then failed — leave the grant unbound,
+    which every consumer accepts. None for a request admitted another way (a native client, a
+    token-seam principal, a Webapp login whose ``webapp_sign_in`` binding carries it instead).
+    """
+    return getattr(request.state, BROWSER_GENERATION_STATE, None)
 
 
 # Routes that may also authenticate via ``?token=`` for Electron's remote
@@ -787,6 +816,7 @@ from hermes_cli.web_routers import (
     actions as _actions_routes,
     audio as _audio_routes,
     display as _display_routes,
+    worker_screens as _worker_screens_routes,
     sessions as _sessions_routes,
     profiles as _profiles_routes,
     memory_providers as _memory_providers_routes,
@@ -831,6 +861,7 @@ app.include_router(_status_routes.router)
 app.include_router(_actions_routes.router)
 app.include_router(_audio_routes.router)
 app.include_router(_display_routes.router)
+app.include_router(_worker_screens_routes.router)
 app.include_router(_actions_routes.status_router)
 app.include_router(_sessions_routes.list_router)
 app.include_router(_profiles_routes.sessions_router)

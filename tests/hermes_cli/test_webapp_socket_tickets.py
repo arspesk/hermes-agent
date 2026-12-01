@@ -253,6 +253,96 @@ def test_a_native_clients_unnamed_ticket_still_opens_a_voice_stream(webapp, voic
     _transcribes(client, f"ws://localhost{_TRANSCRIBE}?ticket={mint_ticket(user_id='native', provider='stub')}")
 
 
+def test_a_worker_screens_view_ticket_opens_no_other_socket(webapp, monkeypatch):
+    """A ``/worker-screens`` view ticket is a watch capability, not a login: every other socket on
+    this origin refuses it on its own name — ``/api/ws``, ``/api/pty``, ``/api/console``, the voice
+    streams and the host shell — before sign-out and after it, and none of them dials the browser.
+
+    The ticket is minted through the real route on the real app, so this exercises the shared
+    admission (``web_server_chat._ws_auth_reason`` / ``web_session_sockets.ticket_refusal``) end to
+    end rather than the worker route's own consumer.
+    """
+    from hermes_cli.worker_screens import discovery
+
+    server, client, host = webapp.server, webapp.client, webapp.host
+    target = discovery.BrowserTarget(
+        key="4711:PAGE1",
+        port=4711,
+        url="http://127.0.0.1:8811/#/page",
+        title="Test page",
+        ws_url="ws://127.0.0.1:4711/devtools/page/PAGE1",
+        profile_dir="/tmp/hf-cdp-abc",
+        browser_pid=100,
+        card_id="t_card",
+    )
+    monkeypatch.setattr(discovery, "resolve_target", lambda key: target)
+
+    def mint():
+        response = client.post(
+            "/api/worker-screens/ticket", params={"key": "4711:PAGE1"}, headers=_SESSION
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["ticket"]
+
+    consumers = (
+        ("ws://localhost/api/ws?ticket=", None),
+        ("ws://localhost/api/pty?ticket=", None),
+        ("ws://localhost/api/console?ticket=", None),
+        (f"ws://localhost{_SPEAK}?ticket=", None),
+        (f"ws://localhost{_TRANSCRIBE}?ticket=", None),
+        ("ws://localhost/api/host-terminal?ticket=", host),
+    )
+
+    def refused_elsewhere(url, gate, ticket):
+        if gate is not None:
+            with TestClient(gate) as shells:
+                _refused(shells, url + ticket)
+        else:
+            _refused(client, url + ticket)
+
+    # Independently of sign-out: the credential is current for every one of these.
+    for url, gate in consumers:
+        refused_elsewhere(url, gate, mint())
+    assert webapp.shells == []
+
+    # And the same refusals for tickets minted before the credential was replaced.
+    stale = [mint() for _ in consumers]
+    monkeypatch.setattr(server, "_SESSION_TOKEN", "b" * 43)
+    for (url, gate), ticket in zip(consumers, stale):
+        refused_elsewhere(url, gate, ticket)
+    assert webapp.shells == []
+
+
+def test_the_worker_screens_socket_still_admits_its_own_ticket(webapp, monkeypatch):
+    """The positive control for the audience fix: the ticket the route just minted opens the view
+    socket (frames out), and only that socket consumed it."""
+    from hermes_cli.worker_screens import discovery, screencast
+    from tests.hermes_cli.test_worker_screens import _FakeCdp, _hub
+
+    client = webapp.client
+    target = discovery.BrowserTarget(
+        key="4711:PAGE1",
+        port=4711,
+        url="http://127.0.0.1:8811/#/page",
+        title="Test page",
+        ws_url="ws://127.0.0.1:4711/devtools/page/PAGE1",
+        profile_dir="/tmp/hf-cdp-abc",
+        browser_pid=100,
+        card_id="t_card",
+    )
+    monkeypatch.setattr(discovery, "resolve_target", lambda key: target)
+    fake = _FakeCdp()
+    monkeypatch.setattr(screencast, "HUB", _hub(fake))
+    ticket = client.post(
+        "/api/worker-screens/ticket", params={"key": "4711:PAGE1"}, headers=_SESSION
+    ).json()["ticket"]
+    with client.websocket_connect(f"ws://localhost/api/worker-screens/ws?view_ticket={ticket}") as conn:
+        hello = conn.receive_json()
+        assert hello["type"] == "hello" and hello["key"] == "4711:PAGE1"
+        assert conn.receive_bytes().startswith(b"\xff\xd8\xff")
+    assert "Page.startScreencast" in [method for method, _ in fake.commands]
+
+
 def test_a_signed_in_browser_opens_its_voice_streams_with_their_own_tickets(webapp, voice, monkeypatch):
     """Wildcard host: the sign-in cookie mints each voice stream's ticket; the chat socket's does not
     open one."""

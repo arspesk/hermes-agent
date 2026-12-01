@@ -2,9 +2,10 @@
 
 A browser on the loopback Webapp never puts the session token in a socket URL. An authenticated
 request mints a one-use ticket for one socket instead: ``GATEWAY_SOCKET`` (``/api/ws``),
-``HOST_TERMINAL_SOCKET`` (``/api/host-terminal``) or one of ``AUDIO_SOCKETS`` (the voice streams). A
-ticket named for one socket opens no other, and the host terminal opens only with its own ticket. A
-ticket minted with the session token records that browser credential's generation
+``HOST_TERMINAL_SOCKET`` (``/api/host-terminal``), one of ``AUDIO_SOCKETS`` (the voice streams) or
+``WORKER_SCREENS_SOCKET`` (the read-only view of a worker's browser). A ticket named for one socket
+opens no other, and the host terminal and the worker view open only with their own ticket. A ticket
+minted with the session token records that browser credential's generation
 (``hermes_cli.browser_credential``) as ``session_token`` and opens nothing once the credential is
 replaced, nor behind the sign-in gate.
 
@@ -40,8 +41,11 @@ TRANSCRIBE_STREAM_SOCKET = "transcribe-stream"
 AUDIO_SOCKETS = frozenset({SPEAK_STREAM_SOCKET, TRANSCRIBE_STREAM_SOCKET})
 #: A socket the Webapp's proxy opens to a saved gateway connection (``web_routers.webapp_relay_proxy``).
 RELAY_SOCKET = "relay"
+#: The read-only live view of a worker's headless Chrome (``web_routers.worker_screens``). Its ticket is
+#: a watch capability for one browser, never a login: it names this socket and opens nothing else.
+WORKER_SCREENS_SOCKET = "worker-screens"
 #: Sockets that open only with a ticket minted for them, never with a standing credential.
-OWN_TICKET_SOCKETS = frozenset({HOST_TERMINAL_SOCKET, RELAY_SOCKET})
+OWN_TICKET_SOCKETS = frozenset({HOST_TERMINAL_SOCKET, RELAY_SOCKET, WORKER_SCREENS_SOCKET})
 #: What a signed-out tab's sockets are closed with: the same code a refused credential gets.
 SIGNED_OUT_CODE = 4401
 
