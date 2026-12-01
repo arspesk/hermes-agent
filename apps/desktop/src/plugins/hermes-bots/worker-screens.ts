@@ -15,7 +15,7 @@ import { resolveSiblingWsUrl } from '@hermes/plugin-sdk'
 export const WORKER_SCREENS_PATH = '/worker-screens'
 
 /** A Desktop-bridge handle, when this window has one (the Webapp build does not). */
-type DesktopBridge = { openExternal?: (url: string) => void }
+type DesktopBridge = { openExternal?: (url: string) => void | Promise<void> }
 
 function desktopBridge(): DesktopBridge | undefined {
   return (globalThis as { hermesDesktop?: DesktopBridge }).hermesDesktop
@@ -41,7 +41,9 @@ export async function workerScreensUrl(): Promise<string> {
  * Open the worker-screens page in the system browser.
  *
  * Throws when this window has no Desktop bridge to open one — the caller reports it, because a
- * silently dead menu item is worse than an error that says why.
+ * silently dead menu item is worse than an error that says why. The IPC call is awaited too: the
+ * bridge answers a Promise, and a refused open must reach the caller instead of resolving with a
+ * URL for a window that never appeared.
  */
 export async function openWorkerScreens(): Promise<string> {
   const url = await workerScreensUrl()
@@ -51,7 +53,7 @@ export async function openWorkerScreens(): Promise<string> {
     throw new Error('Hermes Desktop cannot open an external page from this window')
   }
 
-  open(url)
+  await open(url)
 
   return url
 }

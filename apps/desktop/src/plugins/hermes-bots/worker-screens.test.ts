@@ -45,4 +45,17 @@ describe('the worker-screens entry', () => {
 
     vi.unstubAllGlobals()
   })
+
+  it('propagates a refused open instead of claiming it opened', async () => {
+    resolveSiblingWsUrl.mockResolvedValue('ws://127.0.0.1:9119/worker-screens')
+    const openExternal = vi.fn().mockRejectedValue(new Error('no handler registered'))
+    vi.stubGlobal('hermesDesktop', { openExternal })
+
+    // The IPC leg is a Promise: a rejected open must reach the caller, or the palette's error
+    // handler never sees it and the menu item looks like it worked.
+    await expect(openWorkerScreens()).rejects.toThrow(/no handler registered/)
+    expect(openExternal).toHaveBeenCalledWith('http://127.0.0.1:9119/worker-screens')
+
+    vi.unstubAllGlobals()
+  })
 })
