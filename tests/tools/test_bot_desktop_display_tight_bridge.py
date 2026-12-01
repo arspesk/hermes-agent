@@ -48,6 +48,8 @@ class _Ws:
         self.incoming = asyncio.Queue()
         self.outgoing = asyncio.Queue()
         self.sent = bytearray()
+        self.texts = []
+        self.text_events = asyncio.Queue()
         self.closes = []
 
     async def receive(self):
@@ -57,13 +59,18 @@ class _Ws:
         self.sent.extend(data)
         await self.outgoing.put(data)
 
+    async def send_text(self, text):
+        """A bridge→pane control frame (display selection replies, capability, console state)."""
+        self.texts.append(text)
+        await self.text_events.put(text)
+
     async def close(self, code=1000, reason=""):
         self.closes.append((code, reason))
 
     def send(self, data):
         self.incoming.put_nowait({"type": "websocket.receive", "bytes": data})
 
-    def send_text(self, text):
+    def send_viewer_text(self, text):
         self.incoming.put_nowait({"type": "websocket.receive", "text": text})
 
     def disconnect(self, code=1000):
@@ -112,6 +119,7 @@ class _ScreenSharing:
         self.frames: dict[int, bytes] = {}
         self.received: asyncio.Queue = asyncio.Queue()
         self.stage = "new"
+        self.silent = False  # a console switch swallows answers while the socket stays open
         self.errors = []
         self.handlers = set()
 
@@ -143,6 +151,8 @@ class _ScreenSharing:
             while True:
                 message = await _read_client(reader)
                 await self.received.put(message)
+                if self.silent:
+                    continue  # read it, answer nothing: the answer died in the session switch
                 if message[0] != 3 or message[1]:
                     continue  # incremental: nothing changed on this fake screen
                 x, y = struct.unpack(">HH", message[2:6])
@@ -371,7 +381,7 @@ def test_display_switch_control_frame_resizes_the_viewer(tmp_path, monkeypatch):
             await asyncio.wait_for(ws.outgoing.get(), 5)  # the first Tight frame
             await _upstream_messages(server, 3)            # the default display's first request
             _drain(server)                                  # and anything it triggered
-            ws.send_text('{"op": "display", "id": 2}')
+            ws.send_viewer_text('{"op": "display", "id": 2}')
             try:
                 desktop = await asyncio.wait_for(ws.outgoing.get(), 3)
             except TimeoutError:
@@ -392,3 +402,271 @@ def test_display_switch_control_frame_resizes_the_viewer(tmp_path, monkeypatch):
 
     asyncio.run(run())
     assert not server.errors, server.errors
+
+
+# --- follow-ups: the pointer, the capability, the console state, the log -------------------------
+
+
+async def _next_message(ws, predicate, timeout=5.0):
+    """The next viewer-bound message that ``predicate`` accepts (others are consumed)."""
+    while True:
+        data = await asyncio.wait_for(ws.outgoing.get(), timeout)
+        if predicate(data):
+            return data
+
+
+async def _next_control(ws, op, timeout=5.0):
+    import json
+
+    while True:
+        payload = json.loads(await asyncio.wait_for(ws.text_events.get(), timeout))
+        if payload.get("op") == op:
+            return payload
+
+
+def _is_cursor(data: bytes) -> bool:
+    return len(data) >= 16 and struct.unpack(">i", data[12:16])[0] == rt.PSEUDO_CURSOR
+
+
+def test_the_bridge_gives_the_viewer_a_pointer_it_asked_for(tmp_path, monkeypatch):
+    """screensharingd sends no cursor at all; a viewer that offered -239 gets the bridge's own."""
+    server = _ScreenSharing()
+    server.frames[3] = _frame(3, np.full((RECTS[3].h, RECTS[3].w, 3), (10, 20, 30), np.uint8))
+
+    async def run():
+        running = await asyncio.start_server(server._serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        ws = _Ws()
+        task = asyncio.create_task(display._bridge(ws, {"hermes_home": str(tmp_path), "viewer_id": "v"}))
+        try:
+            await ws.handshake()
+            await asyncio.wait_for(ws.outgoing.get(), 5)  # ServerInit
+            ws.send(b"\x00\x00\x00\x00" + b"\x20\x18\x00\x01" + struct.pack(">HHH", 255, 255, 255)
+                    + b"\x00\x08\x10\x00\x00\x00"
+                    + struct.pack(">BxH", 2, 5) + struct.pack(">iiiii", 1, 7, 0, -26, -239))
+            cursor = await _next_message(ws, _is_cursor)
+            hot_x, hot_y, width, height, encoding = struct.unpack(">HHHHi", cursor[4:16])
+            assert encoding == rt.PSEUDO_CURSOR
+            assert (hot_x, hot_y) == rt.CURSOR_HOTSPOT
+            assert (width, height) == (rt.CURSOR_WIDTH, rt.CURSOR_HEIGHT)
+            assert len(cursor) == 16 + width * height * 4 + ((width + 7) // 8) * height
+        finally:
+            ws.disconnect(1000)
+            await asyncio.wait_for(task, 5)
+            running.close()
+            await running.wait_closed()
+            if server.handlers:
+                await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
+
+    asyncio.run(run())
+    _assert_no_errors(server)
+
+
+def test_the_bridge_tells_the_pane_whether_this_connection_can_carry_input(tmp_path, monkeypatch):
+    """The lease says WHO may type; only the bridge knows whether typing lands at all."""
+    server = _ScreenSharing()
+    server.frames[3] = _frame(3, np.full((RECTS[3].h, RECTS[3].w, 3), (10, 20, 30), np.uint8))
+
+    async def run():
+        running = await asyncio.start_server(server._serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        ws = _Ws()
+        task = asyncio.create_task(display._bridge(ws, {"hermes_home": str(tmp_path), "viewer_id": "v"}))
+        try:
+            await ws.handshake()
+            await asyncio.wait_for(ws.outgoing.get(), 5)  # ServerInit
+            pending = await _next_control(ws, "input_capability")
+            assert pending == {"op": "input_capability", "input": False, "reason": "pending"}
+
+            ws.send(struct.pack(">BxH", 2, 2) + struct.pack(">ii", 1, 7)
+                    + struct.pack(">BBHHHH", 3, 0, 0, 0, FB_W, FB_H))
+            agreed = await _next_control(ws, "input_capability")
+            assert agreed == {"op": "input_capability", "input": True, "reason": None}
+
+            # ... and a viewer that cannot take Tight is told the connection is view-only, for good.
+            ws2 = _Ws()
+            task2 = asyncio.create_task(display._bridge(ws2, {"hermes_home": str(tmp_path), "viewer_id": "w"}))
+            await ws2.handshake()
+            await asyncio.wait_for(ws2.outgoing.get(), 5)
+            await _next_control(ws2, "input_capability")
+            ws2.send(struct.pack(">BxH", 2, 1) + struct.pack(">i", 0)
+                     + struct.pack(">BBHHHH", 3, 0, 0, 0, FB_W, FB_H))
+            refused = await _next_control(ws2, "input_capability")
+            assert refused == {"op": "input_capability", "input": False, "reason": "host-display"}
+            ws2.disconnect(1000)
+            await asyncio.wait_for(task2, 5)
+        finally:
+            ws.disconnect(1000)
+            await asyncio.wait_for(task, 5)
+            running.close()
+            await running.wait_closed()
+            if server.handlers:
+                await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
+
+    asyncio.run(run())
+    _assert_no_errors(server)
+
+
+def test_the_bridge_tells_the_pane_the_console_is_locked_and_in_a_virtual_login(tmp_path, monkeypatch):
+    """The 'froze after password' state: a leftover virtual login-window session, not the console."""
+    monkeypatch.setattr(host_display, "host_state",
+                        lambda: {"locked": True, "virtual_login": True, "console_user": None})
+    server = _ScreenSharing()
+    server.frames[3] = _frame(3, np.full((RECTS[3].h, RECTS[3].w, 3), (10, 20, 30), np.uint8))
+
+    async def run():
+        running = await asyncio.start_server(server._serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        ws = _Ws()
+        task = asyncio.create_task(display._bridge(ws, {"hermes_home": str(tmp_path), "viewer_id": "v"}))
+        try:
+            await ws.handshake()
+            await asyncio.wait_for(ws.outgoing.get(), 5)
+            state = await _next_control(ws, "host_state")
+            assert state == {"op": "host_state", "locked": True, "virtual_login": True}
+        finally:
+            ws.disconnect(1000)
+            await asyncio.wait_for(task, 5)
+            running.close()
+            await running.wait_closed()
+            if server.handlers:
+                await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
+
+    asyncio.run(run())
+    _assert_no_errors(server)
+
+
+def test_the_bridge_converts_pixels_off_the_event_loop(tmp_path, monkeypatch):
+    """A full-screen repaint must not run its numpy pass on the gateway's loop."""
+    import threading
+
+    server = _ScreenSharing()
+    server.frames[3] = _frame(3, np.full((RECTS[3].h, RECTS[3].w, 3), (10, 20, 30), np.uint8))
+    threads: list = []
+    real = rt.render_paints
+
+    def _watch(paints, pixel_format):
+        threads.append(threading.current_thread())
+        return real(paints, pixel_format)
+
+    monkeypatch.setattr(display, "render_paints", _watch)
+
+    async def run():
+        running = await asyncio.start_server(server._serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        ws = _Ws()
+        task = asyncio.create_task(display._bridge(ws, {"hermes_home": str(tmp_path), "viewer_id": "v"}))
+        try:
+            await ws.handshake()
+            await asyncio.wait_for(ws.outgoing.get(), 5)
+            ws.send(struct.pack(">BxH", 2, 2) + struct.pack(">ii", 1, 7)
+                    + struct.pack(">BBHHHH", 3, 0, 0, 0, FB_W, FB_H))
+            frame = await _next_message(ws, lambda data: len(data) >= 16
+                                        and struct.unpack(">i", data[12:16])[0] == rt.ENCODING_TIGHT)
+            assert frame, "the viewer still gets its frame"
+            assert threads, "the pixels went through render_paints"
+            assert all(thread is not threading.main_thread() for thread in threads), \
+                "pixel conversion ran on the event loop"
+        finally:
+            ws.disconnect(1000)
+            await asyncio.wait_for(task, 5)
+            running.close()
+            await running.wait_closed()
+            if server.handlers:
+                await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
+
+    asyncio.run(run())
+    _assert_no_errors(server)
+
+
+def test_the_bridge_logs_the_connection_lifecycle(tmp_path, monkeypatch, caplog):
+    """The sessions that froze live logged nothing at all; every close must now be explainable."""
+    import logging
+
+    server = _ScreenSharing()
+    server.frames[3] = _frame(3, np.full((RECTS[3].h, RECTS[3].w, 3), (10, 20, 30), np.uint8))
+
+    async def run():
+        running = await asyncio.start_server(server._serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        ws = _Ws()
+        task = asyncio.create_task(display._bridge(ws, {"hermes_home": str(tmp_path), "viewer_id": "viewer-7"}))
+        try:
+            await ws.handshake()
+            await asyncio.wait_for(ws.outgoing.get(), 5)
+            ws.send(struct.pack(">BxH", 2, 2) + struct.pack(">ii", 1, 7)
+                    + struct.pack(">BBHHHH", 3, 0, 0, 0, FB_W, FB_H))
+            await _next_message(ws, lambda data: len(data) >= 16
+                                and struct.unpack(">i", data[12:16])[0] == rt.ENCODING_TIGHT)
+            ws.disconnect(1000)
+            await asyncio.wait_for(task, 5)
+        finally:
+            running.close()
+            await running.wait_closed()
+            if server.handlers:
+                await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
+
+    with caplog.at_level(logging.INFO, logger="hermes_cli.web_routers.display"):
+        asyncio.run(run())
+
+    lines = [record.getMessage() for record in caplog.records
+             if record.name == "hermes_cli.web_routers.display"]
+    connect = next(line for line in lines if line.startswith("display ws connect:"))
+    proxy = next(line for line in lines if line.startswith("display ws proxy:"))
+    close = next(line for line in lines if line.startswith("display ws close:"))
+
+    assert "viewer-7" in connect
+    assert "display=3" in proxy and "2560x1440" in proxy and "Beyond TV" in proxy
+    assert "viewer-7" in close and "mode=proxy" in close
+    assert "frames=" in close and "bytes=" in close and "code=" in close
+    assert not any(record.levelno >= logging.WARNING for record in caplog.records
+                   if record.name == "hermes_cli.web_routers.display")
+    _assert_no_errors(server)
+
+
+def test_the_bridge_re_asks_upstream_when_a_switch_swallows_the_answer(tmp_path, monkeypatch):
+    """The 09:58 repro end to end: the socket stays open, the answer never comes, painting resumes."""
+    server = _ScreenSharing()
+    server.frames[3] = _frame(3, np.full((RECTS[3].h, RECTS[3].w, 3), (10, 20, 30), np.uint8))
+
+    async def run():
+        running = await asyncio.start_server(server._serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        ws = _Ws()
+        task = asyncio.create_task(display._bridge(ws, {"hermes_home": str(tmp_path), "viewer_id": "v"}))
+        try:
+            await ws.handshake()
+            await asyncio.wait_for(ws.outgoing.get(), 5)  # ServerInit
+            server.silent = True                          # the console takes over, this answer dies
+            ws.send(struct.pack(">BxH", 2, 2) + struct.pack(">ii", 1, 7)
+                    + struct.pack(">BBHHHH", 3, 0, 0, 0, FB_W, FB_H))
+            swallowed = await _upstream_messages(server, 3)
+            assert swallowed[1] == 0, "the full request the switch swallows"
+
+            retry = await _upstream_messages(server, 3, timeout=4)
+            assert retry[:1] == b"\x03", "the bridge asks again on the same connection"
+
+            server.silent = False  # the session switch finished: answers flow again
+            frame = await _next_message(ws, lambda data: len(data) >= 16
+                                        and struct.unpack(">i", data[12:16])[0] == rt.ENCODING_TIGHT)
+            assert frame, "the pane paints again instead of freezing"
+        finally:
+            ws.disconnect(1000)
+            await asyncio.wait_for(task, 5)
+            running.close()
+            await running.wait_closed()
+            if server.handlers:
+                await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
+
+    asyncio.run(run())
+    _assert_no_errors(server)
+
+
+def test_the_display_logger_reaches_a_handler_without_a_verbose_flag():
+    """Item 7: the frozen sessions logged NOTHING, because INFO was dropped with the root unhandled."""
+    import logging
+
+    logger = logging.getLogger("hermes_cli.web_routers.display")
+
+    assert logger.isEnabledFor(logging.INFO), "an INFO line must not need --verbose to exist"
+    assert logger.handlers or logging.getLogger().handlers, "something must print it"

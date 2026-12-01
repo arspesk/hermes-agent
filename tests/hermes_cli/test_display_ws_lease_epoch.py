@@ -49,6 +49,9 @@ class _FeedWs:
     async def send_bytes(self, data) -> None:
         pass
 
+    async def send_text(self, text: str) -> None:
+        pass
+
     async def close(self, code=1000, reason="") -> None:
         self.closed_with = code
 

@@ -27,23 +27,48 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from hermes_cli.web_server_chat import _ws_request_is_allowed
-from tools.bot_desktop.rfb_tight import (HostScreenPipeline, Mode, ProtocolError, encode_frame,
-                                          jpeg_quality)
+from tools.bot_desktop.rfb_tight import (HostScreenPipeline, Mode, ProtocolError, REQUEST_WATCHDOG_S,
+                                          encode_frame, jpeg_quality, render_paints)
 
 if TYPE_CHECKING:
     from tools.bot_desktop.rfb_filter import Frame
 
 _log = logging.getLogger(__name__)
+
+
+def _make_display_log_visible() -> None:
+    """Make this module's INFO lines actually reach gateway.log.
+
+    The frozen Screen sessions left NOTHING behind: the gateway leaves the root logger unhandled
+    (so ``logging.lastResort`` prints WARNING and above), and an INFO line from here was silently
+    dropped. launchd appends this process's stderr to gateway.log, so a stderr handler is enough —
+    but only when nothing above would print it, or every line lands twice.
+    """
+    if _log.level == logging.NOTSET:
+        _log.setLevel(logging.INFO)
+    if _log.handlers or logging.getLogger().handlers:
+        return
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s display %(levelname)s %(message)s"))
+    _log.addHandler(handler)
+    _log.propagate = False
+
+
+_make_display_log_visible()
 router = APIRouter()
 
 _ACTIVITY_STAMP_S = 60.0
 _READ_CHUNK = 64 * 1024
+#: How often the bridge re-reads the console's own state (who is logged in, is it locked, is a
+#: leftover virtual login-window session pinning viewers to a frozen frame).
+_HOST_STATE_INTERVAL_S = 5.0
 _CLOSE_CONTROL_TAKEN = 4000
 _CLEAN_CLOSE = frozenset({1000, 1001})
 _CLOSE_DESKTOP_GONE = 4001
@@ -268,6 +293,12 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
 
     loop = asyncio.get_running_loop()
     evicted = asyncio.Event()
+    # One lock around every viewer-bound write: the painter, the raw pumps and the control frames
+    # all share the socket, and two tasks inside ``ws.send_*`` at once is not something ASGI
+    # promises. ``stats`` is the connection's own record — the sessions Arsenii hit live logged
+    # nothing at all, so a frozen pane had no server-side story to read.
+    send_lock = asyncio.Lock()
+    stats = {"bytes": 0, "code": None, "reason": "", "opened": loop.time()}
     try:
         lease_path = _lease.lease_file(profile_home)
     except Exception:  # no lease authority to read: fail closed, like lease.get()
@@ -348,6 +379,68 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         input it would have to release after a fallback)."""
         return host_mode and (pipeline is None or pipeline.mode is not Mode.PROXY)
 
+    async def send_bytes(data: bytes) -> None:
+        async with send_lock:
+            stats["bytes"] += len(data)
+            await ws.send_bytes(data)
+
+    async def send_control(payload: dict) -> None:
+        """A JSON control frame for the pane. RFB is binary; the pane reads these off its own
+        ``message`` listener before noVNC ever sees them (noVNC ignores non-binary frames)."""
+        async with send_lock:
+            await ws.send_text(json.dumps(payload))
+
+    async def close_viewer(code: int, reason: str = "") -> None:
+        stats["code"], stats["reason"] = code, reason
+        await ws.close(code=code, reason=reason)
+
+    def _mode_name() -> str:
+        if not host_mode:
+            return "passthrough"
+        if pipeline is None:
+            return "passthrough (view-only)"
+        if pipeline.mode is Mode.PROXY:
+            return "proxy"
+        return "pending (view-only)" if pipeline.mode is Mode.PENDING else "passthrough (view-only)"
+
+    def _display_summary() -> str:
+        """``<id> <name> <w>x<h>`` for the display this connection streams, or ``-``."""
+        if pipeline is None or pipeline.display is None or pipeline.display.rect is None:
+            return "-"
+        display, rect = pipeline.display, pipeline.display.rect
+        return f"{display.id} {display.name!r} {rect.w}x{rect.h}"
+
+    def _input_reason() -> Optional[str]:
+        """Why this connection cannot carry input, or None when it can.
+
+        ``host-display`` means this Mac's console could not be cropped/translated for this viewer
+        (no usable Tight path, or the pipeline fell back to passthrough), so nothing it types or
+        clicks may reach the real screen. ``pending`` is the same answer while the viewer is still
+        negotiating. The pane shows this verbatim instead of claiming control it does not have.
+        """
+        if not host_mode:
+            return None
+        if pipeline is None:
+            return "host-display"
+        if pipeline.mode is Mode.PROXY:
+            return None
+        return "pending" if pipeline.mode is Mode.PENDING else "host-display"
+
+    announced_input: dict = {"value": object()}
+
+    async def announce_input(force: bool = False) -> None:
+        """Tell the pane, per connection, whether the bridge will forward its input at all.
+
+        The lease decides WHO may type; this decides whether typing is possible here. They are
+        different questions, and the pane used to answer the second with the first.
+        """
+        available = not _view_only()
+        reason = _input_reason()
+        if not force and announced_input["value"] == (available, reason):
+            return
+        announced_input["value"] = (available, reason)
+        await send_control({"op": "input_capability", "input": available, "reason": reason})
+
     def _route(data_frame) -> bytes:
         """Where one authorized client frame goes: the pre-message handshake bytes (ClientInit)
         upstream verbatim, everything else through the host-display pipeline, which translates
@@ -379,6 +472,19 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             await asyncio.sleep(1.0 / max(1.0, float(pipeline.fps_cap)))
             if pipeline is None or pipeline.mode is not Mode.PROXY:
                 continue
+            # A console-session switch can swallow the answer to the one outstanding update
+            # request: the pipeline would then wait for ever on a connection that is still open.
+            # Ask again instead — this is the difference between a frozen pane and a 1 s stall.
+            retry = pipeline.watch_request()
+            if retry and upstream["writer"] is not None:
+                try:
+                    upstream["writer"].write(retry)
+                    await upstream["writer"].drain()
+                except (OSError, RuntimeError):
+                    return
+                if pipeline.request_retries <= 5:
+                    _log.info("display ws: no update within %.1fs, asked again (retry %d, display=%s)",
+                              REQUEST_WATCHDOG_S, pipeline.request_retries, _display_summary())
             plan = pipeline.take_frame()
             if not plan:
                 continue
@@ -394,8 +500,11 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 if pipeline is not None:
                     pipeline.reclaim_frame(plan)
                 continue
-            await ws.send_bytes(encoded)
+            await send_bytes(encoded)
 
+    # The upstream socket has two writers — the reader draining the pipeline and the painter's
+    # watchdog — and both run on this loop, so a plain dict is enough.
+    upstream: dict = {"writer": None}
     authenticated = asyncio.Event()
     viewer_handshake = ViewerHandshake() if endpoint else None
 
@@ -414,23 +523,25 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             pass
 
     async def rfb_to_ws() -> None:
+        upstream["writer"] = writer
         if endpoint is not None:
             try:
                 with _session_profile_runtime_scope(scope, hydrate_secrets=False):
                     runtime.validate_remote_peer(writer.get_extra_info("peername")[0])
                 await authenticate(reader, writer, password)
                 _stamp_activity()
-                await ws.send_bytes(viewer_handshake.greeting)
+                await send_bytes(viewer_handshake.greeting)
                 authenticated.set()
             except UnsupportedAuthentication as exc:
-                await ws.close(code=_CLOSE_DESKTOP_GONE, reason=exc.close_reason)
+                await close_viewer(_CLOSE_DESKTOP_GONE, exc.close_reason)
                 return
             except TimeoutError:
-                await ws.close(code=_CLOSE_DESKTOP_GONE, reason="remote screen authentication timed out")
+                await close_viewer(_CLOSE_DESKTOP_GONE, "remote screen authentication timed out")
                 return
             except (OSError, ValueError, asyncio.IncompleteReadError):
-                await ws.close(code=_CLOSE_DESKTOP_GONE, reason="remote screen authentication failed")
+                await close_viewer(_CLOSE_DESKTOP_GONE, "remote screen authentication failed")
                 return
+        announced_proxy = {"done": False}
         while True:
             chunk = await reader.read(_READ_CHUNK)
             if not chunk:
@@ -441,16 +552,35 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                     pipeline.feed_server(chunk)
                 except ProtocolError as exc:
                     _log.warning("display ws: re-encoder cannot frame the upstream stream: %s", exc)
-                    await ws.close(code=_CLOSE_REENCODE_FAILED, reason="screen protocol error")
+                    await close_viewer(_CLOSE_REENCODE_FAILED, "screen protocol error")
                     return
+                # Cropping and converting 32bpp pixels to the bridge's RGB array is the part that
+                # scales with the repaint (a 2560x1440 frame is 14.7 MB of pixels) and it used to
+                # run right here, ON the gateway's event loop: one full-screen repaint stalled every
+                # other request the gateway was serving. Framing stays on-loop (cheap, ordered); the
+                # pixels convert in a worker thread and come back for the copy.
+                batch = pipeline.take_paints()
+                if batch.paints:
+                    try:
+                        rendered = await asyncio.to_thread(render_paints, batch.paints,
+                                                           pipeline.pixel_format)
+                    except ProtocolError as exc:
+                        _log.warning("display ws: cannot convert upstream pixels: %s", exc)
+                        await close_viewer(_CLOSE_REENCODE_FAILED, "screen protocol error")
+                        return
+                    pipeline.apply_paints(batch, rendered)
+                if not announced_proxy["done"] and pipeline.mode is Mode.PROXY:
+                    announced_proxy["done"] = True
+                    _log.info("display ws proxy: viewer=%s display=%s desktop=%r",
+                              viewer_id, _display_summary(), pipeline.desktop_name)
                 for outgoing in pipeline.take_viewer():
-                    await ws.send_bytes(outgoing)
+                    await send_bytes(outgoing)
                 request = pipeline.take_upstream()
                 if request:
                     writer.write(request)
                     await writer.drain()
             else:
-                await ws.send_bytes(chunk)  # awaiting the send is the backpressure toward Xvnc
+                await send_bytes(chunk)  # awaiting the send is the backpressure toward Xvnc
 
     async def ws_to_rfb() -> None:
         nonlocal pipeline
@@ -468,24 +598,24 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 if pipeline is not None:
                     _control_message(text)
                     for outgoing in pipeline.take_viewer():  # DesktopSize for the new display
-                        await ws.send_bytes(outgoing)
+                        await send_bytes(outgoing)
                     request = pipeline.take_upstream()       # its first full-frame request
                     if request:
                         writer.write(request)
                         await writer.drain()
                     continue
-                await ws.close(code=_CLOSE_PROTOCOL, reason="RFB is binary")
+                await close_viewer(_CLOSE_PROTOCOL, "RFB is binary")
                 return
             data = message.get("bytes")
             if data is None:
-                await ws.close(code=_CLOSE_PROTOCOL, reason="RFB is binary")
+                await close_viewer(_CLOSE_PROTOCOL, "RFB is binary")
                 return
             try:
                 if viewer_handshake is not None:
                     await authenticated.wait()
                     reply, data = viewer_handshake.feed(data)
                     if reply:
-                        await ws.send_bytes(reply)
+                        await send_bytes(reply)
                 # Tag this chunk with the generation the cached decision was taken under. A
                 # transition AFTER this stat cannot slip past the write: the final authoritative
                 # epoch check, the Tight translation and the write itself are one critical section
@@ -493,13 +623,13 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 _sync_lease()
                 frames = rfb_filter.feed_frames(data, allowed["epoch"])
             except ValueError as exc:
-                await ws.close(code=_CLOSE_PROTOCOL, reason=str(exc)[:100])
+                await close_viewer(_CLOSE_PROTOCOL, str(exc)[:100])
                 return
             try:
                 wrote = _write_frames(writer, frames, profile_key=profile_home, viewer_id=viewer_id,
                                       view_only=_view_only(), route=_route)
             except ValueError as exc:  # the host-display pipeline could not frame a client message
-                await ws.close(code=_CLOSE_PROTOCOL, reason=str(exc)[:100])
+                await close_viewer(_CLOSE_PROTOCOL, str(exc)[:100])
                 return
             if wrote:
                 await writer.drain()  # backpressure toward the browser, outside the lease lock
@@ -511,31 +641,77 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                     writer.write(release)
                     await writer.drain()
                 pipeline = None
+            # The viewer's SetEncodings is what decides whether this connection can carry input at
+            # all: tell the pane the new answer (and the reason) as soon as it changes.
+            await announce_input()
 
     async def watch_eviction() -> None:
         await evicted.wait()
-        await ws.close(code=_CLOSE_CONTROL_TAKEN, reason="control-taken")
+        await close_viewer(_CLOSE_CONTROL_TAKEN, "control-taken")
+
+    async def host_state_poll() -> None:
+        """Push the console's own state to the pane, at connect and whenever it changes.
+
+        A locked Mac gives a legacy-VNC-password connection a SEPARATE virtual login-window session
+        instead of the real console; once the human unlocks at the Mac, the connection is switched
+        back to the console but a leftover virtual session keeps handing later connections a frame
+        frozen at that moment (Arsenii's "froze after password"). The bridge cannot undo that — it
+        can only say so, so the pane can tell the human what it is looking at, and reconnect itself
+        once the console is unlocked.
+        """
+        from tools.bot_desktop import host_display
+
+        last: Optional[dict] = None
+        while True:
+            try:
+                state = await asyncio.to_thread(host_display.host_state)
+            except Exception:  # ioreg is best effort; never end a stream over it
+                state = None
+            payload = {
+                "op": "host_state",
+                "locked": None if state is None else state["locked"],
+                "virtual_login": None if state is None else state["virtual_login"],
+            }
+            if payload != last:
+                last = payload
+                await send_control(payload)
+            await asyncio.sleep(_HOST_STATE_INTERVAL_S)
 
     tasks = [asyncio.create_task(rfb_to_ws()), asyncio.create_task(ws_to_rfb()),
              asyncio.create_task(watch_eviction())]
     # The painter stops on its own when the pipeline falls back to passthrough; that must release the
     # raw stream, not end the bridge, so it is NOT part of the FIRST_COMPLETED race.
     painter = asyncio.create_task(paint_frames()) if pipeline is not None else None
+    # Console state only means anything for this Mac's real console.
+    watchers = [asyncio.create_task(host_state_poll())] if host_mode else []
+    _log.info("display ws connect: viewer=%s profile=%s transport=%s",
+              viewer_id, profile_home, "remote" if endpoint is not None else "local")
     try:
+        try:
+            await announce_input(force=True)  # the capability the pane must not guess
+        except (WebSocketDisconnect, RuntimeError):  # the viewer left while we were dialling
+            pass
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for t in pending:
             t.cancel()
         # Cancelled pumps must finish before we tear down the socket they hold, or they outlive the
         # bridge on the loop (a viewer reconnecting in a loop piled them up).
         await asyncio.gather(*pending, return_exceptions=True)
-        if painter is not None and not painter.done():
-            painter.cancel()
-            await asyncio.gather(painter, return_exceptions=True)
+        for extra in [painter, *watchers]:
+            if extra is not None and not extra.done():
+                extra.cancel()
+        await asyncio.gather(*[t for t in [painter, *watchers] if t is not None],
+                             return_exceptions=True)
         for t in done:
             exc = t.exception()
             if exc and not isinstance(exc, (WebSocketDisconnect, ConnectionError)):
                 _log.debug("display ws ended: %r", exc)
     finally:
+        _log.info("display ws close: viewer=%s mode=%s display=%s frames=%d bytes=%d code=%s reason=%s",
+                  viewer_id, _mode_name(), _display_summary(),
+                  pipeline.frames_sent if pipeline is not None else 0,
+                  stats["bytes"], stats["code"] if stats["code"] is not None else "-",
+                  stats["reason"] or "-")
         unsubscribe()
         writer.close()
         try:

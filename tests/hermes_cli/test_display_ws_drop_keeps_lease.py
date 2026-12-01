@@ -31,6 +31,9 @@ class _Ws:
     async def send_bytes(self, data):
         pass
 
+    async def send_text(self, text):
+        pass
+
     async def close(self, code=1000, reason=""):
         self.closed = True
 

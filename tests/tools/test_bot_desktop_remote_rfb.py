@@ -44,6 +44,7 @@ class _Ws:
     def __init__(self):
         self.incoming = asyncio.Queue()
         self.outgoing = asyncio.Queue()
+        self.texts = []
         self.closes = []
 
     async def receive(self):
@@ -51,6 +52,10 @@ class _Ws:
 
     async def send_bytes(self, data):
         await self.outgoing.put(data)
+
+    async def send_text(self, text):
+        """A bridge→pane control frame (capability, console state)."""
+        self.texts.append(text)
 
     async def close(self, code=1000, reason=""):
         self.closes.append((code, reason))
