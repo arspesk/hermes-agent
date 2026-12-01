@@ -23,13 +23,16 @@ from __future__ import annotations
 
 import io
 import struct
+import time
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from typing import Iterable, NamedTuple, Optional
 
 ENCODING_RAW = 0
 ENCODING_COPY_RECT = 1
 ENCODING_TIGHT = 7
+PSEUDO_CURSOR = -239
 PSEUDO_DESKTOP_SIZE = -223
 PSEUDO_LAST_RECT = -224
 PSEUDO_EXTENDED_DESKTOP_SIZE = -308
@@ -46,8 +49,22 @@ DEFAULT_FPS_CAP = 30.0
 VIEWER_PIXEL_FORMAT = struct.pack(">BBBBHHHBBBBBB", 32, 24, 0, 1, 255, 255, 255, 0, 8, 16, 0, 0, 0)
 
 
+def default_viewer_pixel_format() -> PixelFormat:
+    """``VIEWER_PIXEL_FORMAT`` as a parsed format: what the viewer is told its pixels are, and the
+    format the injected pointer is encoded in when the viewer never sent a SetPixelFormat."""
+    return PixelFormat.parse(VIEWER_PIXEL_FORMAT)
+
+
 class ProtocolError(ValueError):
     """The upstream stream was not something this pipeline can safely re-frame."""
+
+
+#: Non-input client messages the pipeline may hold while it waits for the viewer's SetEncodings.
+#: A real viewer sends one (SetPixelFormat, 20 bytes) before it says what it can decode; anything
+#: beyond a handful of small messages is a client trying to make the bridge buffer without bound,
+#: and the bridge answers that by closing the connection (fail closed) instead of growing.
+MAX_HELD_CLIENT_BYTES = 64 * 1024
+MAX_HELD_CLIENT_MESSAGES = 8
 
 
 @dataclass(frozen=True)
@@ -163,6 +180,14 @@ class CopyRect:
 
 
 @dataclass(frozen=True)
+class DesktopSizeRect:
+    """The server says the framebuffer itself changed size (a login window became the console)."""
+
+    width: int
+    height: int
+
+
+@dataclass(frozen=True)
 class FramebufferUpdate:
     rects: tuple
 
@@ -224,7 +249,11 @@ class ServerStream:
                     src_x, src_y = struct.unpack(">HH", bytes(buf[offset:offset + 4]))
                     rects.append(CopyRect(rect, src_x, src_y))
                     offset += 4
-                elif encoding in (PSEUDO_DESKTOP_SIZE, PSEUDO_LAST_RECT):
+                elif encoding == PSEUDO_DESKTOP_SIZE:
+                    # A size change used to be swallowed here, leaving the crop rectangle on the
+                    # OLD geometry: the pane then showed a stale corner of a display that moved.
+                    rects.append(DesktopSizeRect(w, h))
+                elif encoding == PSEUDO_LAST_RECT:
                     pass  # no payload
                 elif encoding == PSEUDO_EXTENDED_DESKTOP_SIZE:
                     if len(buf) < offset + 4:
@@ -416,6 +445,15 @@ def jpeg_quality(level: int) -> int:
     return 10 + 10 * level
 
 
+#: How long an upstream FramebufferUpdateRequest may go unanswered before the bridge assumes the
+#: reply was lost and asks again. Every RFB server MUST answer a request (a no-change answer is an
+#: empty update), and screensharingd answers a live console in milliseconds, so a full second of
+#: silence means the in-flight answer was dropped — which is exactly what happens when a
+#: per-connection login window becomes the real console session. Without this the pipeline waited
+#: for ever: one connection, one frozen frame, no error anywhere.
+REQUEST_WATCHDOG_S = 1.0
+
+
 def upstream_set_encodings() -> bytes:
     """What the bridge asks screensharingd for: Raw + CopyRect, nothing else."""
     encodings = (ENCODING_RAW, ENCODING_COPY_RECT)
@@ -431,6 +469,86 @@ def framebuffer_update_request(incremental: bool, rect: Rect) -> bytes:
 def desktop_size_update(width: int, height: int) -> bytes:
     return (struct.pack(">BBH", 0, 0, 1)
             + struct.pack(">HHHHi", 0, 0, width, height, PSEUDO_DESKTOP_SIZE))
+
+
+#: The pointer the bridge gives every viewer: a 12x18 macOS-style arrow (black body, white
+#: outline) whose hotspot is the tip. screensharingd only sends a real Cursor (-239) when the
+#: CLIENT asks for it, and the bridge asks upstream for Raw + CopyRect only, so nothing arrives.
+#: (A bare probe that requested -239 did get a 24x18 rect for the console session; the bridge
+#: re-encodes for the viewer's pixel format instead, and a viewer in the login-window session gets
+#: a pointer it otherwise had none of.) noVNC hides the local pointer over the canvas until the
+#: server provides a cursor, so without this the pane shows no pointer at all, whoever is driving.
+CURSOR_WIDTH = 12
+CURSOR_HEIGHT = 18
+CURSOR_HOTSPOT = (0, 0)
+_CURSOR_BODY = ((0, 0), (0, 16), (4, 12), (7, 18), (9, 17), (6, 11), (11, 11))
+
+
+@lru_cache(maxsize=1)
+def cursor_rgba() -> bytes:
+    """The arrow as ``width * height`` RGBA pixels (row-major, alpha 0 outside the shape)."""
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGBA", (CURSOR_WIDTH, CURSOR_HEIGHT), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    outline = list(_CURSOR_BODY) + [_CURSOR_BODY[0]]
+    draw.line(outline, fill=(255, 255, 255, 255), width=3, joint="curve")  # the white rim
+    draw.polygon(list(_CURSOR_BODY), fill=(0, 0, 0, 255))                   # the black body
+    return image.tobytes()
+
+
+def _rgba_in_format(rgba: bytes, pixel_format: PixelFormat) -> Optional[bytes]:
+    """``rgba`` as the viewer's 32bpp true-colour pixels, alpha in the byte its shifts leave free."""
+    import numpy as np
+
+    shifts = (pixel_format.red_shift, pixel_format.green_shift, pixel_format.blue_shift)
+    used = set(shifts)
+    if len(used) != 3 or not used <= {0, 8, 16, 24}:
+        return None
+    alpha_shift = ({0, 8, 16, 24} - used).pop()
+    quad = np.frombuffer(rgba, dtype=np.uint8).reshape(-1, 4)
+    value = ((quad[:, 0].astype(np.uint32) << pixel_format.red_shift)
+             | (quad[:, 1].astype(np.uint32) << pixel_format.green_shift)
+             | (quad[:, 2].astype(np.uint32) << pixel_format.blue_shift)
+             | (quad[:, 3].astype(np.uint32) << alpha_shift))
+    return value.astype(">u4" if pixel_format.big_endian else "<u4").tobytes()
+
+
+@lru_cache(maxsize=1)
+def cursor_mask() -> bytes:
+    """The pointer's 1-bit mask, ``ceil(width/8)`` bytes per row, MSB first.
+
+    RFB's Cursor rect carries the shape's pixels AND this AND-mask; viewers take the cursor's
+    alpha from the mask alone (noVNC 1.7's ``_handleCursor`` reads exactly ``w*h*4`` pixel bytes
+    followed by ``ceil(w/8)*h`` mask bytes), so a cursor without it desynchronises the decoder.
+    """
+    rgba = cursor_rgba()
+    row_bytes = (CURSOR_WIDTH + 7) // 8
+    out = bytearray(row_bytes * CURSOR_HEIGHT)
+    for y in range(CURSOR_HEIGHT):
+        for x in range(CURSOR_WIDTH):
+            if rgba[(y * CURSOR_WIDTH + x) * 4 + 3]:
+                out[y * row_bytes + (x // 8)] |= 0x80 >> (x % 8)
+    return bytes(out)
+
+
+def cursor_update(pixel_format: PixelFormat) -> Optional[bytes]:
+    """One FramebufferUpdate carrying the injected pointer as a Cursor pseudo-rect (-239).
+
+    ``x``/``y`` in the rect header are the hotspot; the payload is the shape's pixels in the
+    viewer's own format followed by the 1-bit mask. ``None`` when that format cannot express the
+    shape (a viewer that asked for something exotic simply gets no server cursor; the pane's own
+    dot cursor still shows a pointer).
+    """
+    if not pixel_format.usable():
+        return None
+    pixels = _rgba_in_format(cursor_rgba(), pixel_format)
+    if pixels is None:
+        return None
+    return (struct.pack(">BBH", 0, 0, 1)
+            + struct.pack(">HHHHi", CURSOR_HOTSPOT[0], CURSOR_HOTSPOT[1],
+                          CURSOR_WIDTH, CURSOR_HEIGHT, PSEUDO_CURSOR)
+            + pixels + cursor_mask())
 
 
 def compact_length(length: int) -> bytes:
@@ -537,10 +655,54 @@ class FramePlan(NamedTuple):
         return self.rects[index]
 
 
+class PaintBatch(NamedTuple):
+    """Paints taken against one display generation, so a switch mid-conversion drops the batch."""
+
+    generation: int
+    paints: tuple[Paint, ...]
+
+
 class Mode(Enum):
     PENDING = "pending"      # ServerInit seen, waiting for the viewer's SetEncodings
     PROXY = "proxy"          # crop + Tight JPEG
     PASSTHROUGH = "passthrough"  # the viewer did not offer Tight: the bridge goes back to raw forwarding
+
+
+class Paint(NamedTuple):
+    """One upstream raw rect whose pixels still have to be turned into RGB.
+
+    Framing a rect is cheap and stays on the event loop; converting 32bpp BGRA to the bridge's
+    ``(h, w, 3)`` RGB array is the part that scales with the repaint (a 2560x1440 frame is 14.7 MB
+    of pixels), so it is handed out as a plain value the caller can convert in a worker thread.
+    ``rect`` is already clipped to the selected display and translated to its local coordinates.
+    """
+
+    rect: Rect       #: destination in the selected display's own coordinates
+    data: bytes      #: the WHOLE upstream rect's bytes
+    source_w: int
+    source_h: int
+    left: int        #: x offset of ``rect`` inside the upstream rect
+    top: int         #: y offset of ``rect`` inside the upstream rect
+
+
+def render_paint(paint: Paint, pixel_format: PixelFormat) -> tuple[Rect, bytes]:
+    """Convert one :class:`Paint` to ``(destination rect, rgb bytes)``. Safe off the event loop."""
+    import numpy as np
+
+    pix = pixel_format.bytes_per_pixel
+    raw = np.frombuffer(paint.data, dtype=np.uint8)
+    if raw.size != paint.source_w * paint.source_h * pix:
+        raise ProtocolError("raw rect payload does not match its rectangle")
+    src = raw.reshape(paint.source_h, paint.source_w, pix)
+    pixels = src[paint.top:paint.top + paint.rect.h,
+                 paint.left:paint.left + paint.rect.w].tobytes()
+    rgb = pixel_format.to_rgb(pixels, paint.rect.w, paint.rect.h)
+    return paint.rect, rgb.tobytes()
+
+
+def render_paints(paints: Iterable[Paint], pixel_format: PixelFormat) -> list[tuple[Rect, bytes]]:
+    """Convert a batch of :class:`Paint` values; the caller runs this in a worker thread."""
+    return [render_paint(paint, pixel_format) for paint in paints]
 
 
 TILE = 64
@@ -574,16 +736,22 @@ class HostScreenPipeline:
         self._viewer_out: list[bytes] = []
         self._upstream_out = bytearray()
         self._held_client: list[bytes] = []
+        self._held_bytes = 0
         self._stream = ServerStream()
         self._init_consumed = False
+        self._viewer_pixel_format: Optional[PixelFormat] = None  # what the VIEWER asked for
+        self._viewer_wants_cursor = False
 
         self._fb = None                # numpy (h, w, 3) for the selected display
         self._cover = None             # numpy bool tile grid
+        self._paints: list[Paint] = [] # raw rects awaiting their (off-loop) RGB conversion
         self._generation = 0           # bumped by every display switch: fences in-flight frames
         self._dirty = _Dirty()
         self._viewer_credit = 0
         self._want_full = True
         self._request_outstanding = False
+        self._request_sent_at = 0.0
+        self._request_retries = 0
         self._frames_sent = 0
 
     # ---- viewer side ---------------------------------------------------------------------
@@ -598,28 +766,48 @@ class HostScreenPipeline:
         if self.mode is Mode.PENDING:
             if kind == ClientMessage.SET_ENCODINGS:
                 encodings = parse_set_encodings(msg)
+                self._viewer_wants_cursor = PSEUDO_CURSOR in encodings
                 if ENCODING_TIGHT in encodings and self._can_proxy():
                     self.quality_level = quality_level_from_encodings(encodings)
                     self._enter_proxy()
                     return bytes(self._upstream_out)
                 self.mode = Mode.PASSTHROUGH
                 held, self._held_client = self._held_client, []
+                self._held_bytes = 0
                 return b"".join(held + [msg])
             if kind == ClientMessage.FRAMEBUFFER_UPDATE_REQUEST:
                 # A viewer that starts requesting before it has chosen encodings never offered Tight.
                 self.mode = Mode.PASSTHROUGH
                 held, self._held_client = self._held_client, []
+                self._held_bytes = 0
                 return b"".join(held + [msg])
             if kind in _INPUT_KINDS:
                 # Never retained: there is no selected display to translate against yet, and a held
                 # keystroke would be released by a later fallback — after the lease may have moved.
                 return b""
+            # Anything else (SetPixelFormat, a clipboard paste, a fence) is held for the moment the
+            # mode is decided — but only up to a small, explicit budget: a client that keeps sending
+            # non-input messages without ever choosing encodings is not a viewer, and buffering it
+            # is how a single connection grows without bound. Fail closed instead.
+            if (len(self._held_client) >= MAX_HELD_CLIENT_MESSAGES
+                    or self._held_bytes + len(msg) > MAX_HELD_CLIENT_BYTES):
+                raise ProtocolError(
+                    f"viewer held {len(self._held_client)} messages / {self._held_bytes} bytes "
+                    f"before choosing encodings")
             self._held_client.append(msg)
+            self._held_bytes += len(msg)
             return b""
 
         # PROXY
         if kind == ClientMessage.SET_PIXEL_FORMAT:
-            return b""  # the viewer was told our format in ServerInit; upstream keeps its own
+            # Not forwarded: upstream keeps its own format and the bridge owns the pixels. It IS
+            # what a Cursor pseudo-rect must be encoded in, so the viewer's choice is remembered.
+            try:
+                self._viewer_pixel_format = PixelFormat.parse(msg[4:20])
+            except ProtocolError:
+                self._viewer_pixel_format = None
+            self._queue_cursor()
+            return b""
         if kind == ClientMessage.SET_ENCODINGS:
             encodings = parse_set_encodings(msg)
             if ENCODING_TIGHT not in encodings:
@@ -627,6 +815,7 @@ class HostScreenPipeline:
                 # lurch into Raw frames the viewer did not ask for.
                 return b""
             self.quality_level = quality_level_from_encodings(encodings)
+            self._viewer_wants_cursor = PSEUDO_CURSOR in encodings
             return b""
         if kind == ClientMessage.FRAMEBUFFER_UPDATE_REQUEST:
             if len(msg) < 10:
@@ -659,8 +848,24 @@ class HostScreenPipeline:
     def _enter_proxy(self) -> None:
         self.mode = Mode.PROXY
         self._viewer_out.append(desktop_size_update(self.display.rect.w, self.display.rect.h))
+        self._queue_cursor()
         self._upstream_out += upstream_set_encodings()
         self._request_full()
+
+    def _queue_cursor(self) -> None:
+        """Send the viewer the bridge's pointer, once, if it asked for the Cursor pseudo-encoding.
+
+        The upstream stream carries Raw + CopyRect only, so no cursor shape ever arrives from
+        screensharingd and noVNC hides the local pointer over the canvas until the server gives it
+        one — so the pane had no pointer at all. The bridge mints the shape itself, in the viewer's
+        own pixel format, with the hotspot in the rect header.
+        """
+        if not self._viewer_wants_cursor:
+            return
+        pixel_format = self._viewer_pixel_format or default_viewer_pixel_format()
+        update = cursor_update(pixel_format)
+        if update is not None:
+            self._viewer_out.append(update)
 
     # ---- upstream side -------------------------------------------------------------------
 
@@ -723,28 +928,79 @@ class HostScreenPipeline:
         for item in update.rects:
             if isinstance(item, RawRect):
                 self._paint_raw(item)
+            elif isinstance(item, DesktopSizeRect):
+                self._on_desktop_size(item.width, item.height)
             elif isinstance(item, CopyRect):
+                # A CopyRect reads pixels that must already be in the framebuffer: settle whatever
+                # this update queued first (rare — screensharingd sends Raw), then copy.
+                self._flush_paints()
                 self._copy_rect(item)
 
+    def _on_desktop_size(self, width: int, height: int) -> None:
+        """The server resized the framebuffer: re-lay out the displays and tell the viewer.
+
+        A login-window session and the console it becomes need not share a resolution, so the crop
+        rectangle from the original ServerInit can point at empty space. Until this existed a
+        DesktopSize rect was parsed and thrown away.
+        """
+        if (width, height) == (self.fb_width, self.fb_height) or not width or not height:
+            return
+        self.fb_width, self.fb_height = width, height
+        from tools.bot_desktop import display_layout
+        laid_out = display_layout.layout(self._displays, width, height)
+        if not laid_out:
+            return
+        self._displays = laid_out
+        chosen = next((d for d in laid_out if d.id == self._selected_id), None)
+        if chosen is None:
+            chosen = next((d for d in laid_out if d.main), laid_out[0])
+        self._select(chosen, announce=True)
+
+    def _flush_paints(self) -> None:
+        """Convert and apply queued paints on the calling thread (the mixed-update path only)."""
+        batch = self.take_paints()
+        if batch.paints and self.pixel_format is not None:
+            self.apply_paints(batch, render_paints(batch.paints, self.pixel_format))
+
     def _paint_raw(self, item: RawRect) -> None:
-        import numpy as np
+        """Clip a raw rect to the selected display and queue it for conversion.
+
+        The crop/convert (numpy, megabytes per full frame) happens in :func:`render_paint` on a
+        worker thread; only this cheap framing runs on the event loop, so a full-screen repaint
+        cannot stall the gateway's loop.
+        """
         target = self.display.rect
         clipped = item.rect.intersect(target)
         if clipped is None or self.pixel_format is None:
             return
         pix = self.pixel_format.bytes_per_pixel
-        raw = np.frombuffer(item.data, dtype=np.uint8)
-        expected = item.rect.w * item.rect.h * pix
-        if raw.size != expected:
+        if len(item.data) != item.rect.w * item.rect.h * pix:
             raise ProtocolError("raw rect payload does not match its rectangle")
-        src = raw.reshape(item.rect.h, item.rect.w, pix)
-        left = clipped.x - item.rect.x
-        top = clipped.y - item.rect.y
-        pixels = src[top:top + clipped.h, left:left + clipped.w].tobytes()
-        rgb = self.pixel_format.to_rgb(pixels, clipped.w, clipped.h)
         local = Rect(clipped.x - target.x, clipped.y - target.y, clipped.w, clipped.h)
-        self._fb[local.y:local.y + local.h, local.x:local.x + local.w] = rgb
-        self._mark(local)
+        self._paints.append(Paint(local, item.data, item.rect.w, item.rect.h,
+                                  clipped.x - item.rect.x, clipped.y - item.rect.y))
+
+    def take_paints(self) -> PaintBatch:
+        """Hand out the rects awaiting RGB conversion (the caller converts them off-loop)."""
+        batch = PaintBatch(self._generation, tuple(self._paints))
+        self._paints = []
+        return batch
+
+    def apply_paints(self, batch: PaintBatch, rendered: Iterable[tuple[Rect, bytes]]) -> bool:
+        """Copy converted RGB back into the framebuffer and mark it damaged.
+
+        ``False`` when a display switch landed while the pixels were being converted: the batch
+        carries the OLD geometry and the canvas it belongs to is gone.
+        """
+        import numpy as np
+
+        if batch.generation != self._generation or self._fb is None:
+            return False
+        for rect, rgb in rendered:
+            band = np.frombuffer(rgb, dtype=np.uint8).reshape(rect.h, rect.w, 3)
+            self._fb[rect.y:rect.y + rect.h, rect.x:rect.x + rect.w] = band
+            self._mark(rect)
+        return True
 
     def _copy_rect(self, item: CopyRect) -> None:
         target = self.display.rect
@@ -782,6 +1038,7 @@ class HostScreenPipeline:
             return
         self._upstream_out += framebuffer_update_request(False, self.display.rect)
         self._request_outstanding = True
+        self._request_sent_at = time.monotonic()
 
     def _request_next(self) -> None:
         if self.mode is not Mode.PROXY or self.display is None or self.display.rect is None:
@@ -790,6 +1047,32 @@ class HostScreenPipeline:
             return
         self._upstream_out += framebuffer_update_request(self._covered(), self.display.rect)
         self._request_outstanding = True
+        self._request_sent_at = time.monotonic()
+
+    @property
+    def request_retries(self) -> int:
+        """How many update requests had to be re-sent because their answer never came."""
+        return self._request_retries
+
+    def watch_request(self, elapsed: Optional[float] = None) -> bytes:
+        """Re-send the outstanding update request when its answer never arrived.
+
+        Returns the bytes to write upstream (``b""`` while the request is still in flight or when
+        nothing is outstanding). ``elapsed`` is for tests; production passes ``None``.
+        """
+        if self.mode is not Mode.PROXY or not self._request_outstanding:
+            return b""
+        if self.display is None or self.display.rect is None:
+            return b""
+        waited = time.monotonic() - self._request_sent_at if elapsed is None else elapsed
+        if waited < REQUEST_WATCHDOG_S:
+            return b""
+        self._request_retries += 1
+        self._request_outstanding = False
+        # `_request_next` asks incrementally only when every tile has been painted, so a session
+        # switch that also changed the geometry asks for the whole display again.
+        self._request_next()
+        return self.take_upstream()
 
     # ---- display switching ---------------------------------------------------------------
 
@@ -820,6 +1103,7 @@ class HostScreenPipeline:
         self._selected_id = display.id
         width, height = display.rect.w, display.rect.h
         self._fb = np.zeros((height, width, 3), dtype=np.uint8)
+        self._paints = []  # anything queued for the OLD display is meaningless now
         self._cover = np.zeros(((height + TILE - 1) // TILE, (width + TILE - 1) // TILE), dtype=bool)
         self._dirty.clear()
         self._want_full = True
@@ -843,6 +1127,10 @@ class HostScreenPipeline:
 
     def take_frame(self) -> Optional[FramePlan]:
         """Consume the viewer's credit and hand back the pixels to encode (thread-safe: copies)."""
+        if self._paints:
+            # A caller that never drained `take_paints` (the offline pipeline tests do exactly
+            # that) still gets correct pixels: settle them here, on this thread, before framing.
+            self._flush_paints()
         if self.mode is not Mode.PROXY or not self._viewer_credit or self.display is None:
             return None
         if self._want_full and not self._covered():

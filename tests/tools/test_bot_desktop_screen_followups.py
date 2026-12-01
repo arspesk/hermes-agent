@@ -1,0 +1,354 @@
+"""Follow-up fixes from the Screen reviews: injected pointer, PENDING budget, off-loop pixels.
+
+Each case here fails on 8412172ae8 — the tree the pane shipped from — and passes on the fix:
+
+* screensharingd never sends a Cursor shape, so the pane had no pointer at all; the bridge mints
+  one for viewers that asked for the pseudo-encoding.
+* ``_held_client`` buffered every non-input client message while the mode was undecided, with no
+  bound (the 50k probe).
+* ``_paint_raw`` did the whole 32bpp -> RGB conversion inside ``feed_server``, on the event loop.
+"""
+
+from __future__ import annotations
+
+import struct
+
+import numpy as np
+import pytest
+
+from tools.bot_desktop import display_layout as layout
+from tools.bot_desktop import host_display
+from tools.bot_desktop import rfb_tight as rt
+
+DISPLAYS = [
+    layout.DisplayInfo(id=3, name="Beyond TV", main=True, x=0, y=0, w=1280, h=720,
+                       pixel_w=2560, pixel_h=1440),
+    layout.DisplayInfo(id=2, name="Wokyis", main=False, x=-997, y=720, w=1280, h=720,
+                       pixel_w=1280, pixel_h=720),
+]
+FB_W, FB_H = 3557, 2160
+CLOCK_RECT = rt.Rect(0, 1440, 1280, 720)
+SERVER_PF = struct.pack(">BBBBHHHBBBBBB", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0, 0, 0, 0)
+
+
+def server_init(width=FB_W, height=FB_H, name=b"Claw's Mac mini") -> bytes:
+    return struct.pack(">HH", width, height) + SERVER_PF + struct.pack(">I", len(name)) + name
+
+
+def set_encodings(*encodings: int) -> bytes:
+    return struct.pack(">BxH", 2, len(encodings)) + b"".join(struct.pack(">i", e) for e in encodings)
+
+
+def raw_update(rect: rt.Rect, colour: tuple[int, int, int]) -> bytes:
+    rows = bytes((colour[2], colour[1], colour[0], 0)) * (rect.w * rect.h)  # BGRX, like SERVER_PF
+    return (struct.pack(">BBH", 0, 0, 1)
+            + struct.pack(">HHHHi", rect.x, rect.y, rect.w, rect.h, rt.ENCODING_RAW)
+            + rows)
+
+
+def pending_pipeline(selected: int = 2) -> rt.HostScreenPipeline:
+    pipeline = rt.HostScreenPipeline(DISPLAYS, selected)
+    pipeline.feed_server(server_init())
+    assert pipeline.mode is rt.Mode.PENDING
+    return pipeline
+
+
+def ready_pipeline(selected: int = 2, *encodings: int) -> rt.HostScreenPipeline:
+    pipeline = pending_pipeline(selected)
+    pipeline.client_message(set_encodings(*(encodings or (1, -260, 7, 16, 0, -26, -223, -224))))
+    assert pipeline.mode is rt.Mode.PROXY
+    pipeline.take_viewer()
+    pipeline.take_upstream()
+    return pipeline
+
+
+def first_viewer_batch(selected: int, *encodings: int) -> list[bytes]:
+    """Everything the viewer is sent as the mode is decided (ServerInit, DesktopSize, cursor)."""
+    pipeline = pending_pipeline(selected)
+    pipeline.client_message(set_encodings(*(encodings or (1, -260, 7, 16, 0, -26, -223, -224))))
+    assert pipeline.mode is rt.Mode.PROXY
+    return pipeline.take_viewer()
+
+
+def parse_cursor_update(data: bytes) -> tuple[int, int, int, int, bytes, bytes]:
+    """Pull the one Cursor pseudo-rect out of a FramebufferUpdate, the way a viewer does."""
+    kind, _, count = struct.unpack(">BBH", data[:4])
+    assert (kind, count) == (0, 1), "a cursor update carries exactly one rect"
+    hot_x, hot_y, width, height, encoding = struct.unpack(">HHHHi", data[4:16])
+    assert encoding == rt.PSEUDO_CURSOR
+    pixels = data[16:16 + width * height * 4]
+    mask_len = ((width + 7) // 8) * height
+    mask = data[16 + width * height * 4:16 + width * height * 4 + mask_len]
+    assert len(data) == 16 + width * height * 4 + mask_len, "no bytes may trail the mask"
+    return hot_x, hot_y, width, height, pixels, mask
+
+
+# ---- item 5: the injected pointer ----------------------------------------------------------------
+
+
+def test_the_injected_cursor_rect_parses_back_with_its_hotspot_and_mask():
+    """The bridge's Cursor rect is a real RFB Cursor rect: hotspot, RGBA pixels, then the mask."""
+    update = rt.cursor_update(rt.default_viewer_pixel_format())
+    assert update is not None
+    hot_x, hot_y, width, height, pixels, mask = parse_cursor_update(update)
+
+    assert (hot_x, hot_y) == rt.CURSOR_HOTSPOT == (0, 0), "the tip is the hotspot"
+    assert (width, height) == (rt.CURSOR_WIDTH, rt.CURSOR_HEIGHT)
+    assert len(pixels) == width * height * 4
+
+    # The tip pixel is inside the arrow and a corner is not: that is what the mask encodes.
+    tip = mask[0] & 0x80
+    corner = mask[(height - 1) * ((width + 7) // 8) + (width - 1) // 8] & (0x80 >> ((width - 1) % 8))
+    assert tip, "the hotspot pixel must be part of the shape"
+    assert not corner, "a corner outside the arrow must not be"
+
+    # noVNC 1.7 reads the shape as BGRX and takes alpha from the mask alone: a black body with a
+    # white rim must survive that reading.
+    first = pixels[:4]
+    assert first[3] == 255, "inside pixels are opaque"
+
+
+def test_a_format_that_cannot_carry_the_shape_gets_no_cursor():
+    """A 16bpp viewer has nowhere to put RGBA: no cursor beats a wrong one."""
+    assert rt.cursor_update(rt.default_viewer_pixel_format()) is not None
+    big_endian = rt.PixelFormat(32, 24, 1, 1, 255, 255, 255, 0, 8, 16)
+    assert rt.cursor_update(big_endian) is None
+    assert rt.cursor_update(rt.PixelFormat(16, 15, 0, 1, 31, 31, 31, 10, 5, 0)) is None
+
+
+def _cursor_frames(frames: list[bytes]) -> list[bytes]:
+    return [frame for frame in frames
+            if len(frame) >= 16 and struct.unpack(">i", frame[12:16])[0] == rt.PSEUDO_CURSOR]
+
+
+def test_the_pipeline_sends_the_cursor_only_when_the_viewer_asked_for_it():
+    asked = first_viewer_batch(2, 1, -260, 7, 16, 0, -26, -239)
+    assert len(_cursor_frames(asked)) == 1, \
+        "a viewer that offered -239 must receive the bridge's pointer"
+
+    plain = first_viewer_batch(2, 1, -260, 7, 16, 0, -26)
+    assert not _cursor_frames(plain), \
+        "a viewer that never asked must not receive an unrequested pseudo-encoding"
+
+
+def test_a_pixel_format_from_the_viewer_moves_the_cursor_to_that_format():
+    pipeline = ready_pipeline(2, 1, -260, 7, 16, 0, -26, -239)
+    # noVNC's own SetPixelFormat: 32bpp, depth 24, little endian, RGB at 0/8/16.
+    pipeline.client_message(b"\x00\x00\x00\x00" + b"\x20\x18\x00\x01"
+                            + struct.pack(">HHH", 255, 255, 255) + b"\x00\x08\x10\x00\x00\x00")
+    update = _cursor_frames(pipeline.take_viewer())[0]
+    _, _, width, height, pixels, _ = parse_cursor_update(update)
+    assert (width, height) == (rt.CURSOR_WIDTH, rt.CURSOR_HEIGHT)
+    assert pixels[:4][3] == 255
+
+
+# ---- item 2: PENDING keeps a bounded amount of non-input messages ---------------------------------
+
+
+def test_pending_refuses_a_flood_of_non_input_messages():
+    """The 50k probe: non-input messages used to queue for ever while the mode was undecided."""
+    pipeline = rt.HostScreenPipeline(DISPLAYS, 2)
+    pipeline.feed_server(server_init())
+    assert pipeline.mode is rt.Mode.PENDING
+
+    paste = b"\x00\x00\x00\x00" + b"\x20\x18\x00\x01" + struct.pack(">HHH", 255, 255, 255) + b"\x00\x08\x10\x00\x00\x00"
+    for _ in range(rt.MAX_HELD_CLIENT_MESSAGES):
+        pipeline.client_message(paste)
+
+    with pytest.raises(rt.ProtocolError):
+        pipeline.client_message(paste)
+
+
+def test_pending_refuses_one_message_over_the_byte_budget():
+    pipeline = rt.HostScreenPipeline(DISPLAYS, 2)
+    pipeline.feed_server(server_init())
+    fence = b"\xf8" + b"\x00" * rt.MAX_HELD_CLIENT_BYTES
+    with pytest.raises(rt.ProtocolError):
+        pipeline.client_message(fence)
+
+
+def test_pending_still_holds_a_normal_viewers_set_pixel_format():
+    """A real viewer sends exactly one small non-input message before its SetEncodings."""
+    pipeline = rt.HostScreenPipeline(DISPLAYS, 2)
+    pipeline.feed_server(server_init())
+    pixel_format = b"\x00\x00\x00\x00" + b"\x20\x18\x00\x01" + struct.pack(">HHH", 255, 255, 255)
+    assert pipeline.client_message(pixel_format + b"\x00\x08\x10\x00\x00\x00") == b""
+    assert len(pipeline._held_client) == 1
+
+
+# ---- item 8: the pixel work leaves the event loop -------------------------------------------------
+
+
+def test_feed_server_hands_the_pixel_work_back_instead_of_doing_it():
+    pipeline = ready_pipeline()
+    assert pipeline.take_paints().paints == ()
+
+    pipeline.feed_server(raw_update(CLOCK_RECT, (10, 20, 30)))
+    batch = pipeline.take_paints()
+
+    assert len(batch.paints) == 1, "the framing stays on-loop but stops before converting pixels"
+    assert pipeline._fb.max() == 0, "nothing was painted on the calling thread"
+    rendered = rt.render_paints(batch.paints, pipeline.pixel_format)
+    assert pipeline.apply_paints(batch, rendered) is True
+    assert pipeline._fb[0, 0].tolist() == [10, 20, 30]
+
+
+def test_a_display_switch_drops_pixels_converted_for_the_old_display():
+    pipeline = ready_pipeline()
+    pipeline.feed_server(raw_update(CLOCK_RECT, (10, 20, 30)))
+    batch = pipeline.take_paints()
+    rendered = rt.render_paints(batch.paints, pipeline.pixel_format)
+
+    pipeline.select_display(3)
+    assert pipeline.apply_paints(batch, rendered) is False, "old geometry must never land"
+
+
+def test_a_copy_rect_settles_the_paints_it_depends_on():
+    """A CopyRect reads framebuffer pixels: anything this update queued must be in first."""
+    pipeline = ready_pipeline()
+    pipeline.feed_server(raw_update(CLOCK_RECT, (7, 8, 9)))
+    assert pipeline._paints, "queued, not applied"
+    source = rt.Rect(CLOCK_RECT.x, CLOCK_RECT.y, 4, 4)
+    copy = (struct.pack(">BBH", 0, 0, 1)
+            + struct.pack(">HHHHi", CLOCK_RECT.x + 4, CLOCK_RECT.y, 4, 4, rt.ENCODING_COPY_RECT)
+            + struct.pack(">HH", source.x, source.y))
+    pipeline.feed_server(copy)
+    assert pipeline._fb[0, 4].tolist() == [7, 8, 9]
+
+
+# ---- item 6: what the console itself is doing ----------------------------------------------------
+
+
+CONSOLE_USER = {
+    "kCGSSessionOnConsoleKey": True,
+    "kCGSSessionUserNameKey": "clawbro",
+    "kCGSessionLoginDoneKey": True,
+}
+LEFTOVER_VIRTUAL = {
+    "kCGSSessionOnConsoleKey": False,
+    "kCGSSessionUserNameKey": "root",
+    "kCGSessionLoginDoneKey": False,
+}
+
+
+def test_locked_follows_the_console_users_lock_flag():
+    assert host_display.locked_from_console_users([CONSOLE_USER]) is False
+    assert host_display.locked_from_console_users([{**CONSOLE_USER, "CGSSessionScreenIsLocked": True}]) is True
+    assert host_display.locked_from_console_users([]) is True, "nobody on the console is the login window"
+    assert host_display.locked_from_console_users(None) is None
+
+
+def test_virtual_login_detects_the_leftover_login_window_session():
+    """Arsenii's 09:30 session: root, not on console, LoginDone false — the frozen vfb leftover."""
+    assert host_display.virtual_login_from_console_users([CONSOLE_USER, LEFTOVER_VIRTUAL]) is True
+    assert host_display.virtual_login_from_console_users([CONSOLE_USER]) is False
+    assert host_display.virtual_login_from_console_users(
+        [{**LEFTOVER_VIRTUAL, "kCGSessionLoginDoneKey": True}]) is False
+    assert host_display.virtual_login_from_console_users([{**LEFTOVER_VIRTUAL,
+                                                         "kCGSSessionOnConsoleKey": True}]) is False
+    assert host_display.virtual_login_from_console_users(None) is None
+
+
+def test_host_state_reports_all_three_answers(monkeypatch):
+    monkeypatch.setattr(host_display, "console_users", lambda: [CONSOLE_USER, LEFTOVER_VIRTUAL])
+    assert host_display.host_state() == {
+        "locked": False,
+        "virtual_login": True,
+        "console_user": "clawbro",
+    }
+    monkeypatch.setattr(host_display, "console_users", lambda: None)
+    assert host_display.host_state() is None
+
+
+def test_console_users_reads_ioreg_and_treats_garbage_as_unreadable(monkeypatch):
+    import plistlib
+    import subprocess
+
+    def _reply(payload: bytes):
+        return lambda *a, **kw: subprocess.CompletedProcess(["/usr/sbin/ioreg"], 0, payload, b"")
+
+    monkeypatch.setattr(subprocess, "run", _reply(plistlib.dumps([{"IOConsoleUsers": [CONSOLE_USER]}])))
+    assert host_display.console_users() == [CONSOLE_USER]
+
+    monkeypatch.setattr(subprocess, "run", _reply(b"not a plist"))
+    assert host_display.console_users() is None
+
+
+# ---- item 6a: a lost answer across the login-window -> console switch ----------------------------
+
+
+def test_a_console_session_switch_that_swallows_the_answer_does_not_freeze_the_stream():
+    """The 09:58 repro: one TCP connection, ``vfb 1`` becomes ``vfb 0``, upstream goes silent.
+
+    screensharingd keeps the socket open and simply never answers the FramebufferUpdateRequest
+    that was in flight across the switch, so a pipeline that trusts ``_request_outstanding``
+    waits for ever on a connection that is still ESTABLISHED.
+    """
+    pipeline = ready_pipeline()
+    pipeline.client_message(rt.framebuffer_update_request(True, pipeline.display.rect))
+
+    # 1. before the switch the pane is painting
+    pipeline.feed_server(raw_update(CLOCK_RECT, (10, 20, 30)))
+    assert pipeline.take_frame() is not None
+    pipeline.take_upstream()  # the request the switch is about to swallow
+
+    # 2. the console takes over and that request is never answered
+    assert pipeline.watch_request(0.2) == b"", "a fresh request is left alone"
+
+    # 3. the watchdog asks again, on the same connection
+    retry = pipeline.watch_request(2.0)
+
+    assert retry[:1] == bytes([3]), "the bridge asks upstream again"
+    assert struct.unpack(">H", retry[2:4])[0] == 0, "full, because the cover is still incomplete"
+    assert pipeline.mode is rt.Mode.PROXY, "no close and no fallback: the socket is fine"
+    assert pipeline.request_retries == 1
+
+    # 4. the retried request is answered and painting resumes
+    pipeline.client_message(rt.framebuffer_update_request(True, pipeline.display.rect))
+    pipeline.feed_server(raw_update(CLOCK_RECT, (4, 5, 6)))
+    assert pipeline.take_frame() is not None, "painting resumes on the same connection"
+
+
+def test_the_watchdog_does_not_re_send_the_same_request_twice():
+    pipeline = ready_pipeline()
+    pipeline.take_upstream()
+    assert pipeline.watch_request(5.0), "the first look re-sends the lost request"
+    assert pipeline.watch_request() == b"", "the re-send restarted the clock, so it is not re-sent"
+    assert pipeline.request_retries == 1
+
+
+def test_a_desktop_size_rect_is_no_longer_swallowed():
+    """A login-window session and the console need not share a resolution."""
+    pipeline = ready_pipeline()
+    pipeline.take_viewer()
+    resize = (struct.pack(">BBH", 0, 0, 1)
+              + struct.pack(">HHHHi", 0, 0, 1280, 720, rt.PSEUDO_DESKTOP_SIZE))
+    pipeline.feed_server(resize)
+
+    assert (pipeline.fb_width, pipeline.fb_height) == (1280, 720)
+    assert pipeline.mode is rt.Mode.PROXY, "a resize is not a protocol error"
+
+
+def test_a_desktop_size_rect_re_lays_out_and_re_announces(monkeypatch):
+    from tools.bot_desktop import display_layout
+
+    pipeline = ready_pipeline()
+    pipeline.take_viewer()
+    pipeline.take_upstream()
+    import dataclasses
+
+    moved = dataclasses.replace(
+        display_layout.DisplayInfo(id=2, name="Wokyis", main=False, x=0, y=0, w=1280, h=720,
+                                   pixel_w=1280, pixel_h=720),
+        rect=rt.Rect(0, 0, 1280, 720))
+    monkeypatch.setattr(display_layout, "layout", lambda displays, width, height: [moved])
+
+    resize = (struct.pack(">BBH", 0, 0, 1)
+              + struct.pack(">HHHHi", 0, 0, 1280, 720, rt.PSEUDO_DESKTOP_SIZE))
+    pipeline.feed_server(resize)
+
+    announced = pipeline.take_viewer()
+    assert announced, "the viewer is told the canvas changed"
+    assert struct.unpack(">i", announced[0][12:16])[0] == rt.PSEUDO_DESKTOP_SIZE
+    assert struct.unpack(">HH", announced[0][8:12]) == (1280, 720)
+    assert pipeline.display.id == 2

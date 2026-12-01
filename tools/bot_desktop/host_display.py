@@ -188,15 +188,70 @@ def locked_from_console_users(users: Optional[list]) -> Optional[bool]:
     return any(u.get("CGSSessionScreenIsLocked") is True for u in on_console)
 
 
-def console_locked() -> Optional[bool]:
-    """Best effort: macOS lists ``CGSSessionScreenIsLocked`` on the console user's session only while the
-    screen is locked. ``None`` when ioreg cannot be read (the pane then shows a static note)."""
+def console_user_from_console_users(users: Optional[list]) -> Optional[str]:
+    """The short name owning the console, or None when nobody does (the login window)."""
+    for user in users or []:
+        if isinstance(user, dict) and user.get("kCGSSessionOnConsoleKey"):
+            name = user.get("kCGSSessionUserNameKey")
+            return str(name) if name else None
+    return None
+
+
+def virtual_login_from_console_users(users: Optional[list]) -> Optional[bool]:
+    """Is a legacy-VNC viewer sitting in a SEPARATE login-window session?
+
+    When the console is locked, screensharingd hands a password-only (uid -2) connection a fresh
+    virtual login-window session instead of the real console: it shows the login window, and once
+    the human unlocks at the Mac the connection is switched to ``vfb 0`` — but a leftover virtual
+    session pins every later connection to a frame frozen at the moment of the unlock. A session
+    that is ``root``, is NOT the console owner and has ``LoginDone`` false is that leftover.
+    ``None`` when the users list is unreadable.
+    """
+    if users is None:
+        return None
+    for user in users:
+        if not isinstance(user, dict) or user.get("kCGSSessionOnConsoleKey"):
+            continue
+        if (str(user.get("kCGSSessionUserNameKey") or "") == "root"
+                and user.get("kCGSessionLoginDoneKey") is False):
+            return True
+    return False
+
+
+def console_users() -> Optional[list]:
+    """``IOConsoleUsers`` as ``ioreg`` reports it, or None when it cannot be read."""
     try:
         done = subprocess.run(["/usr/sbin/ioreg", "-n", "Root", "-d1", "-a"], capture_output=True,
                               timeout=3, check=True, stdin=subprocess.DEVNULL)
         root = plistlib.loads(done.stdout)
-        node = root[0] if isinstance(root, list) and root else root
-        users = node.get("IOConsoleUsers") or []
-        return locked_from_console_users(list(users))
-    except (OSError, subprocess.SubprocessError, ValueError, AttributeError, plistlib.InvalidFileException):
+    except (OSError, subprocess.SubprocessError, ValueError, plistlib.InvalidFileException):
         return None
+    node = root[0] if isinstance(root, list) and root else root
+    try:
+        users = node.get("IOConsoleUsers") or []
+    except AttributeError:
+        return None
+    return list(users)
+
+
+def host_state() -> Optional[dict]:
+    """What the pane needs to know about the console itself.
+
+    ``locked``: the lock screen is up (``None`` = could not tell). ``virtual_login``: this viewer
+    would land in a leftover virtual login-window session rather than the real screen (``None`` =
+    could not tell). ``console_user``: who owns the console, ``None`` at the login window.
+    """
+    users = console_users()
+    if users is None:
+        return None
+    return {
+        "locked": locked_from_console_users(users),
+        "virtual_login": virtual_login_from_console_users(users),
+        "console_user": console_user_from_console_users(users),
+    }
+
+
+def console_locked() -> Optional[bool]:
+    """Best effort: macOS lists ``CGSSessionScreenIsLocked`` on the console user's session only while the
+    screen is locked. ``None`` when ioreg cannot be read (the pane then shows a static note)."""
+    return locked_from_console_users(console_users())
