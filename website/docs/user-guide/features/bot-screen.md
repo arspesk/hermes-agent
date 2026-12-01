@@ -61,8 +61,9 @@ reverse proxy's access log may record an already-spent ticket.
 
 ## Requirements
 
-- The gateway host runs Linux. macOS and Windows hosts already have a real
-  display; the pane is not offered there.
+- The gateway host runs Linux. Windows hosts already have a real display; the
+  pane is not offered there. On macOS the pane shows the Mac's own console
+  instead (see [macOS: the real console](#macos-the-real-console)).
 - TigerVNC's `Xvnc` and the Xfce core components are installed on the host.
   Nothing installs them silently: `hermes update` and fresh installs leave every
   machine as it is. When they are missing the Screen pane in Hermes Desktop shows
@@ -142,6 +143,44 @@ sessions](#browser-sessions-that-survive-the-handoff)) — the apt layer measure
 or `-desktop`, already carries PM's pinned full Chromium, which can open a
 window. Nothing starts at boot; an image built this way costs no memory until a
 screen is started.
+
+## macOS: the real console
+
+On a Mac gateway the Screen pane shows **the Mac's real display**, through its
+own Screen Sharing server. Nothing is launched or installed: there is no
+Xvnc/Xfce, no **Start** and no **Install on host**. The pane reads *running*
+when Screen Sharing answers on `127.0.0.1:5900` and the password below is set.
+
+1. Turn on Screen Sharing in System Settings > General > Sharing, and in
+   Computer Settings enable **VNC viewers may control screen with password**
+   (Apple's own security types are not spoken; type 2 is).
+2. Store that password in the environment variable
+   `HERMES_HOST_VNC_PASSWORD` (for example in `~/.hermes/.env`). To use another
+   name, set `computer_use.host_display.vnc_password_env`. The value is never put
+   in `config.yaml`. Unset or empty reads as *not configured* in the pane.
+
+How it behaves:
+
+- **Loopback only.** The gateway dials `127.0.0.1:5900` and nothing else; a
+  `bot_desktop.remote_endpoint` naming anything but this Mac is an error in this
+  mode (a loopback value is accepted but the port is always 5900), and any
+  non-loopback peer is refused. Desktop reaches it through its normal gateway
+  connection, so 5900 does not need to be exposed.
+- **The password stays on the gateway.** It answers Apple's VNC challenge
+  server-side; the viewer is offered "no authentication", so neither the password
+  nor the challenge response reaches Desktop or the logs.
+- **One host-global lease.** There is one physical console, so the control lease
+  is shared by every profile. While a person holds it, `computer_use` returns
+  `human_has_control`, and keystrokes or clicks from a viewer that does not hold
+  the lease are dropped.
+- **The lease only fences Hermes.** A normal Screen Sharing session (Finder or the
+  Screens app) bypasses it; the pane says so.
+- **Locked or asleep console.** The pane shows the lock screen as it is, with a
+  *Console is locked* badge. The lock state is read best-effort from the
+  console session (`ioreg`); when it cannot be read no badge is shown. Hermes
+  does not keep the Mac awake.
+
+Set `HERMES_BOT_DESKTOP_HOST_DISPLAY=0` to switch the mode off for a process.
 
 ## Using it
 

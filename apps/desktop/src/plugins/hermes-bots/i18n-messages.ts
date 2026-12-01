@@ -366,6 +366,13 @@ export type BotsMessages = {
     stoppedTitle: string
     stoppedBody: string
     placementSandbox: (backend: string) => string
+    hostNotConfiguredTitle: string
+    hostNotConfiguredBody: (passwordEnv: string) => string
+    hostUnreachableTitle: string
+    hostUnreachableBody: string
+    hostRealConsole: string
+    hostBypassNote: string
+    hostLockedNote: string
     imageSwitchTitle: string
     imageSwitchBody: (current: string, target: string) => string
     imageSwitchApprove: string

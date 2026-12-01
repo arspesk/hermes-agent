@@ -34,6 +34,7 @@ import { ScreenNotInstalled } from './screen-install'
 import {
   $screenState,
   beginScreenStatusRequest,
+  hostDisplayView,
   screenStateFor,
   setScreenLease,
   setScreenStatus,
@@ -446,6 +447,22 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
     return <ScreenNotInstalled bot={bot} onInstalled={next => setScreenStatus(bot, next)} status={status} />
   }
 
+  // macOS: the real console of this Mac. Nothing to install or start, so no Start/Install is offered.
+  const hostView = hostDisplayView(status)
+
+  if (hostView && hostView.kind !== 'live') {
+    const notConfigured = hostView.kind === 'not-configured'
+
+    return (
+      <EmptyState
+        description={
+          notConfigured ? t.screen.hostNotConfiguredBody(hostView.passwordEnv) : t.screen.hostUnreachableBody
+        }
+        title={notConfigured ? t.screen.hostNotConfiguredTitle : t.screen.hostUnreachableTitle}
+      />
+    )
+  }
+
   if (status && !status.running && status.image_switch) {
     const sw = status.image_switch
 
@@ -506,6 +523,16 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
             {t.screen.placementSandbox(status.placement.slice('terminal:'.length))}
           </span>
         ) : null}
+        {hostView ? (
+          <span className="rounded bg-(--ui-bg-tertiary) px-1.5 py-0.5 text-muted-foreground">
+            {t.screen.hostRealConsole}
+          </span>
+        ) : null}
+        {hostView?.kind === 'live' && hostView.locked ? (
+          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-600 dark:text-amber-400">
+            <Codicon name="lock" /> {t.screen.hostLockedNote}
+          </span>
+        ) : null}
         <span className="grow" />
         {lease?.holder === 'human' && lease.reason ? (
           // Why control was taken stays readable while the human acts.
@@ -558,6 +585,10 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
           </Button>
         </Tip>
       </div>
+      {hostView ? (
+        // The pane is the real console: say so, and that a normal Screen Sharing session sits outside the lease.
+        <div className="border-b px-3 py-1 text-[11px] text-muted-foreground">{t.screen.hostBypassNote}</div>
+      ) : null}
       <div
         className={
           iHold ? 'relative min-h-0 grow bg-black ring-2 ring-inset ring-red-500/70' : 'relative min-h-0 grow bg-black'

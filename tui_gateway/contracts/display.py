@@ -42,6 +42,16 @@ class DisplayImageSwitch(Result):
     containers: int
 
 
+class DisplayHostDisplay(Result):
+    """macOS only: this Mac's real console shown over its own Screen Sharing. Never carries the password."""
+
+    configured: bool  # the VNC password is stored (under ``password_env``)
+    reachable: bool  # Screen Sharing accepts connections on loopback
+    locked: bool | None = None  # best effort: the lock screen / login window is showing; null = could not tell
+    password_env: str  # NAME of the env var that holds the password
+    error: str | None = None
+
+
 class DisplayStatus(Result):
     """``tools/bot_desktop/runtime.py::DesktopStatus`` plus the lease and the profile it speaks for."""
 
@@ -63,6 +73,7 @@ class DisplayStatus(Result):
     memory_limit_mb: int | None = None
     placement: str = "gateway"  # "gateway" | "terminal:<backend>" — where Xvnc runs (bot_desktop.placement)
     image_switch: DisplayImageSwitch | None = None  # a default-image switch the pane may approve (docker placement)
+    host_display: DisplayHostDisplay | None = None  # macOS: placement "host-display"; the pane hides Start/Install
     lease: DisplayLease
     profile_key: str
 

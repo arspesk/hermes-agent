@@ -160,9 +160,13 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
     except (ValueError, RuntimeError):
         await ws.close(code=_CLOSE_DESKTOP_GONE, reason="invalid remote screen configuration")
         return
+    if endpoint is not None and runtime.host_display_mode() and not password:
+        await ws.close(code=_CLOSE_DESKTOP_GONE, reason="host display not configured: store the VNC password")
+        return
     relay = None
     try:
         if endpoint is not None:
+            (Path(profile_home) / "bot-desktop").mkdir(parents=True, exist_ok=True, mode=0o700)  # activity stamp
             reader, writer = await asyncio.wait_for(asyncio.open_connection(*endpoint), 10.0)
         else:
             reader, writer, relay = await _open_rfb(Path(profile_home))
@@ -194,7 +198,7 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         return allowed["input"]
 
     def _on_lease(key: str, lease) -> None:
-        if key != profile_key:
+        if key != profile_key and key != _lease.HOST_KEY:
             return
         loop.call_soon_threadsafe(_refresh_allowed, lease)
         if _should_evict(held, lease, viewer_id):

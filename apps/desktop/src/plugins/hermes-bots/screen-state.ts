@@ -112,3 +112,28 @@ export function setScreenViewer(bot: RosterRow, viewer: ScreenViewer | null): vo
 
   $screenState.set({ ...current, [key]: { status: prev?.status ?? null, lease: prev?.lease ?? null, viewer } })
 }
+
+/** macOS: the pane shows the Mac's real console over its own Screen Sharing. There is nothing to install or
+ *  start, so the pane renders these three states instead of the Start/Install flow. `null` = not host display. */
+export type HostDisplayView =
+  | { kind: 'not-configured'; passwordEnv: string }
+  | { kind: 'unreachable'; error: string | null }
+  | { kind: 'live'; locked: boolean | null }
+
+export function hostDisplayView(status: DisplayStatus | null | undefined): HostDisplayView | null {
+  const host = status?.host_display
+
+  if (!host) {
+    return null
+  }
+
+  if (!host.configured) {
+    return { kind: 'not-configured', passwordEnv: host.password_env }
+  }
+
+  if (!host.reachable || !status?.running) {
+    return { kind: 'unreachable', error: host.error ?? null }
+  }
+
+  return { kind: 'live', locked: host.locked ?? null }
+}

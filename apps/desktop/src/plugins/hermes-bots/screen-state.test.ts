@@ -11,7 +11,14 @@ import type { RosterRow } from './types'
 
 vi.mock('./data', () => ({ botSelectionKey: (bot: RosterRow) => bot.name }))
 
-import { $screenState, beginScreenStatusRequest, screenStateFor, setScreenLease, setScreenStatus } from './screen-state'
+import {
+  $screenState,
+  beginScreenStatusRequest,
+  hostDisplayView,
+  screenStateFor,
+  setScreenLease,
+  setScreenStatus
+} from './screen-state'
 
 const bot: RosterRow = { name: 'ops' }
 
@@ -81,5 +88,36 @@ describe('status request ordering', () => {
     setScreenStatus(bot, statusWith(agent))
     setScreenStatus(bot, { ...statusWith(agent), running: false }, inFlight)
     expect(screenStateFor($screenState.get(), bot)?.status?.running).toBe(true)
+  })
+})
+
+describe('hostDisplayView (macOS: the pane shows the Mac\u2019s real console)', () => {
+  const host = (over: Partial<NonNullable<DisplayStatus['host_display']>>, running = true): DisplayStatus => ({
+    ...statusWith(agent),
+    running,
+    placement: 'host-display',
+    host_display: { configured: true, reachable: true, locked: false, password_env: 'HERMES_HOST_VNC_PASSWORD', ...over }
+  })
+
+  it('is null for a Linux status, so the Start/Install flow is untouched', () => {
+    expect(hostDisplayView(statusWith(agent))).toBeNull()
+    expect(hostDisplayView(null)).toBeNull()
+  })
+
+  it('a missing password is "not configured" and names the env var to set', () => {
+    expect(hostDisplayView(host({ configured: false }, false))).toEqual({
+      kind: 'not-configured',
+      passwordEnv: 'HERMES_HOST_VNC_PASSWORD'
+    })
+  })
+
+  it('Screen Sharing off is "unreachable", never a Start button state', () => {
+    expect(hostDisplayView(host({ reachable: false }, false))).toEqual({ kind: 'unreachable', error: null })
+  })
+
+  it('a live console carries the best-effort lock state, null when it could not be read', () => {
+    expect(hostDisplayView(host({ locked: true }))).toEqual({ kind: 'live', locked: true })
+    expect(hostDisplayView(host({ locked: false }))).toEqual({ kind: 'live', locked: false })
+    expect(hostDisplayView(host({ locked: null }))).toEqual({ kind: 'live', locked: null })
   })
 })

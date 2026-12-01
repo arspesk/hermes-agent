@@ -53,6 +53,8 @@ def thumbnail_data_url(max_size: tuple[int, int] = THUMB_MAX, quality: int = 72)
     """``data:image/jpeg;base64,...`` of the running screen, or ``None`` when no screen is up."""
     endpoint = runtime.remote_endpoint()
     if endpoint is not None:
+        if runtime.host_display_mode() and not runtime.remote_password():
+            return None  # host display without its credential: nothing to grab, and the pane says so
         import asyncio
         from tools.bot_desktop.rfb_thumbnail import grab
         try:

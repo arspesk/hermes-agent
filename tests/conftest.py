@@ -598,6 +598,18 @@ def _neutralize_webbrowser(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _bot_desktop_keeps_linux_semantics(request, monkeypatch):
+    """Bot Desktop's macOS host-display mode follows ``sys.platform``; the Linux Bot Screen tests must read
+    the same on a Mac dev machine as on Linux CI. Only the host-display tests turn the mode on (they patch
+    ``sys.platform`` themselves)."""
+    if "host_display" in request.node.nodeid:
+        return
+    from tools.bot_desktop import host_display
+    # An env switch, not a patch: tests that spawn a child process must see it there too.
+    monkeypatch.setenv(host_display.DISABLE_ENV, "0")
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_macos_keychain_creds(request, monkeypatch):
     """Default Anthropic credential resolution away from the real macOS Keychain."""
     if request.node.get_closest_marker(_ALLOW_MACOS_KEYCHAIN_MARK):

@@ -1408,6 +1408,7 @@ export interface DisplayStatus {
   memory_limit_mb?: number | null
   placement?: string
   image_switch?: DisplayImageSwitch | null
+  host_display?: DisplayHostDisplay | null
   lease: DisplayLease
   profile_key: string
 }
@@ -1416,6 +1417,14 @@ export interface DisplayImageSwitch {
   current_image: string
   target_image: string
   containers: number
+}
+/** macOS only: this Mac's real console shown over its own Screen Sharing. Never carries the password. */
+export interface DisplayHostDisplay {
+  configured: boolean
+  reachable: boolean
+  locked?: boolean | null
+  password_env: string
+  error?: string | null
 }
 /** ``tools/bot_desktop/lease.py::Lease`` as clients may see it: the holder's viewer id is a capability and never leaves the gateway; ``viewer_hash`` lets the holder recognise itself. */
 export interface DisplayLease {
@@ -1455,6 +1464,7 @@ export interface DisplayStopResult {
   memory_limit_mb?: number | null
   placement?: string
   image_switch?: DisplayImageSwitch | null
+  host_display?: DisplayHostDisplay | null
   lease: DisplayLease
   profile_key: string
   stopped: boolean
@@ -1482,6 +1492,7 @@ export interface DisplayObserveResult {
   memory_limit_mb?: number | null
   placement?: string
   image_switch?: DisplayImageSwitch | null
+  host_display?: DisplayHostDisplay | null
   lease: DisplayLease
   profile_key: string
   ticket: string
@@ -1501,6 +1512,8 @@ export interface DisplaySwitchSandboxImageResult {
   pid?: number | null
   display?: string | null
   socket?: string | null
+  remote?: string | null
+  verified?: boolean
   geometry: string
   install_command?: string | null
   browser?: string | null
@@ -1509,6 +1522,7 @@ export interface DisplaySwitchSandboxImageResult {
   memory_limit_mb?: number | null
   placement?: string
   image_switch?: DisplayImageSwitch | null
+  host_display?: DisplayHostDisplay | null
   lease: DisplayLease
   profile_key: string
   docker_image: string
@@ -5891,6 +5905,7 @@ export interface DisplayStatusPayload {
   memory_limit_mb?: number | null
   placement?: string
   image_switch?: DisplayImageSwitch | null
+  host_display?: DisplayHostDisplay | null
   lease: DisplayLease
   profile_key: string
 }

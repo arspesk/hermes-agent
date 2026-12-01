@@ -6,12 +6,14 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 import struct
+import sys
 
 import pytest
 
 from hermes_cli.web_routers import display
 from tools.bot_desktop import lease, runtime
 from tools.bot_desktop.rfb_auth import vnc_response
+from tests.bot_desktop_lease import reset_lease
 
 _VERSION = b"RFB 003.008\n"
 _KEY = b"\x04\x01\0\0\0\0\0a"
@@ -23,16 +25,19 @@ _RESPONSE = bytes.fromhex("b866924125c8eebb9debc1db61c538e2")
 
 
 def _config(home, **values):
-    from hermes_cli.config import atomic_config_write
+    from hermes_cli.config import atomic_config_replace
     home.mkdir(parents=True, exist_ok=True)
-    atomic_config_write(home / "config.yaml", {"bot_desktop": values})
+    atomic_config_replace(home / "config.yaml", {"bot_desktop": values})
 
 
 @pytest.fixture(autouse=True)
-def _isolation():
-    lease._reset_for_tests()
+def _isolation(monkeypatch):
+    # A configured remote Screen is the Linux gateway's feature; on macOS the host-display mode owns the
+    # endpoint (tests/tools/test_bot_desktop_host_display.py).
+    monkeypatch.setattr(sys, "platform", "linux")
+    reset_lease()
     yield
-    lease._reset_for_tests()
+    reset_lease()
 
 
 class _Ws:
@@ -374,7 +379,7 @@ def test_dial_selection_and_unreachable_codes(tmp_path, monkeypatch, remote):
     ws = _Ws()
     asyncio.run(display._bridge(ws, {"hermes_home": str(tmp_path)}))
     assert calls == ["tcp" if remote else "unix"]
-    assert ws.closes == [(4001, "remote screen unreachable" if remote else "Bot Desktop socket unreachable")]
+    assert ws.closes == [(4001, "remote screen unreachable" if remote else "Bot Desktop is not running")]
     assert "dial-test-secret" not in repr(ws.closes)
 
 
@@ -589,6 +594,7 @@ def test_remote_screen_refuses_local_driver_after_lease_but_does_not_fence_mcp(t
         reached.append(name)
         return None, "inert transport boundary"
     monkeypatch.setattr(mcp_tool_handlers, "_acquire_call_server", acquire)
+    monkeypatch.setattr(mcp_tool_handlers, "_trust_gate_check", lambda *a, **k: None)  # approval is not under test
     # Neither an independently configured desktop server nor an unrelated server has a lease mapping.
     for name in ("independent-desktop", "unrelated-search"):
         handler = mcp_tool_handlers._make_tool_handler(name, "test", 1)

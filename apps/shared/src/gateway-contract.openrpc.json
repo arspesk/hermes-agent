@@ -17302,6 +17302,55 @@
         "title": "DispatchType",
         "type": "string"
       },
+      "DisplayHostDisplay": {
+        "additionalProperties": false,
+        "description": "macOS only: this Mac's real console shown over its own Screen Sharing. Never carries the password.",
+        "properties": {
+          "configured": {
+            "title": "Configured",
+            "type": "boolean"
+          },
+          "reachable": {
+            "title": "Reachable",
+            "type": "boolean"
+          },
+          "locked": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Locked"
+          },
+          "password_env": {
+            "title": "Password Env",
+            "type": "string"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          }
+        },
+        "required": [
+          "configured",
+          "reachable",
+          "password_env"
+        ],
+        "title": "DisplayHostDisplay",
+        "type": "object"
+      },
       "DisplayImageSwitch": {
         "additionalProperties": false,
         "description": "A persisted Docker sandbox kept on the previous default image; the user decides the switch.",
@@ -17767,6 +17816,17 @@
             ],
             "default": null
           },
+          "host_display": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DisplayHostDisplay"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "lease": {
             "$ref": "#/components/schemas/DisplayLease"
           },
@@ -17963,6 +18023,17 @@
             ],
             "default": null
           },
+          "host_display": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DisplayHostDisplay"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "lease": {
             "$ref": "#/components/schemas/DisplayLease"
           },
@@ -18136,6 +18207,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/DisplayImageSwitch"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "host_display": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DisplayHostDisplay"
               },
               {
                 "type": "null"
@@ -18354,6 +18436,17 @@
             ],
             "default": null
           },
+          "host_display": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DisplayHostDisplay"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "lease": {
             "$ref": "#/components/schemas/DisplayLease"
           },
@@ -18466,6 +18559,23 @@
             "default": null,
             "title": "Socket"
           },
+          "remote": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Remote"
+          },
+          "verified": {
+            "default": false,
+            "title": "Verified",
+            "type": "boolean"
+          },
           "geometry": {
             "title": "Geometry",
             "type": "string"
@@ -18539,6 +18649,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/DisplayImageSwitch"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "host_display": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DisplayHostDisplay"
               },
               {
                 "type": "null"
@@ -30694,7 +30815,6 @@
         "type": "object"
       },
       "ProfileCreateReceipt": {
-        "additionalProperties": false,
         "description": "What ``hermes profile create`` prints about a new profile, read on the machine (and in the\nprofile scope) that made it: built after a local create, or sent by the gateway that made it\n(``profiles.create`` with ``report``). The contract uses this type itself; a stdlib dataclass, so a\nlocal create never loads pydantic. A client treats a receipt missing a field, or with a wrong type,\nas an unknown outcome.",
         "properties": {
           "path": {

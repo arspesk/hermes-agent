@@ -85,8 +85,18 @@ def is_supported_host() -> bool:
     return sys.platform.startswith("linux")
 
 
+def host_display_mode() -> bool:
+    """macOS: the Screen pane shows this Mac's real console (see :mod:`tools.bot_desktop.host_display`)."""
+    from tools.bot_desktop import host_display
+    return host_display.active()
+
+
 def remote_endpoint() -> Optional[tuple[str, int]]:
-    """Resolve this profile's Screen endpoint without including credentials in diagnostics."""
+    """Resolve this profile's Screen endpoint without including credentials in diagnostics. In host-display
+    mode that is always the loopback Screen Sharing server of this Mac."""
+    if host_display_mode():
+        from tools.bot_desktop import host_display
+        return host_display.endpoint()
     import ipaddress
     from hermes_cli.config import load_config_readonly
     cfg = load_config_readonly().get("bot_desktop") or {}
@@ -119,6 +129,9 @@ def remote_endpoint() -> Optional[tuple[str, int]]:
 
 
 def remote_password() -> str:
+    if host_display_mode():
+        from tools.bot_desktop import host_display
+        return host_display.password()
     from agent.secret_scope import get_secret
     from hermes_cli.config import load_config_readonly
     secret = get_secret("HERMES_BOT_DESKTOP_REMOTE_PASSWORD")
@@ -132,6 +145,10 @@ _warned_remote: set[tuple[str, str]] = set()
 
 def validate_remote_peer(address: str) -> None:
     """Classify the actual dialed peer, including RFC 6598 tailnet addresses."""
+    if host_display_mode():
+        from tools.bot_desktop import host_display
+        host_display.validate_peer(address)
+        return
     import ipaddress
     from hermes_cli.config import load_config_readonly
     from hermes_constants import hermes_home_key
@@ -152,12 +169,18 @@ def validate_remote_peer(address: str) -> None:
 
 def _remote_configured() -> bool:
     """A remote endpoint is set, valid or not: the local screen must neither auto-start nor idle-stop,
-    and a typo must not raise out of the idle ticker."""
+    and a typo must not raise out of the idle ticker. The host display is this machine's own console, not a
+    foreign remote screen: computer_use drives it."""
+    if host_display_mode():
+        return False
     from hermes_cli.config import load_config_readonly
     return bool((load_config_readonly().get("bot_desktop") or {}).get("remote_endpoint"))
 
 
 def refuse_remote_management() -> None:
+    if host_display_mode():
+        raise RuntimeError("this is the Mac's real console: Hermes does not start, stop or install it; "
+                           "it is Screen Sharing in System Settings")
     if remote_endpoint() is not None:
         raise RuntimeError("a remote screen is attached; manage start, stop and installation on its host")
 
@@ -231,6 +254,8 @@ class DesktopStatus:
     image_switch: Optional[dict[str, object]] = None  # pending default-image switch the pane can approve
     remote: Optional[str] = None
     verified: bool = False  # local runtime liveness only; remote availability is checked at connect time
+    # macOS only: {configured, reachable, locked, password_env, error}. Never carries the password.
+    host_display: Optional[dict[str, object]] = None
 
     def as_dict(self) -> dict[str, object]:
         return dict(self.__dict__)
@@ -718,6 +743,8 @@ def geometry() -> str:
 def status(profile: Optional[str] = None) -> DesktopStatus:
     from tools.bot_desktop import browser as _bd_browser
     from tools.bot_desktop import resources
+    if host_display_mode():
+        return _host_display_status(profile)
     endpoint = remote_endpoint()
     if endpoint is not None:
         host, port = endpoint
@@ -754,6 +781,27 @@ def status(profile: Optional[str] = None) -> DesktopStatus:
         memory_available_mb=mem.available_mb,
         memory_limit_mb=mem.limit_mb,
     )
+
+
+def _host_display_status(profile: Optional[str]) -> DesktopStatus:
+    """macOS: nothing to install or start. ``running`` means the console can be attached right now: Screen
+    Sharing answers on loopback AND the VNC password is stored; ``host_display`` says which part is missing."""
+    from tools.bot_desktop import host_display
+    error: Optional[str] = None
+    try:
+        host, port = host_display.endpoint()
+    except ValueError as exc:
+        host, port, error = None, None, str(exc)
+    is_configured = host_display.configured()
+    is_reachable = host is not None and host_display.reachable()
+    locked = host_display.console_locked() if is_reachable else None
+    return DesktopStatus(
+        profile=profile or _profile_name(), supported=True, installed=True, missing=[],
+        running=is_configured and is_reachable, verified=is_reachable, pid=None, display=None, socket=None,
+        geometry=geometry(), install_command=None, browser=None, placement=host_display.PLACEMENT,
+        remote=f"{host}:{port}" if host is not None else None,
+        host_display={"configured": is_configured, "reachable": is_reachable, "locked": locked,
+                      "password_env": host_display.password_env_name(), "error": error})
 
 
 def _sandbox_status(profile: Optional[str], where) -> DesktopStatus:

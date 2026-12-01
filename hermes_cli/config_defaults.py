@@ -2517,6 +2517,10 @@ DEFAULT_CONFIG = {
         # cua-driver's upstream PostHog telemetry defaults ON; Hermes sets
         # CUA_DRIVER_RS_TELEMETRY_ENABLED=0 in every child env unless this is true.
         "cua_telemetry": False,
+        # macOS only: the Screen pane shows this Mac's real console over its own Screen Sharing (loopback
+        # 127.0.0.1:5900). Names the env var holding the VNC-only password set in System Settings > Sharing >
+        # Screen Sharing > Computer Settings; put the value in ~/.hermes/.env, never here.
+        "host_display": {"vnc_password_env": "HERMES_HOST_VNC_PASSWORD"},
         # Windows only: opt IN to the per-boot cua-driver-serve logon task. False (default)
         # keeps the driver on-demand — Computer Use starts it per session, exactly as on
         # macOS/Linux, and install/enable flows register no scheduled task (#97389). True
@@ -2728,6 +2732,8 @@ from hermes_cli.config_defaults_env import OptionalEnvVars, _base_url, _env, _ms
 # checklists; category: provider|tool|skill|messaging|setting, advanced=True hides from checklists,
 # tools=[...] lists the model tools the key unlocks. Provider entries: config_provider_env (on first read).
 OPTIONAL_ENV_VARS = OptionalEnvVars({
+    "HERMES_HOST_VNC_PASSWORD": _setting(
+        "macOS host display VNC password", "Screen Sharing VNC password", None, password=True),
     "HERMES_BOT_DESKTOP_REMOTE_PASSWORD": _setting(
         "Bot Desktop remote RFB password", "Remote RFB password", None, password=True),
     # ── Provider (handled in provider selection, not shown in checklists) ──

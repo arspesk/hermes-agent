@@ -72,9 +72,27 @@ _lock = threading.Condition()
 _listeners: list[Callable[[str, Lease], None]] = []
 
 
+HOST_KEY = "host-display"
+
+
+def _host_global() -> bool:
+    """macOS host-display mode: ONE physical console shared by every profile, so one lease for all of them."""
+    from tools.bot_desktop import host_display
+    return host_display.active()
+
+
+def lease_file(profile_key: Optional[str] = None) -> Path:
+    """The file holding the lease that governs ``profile_key``'s screen (the same file for every profile on a
+    host-global console)."""
+    return _path(profile_key)
+
+
 def _path(profile_key: Optional[str]) -> Path:
     """``profile_key`` is the HERMES_HOME path of the profile whose lease is meant (the RFB bridge
     serves several profiles from one process); ``None`` means the current profile."""
+    if _host_global():
+        from tools.bot_desktop import host_display
+        return host_display.lease_path()
     home = Path(profile_key) if profile_key else get_hermes_home()
     return home / "bot-desktop" / "lease.json"
 
@@ -184,6 +202,8 @@ def _transition(profile_key: Optional[str], mutate: Callable[[Lease], bool]) -> 
     with _lock:
         _lock.notify_all()
     _notify(key, lease)
+    if _host_global():
+        _notify(HOST_KEY, lease)  # every profile's viewer shares this console, whichever profile moved it
     return lease
 
 
