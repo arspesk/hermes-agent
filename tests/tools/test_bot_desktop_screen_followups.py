@@ -599,3 +599,79 @@ def test_an_unplaceable_desktop_size_falls_back_to_the_whole_framebuffer(monkeyp
     # A pointer inside the new canvas goes upstream untranslated.
     assert pipeline.client_message(struct.pack(">BBHH", 5, 0, 1000, 800)) == \
         struct.pack(">BBHH", 5, 0, 1000, 800)
+
+
+# ---- security L9: a pause/resume or display toggle must not buy a full refresh each --------------
+#
+# The round-8 security delta found that every pause->resume edge forgot the in-flight request and
+# wrote a full-display FramebufferUpdateRequest from the TEXT path (display.py), skipping the paint
+# tick: each edge cost a full Raw frame (~14.7 MB over loopback at 2560x1440), an off-loop
+# conversion and an INFO line, and left an extra request in flight. The same was reachable with
+# {"op":"display","id":<current>}, because select_display re-laid out the display it already had.
+
+
+def test_pause_resume_toggling_does_not_write_a_request_per_edge():
+    """L9: each resume wrote a full-display request from the control path, one per toggle."""
+    pipeline = ready_pipeline(2)
+    pipeline.feed_server(raw_update(CLOCK_RECT, (10, 20, 30)))
+    batch = pipeline.take_paints()
+    pipeline.apply_paints(batch, rt.render_paints(batch.paints, pipeline.pixel_format))
+    pipeline.take_upstream()      # the incremental request that paint queued
+    pipeline.take_viewer()
+
+    written = bytearray()
+    for _ in range(10):
+        pipeline.set_paused(True)
+        written += pipeline.take_upstream()   # the text path used to write whatever was queued
+        pipeline.set_paused(False)
+        written += pipeline.take_upstream()
+    assert bytes(written) == b"", "a pause/resume edge wrote upstream from the control path"
+
+    # The paint tick asks — once, and for a whole frame (the screen moved while paused).
+    pipeline.request_next()
+    request = pipeline.take_upstream()
+    assert request[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST])
+    assert len(request) == 10
+    assert request[1] == 0, "a resume asks for a whole frame"
+    assert pipeline.requests_in_flight == 1
+
+    # A second ask in the same tick cannot stack another request.
+    pipeline.request_next()
+    assert pipeline.take_upstream() == b""
+    assert pipeline.requests_in_flight == 1
+
+
+def test_selecting_the_display_already_streamed_is_a_no_op():
+    """L9: {"op": "display", "id": <current>} was a full-refresh button any viewer could hold."""
+    pipeline = ready_pipeline(2)
+    pipeline.take_viewer()
+    before = pipeline.viewer_size
+
+    for _ in range(20):
+        assert pipeline.select_display(2) is True
+
+    assert pipeline.take_viewer() == [], "no canvas change, so no DesktopSize"
+    assert pipeline.take_upstream() == b"", "no request for the display already streamed"
+    assert pipeline.viewer_size == before
+    assert pipeline.requests_in_flight == 1, "only the initial request is on the wire"
+
+
+def test_display_switches_are_rate_limited_per_viewer(monkeypatch):
+    """L9: a switch re-lays out and asks for a full frame; the tick delivers one per interval."""
+    clock = [1000.0]
+    monkeypatch.setattr(rt.time, "monotonic", lambda: clock[0])
+    pipeline = ready_pipeline(2)
+    pipeline.take_viewer()
+    pipeline.take_upstream()
+
+    assert pipeline.select_display(3) is True
+    pipeline.take_viewer()
+    pipeline.take_upstream()
+
+    clock[0] += 0.01
+    assert pipeline.select_display(2) is False, "inside one paint interval: the switch is refused"
+    assert pipeline.take_viewer() == []
+    assert pipeline.take_upstream() == b""
+
+    clock[0] += 0.10                      # past 1/15 s
+    assert pipeline.select_display(2) is True
