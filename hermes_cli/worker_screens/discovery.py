@@ -216,11 +216,16 @@ def _browser_pid(
         if mains:
             headless = [proc for proc in mains if "--headless" in proc.command]
             return (headless or mains)[0].pid
+    # The port is matched as a WHOLE argv token: a substring test let `--remote-debugging-port=9222`
+    # match 92220, and matched the flag anywhere inside another argument. Both fail OPEN — the
+    # bridge would attach to a browser it merely guessed at — so the token must be exact, and no
+    # match still means "not ours" rather than "try the next".
+    wanted = f"--remote-debugging-port={port}"
     flagged = [
         proc
         for proc in processes.values()
-        if f"--remote-debugging-port={port}" in proc.command
-        and "--type=" not in proc.command
+        if "--type=" not in proc.command
+        and any(arg == wanted for arg in proc.command.split())
     ]
     return flagged[0].pid if flagged else None
 

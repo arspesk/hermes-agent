@@ -960,3 +960,27 @@ def test_discovery_does_not_list_a_target_the_dial_would_refuse(tmp_path):
         card_map={},
     )
     assert got == []
+
+
+def test_the_browser_is_matched_on_its_whole_port_argument():
+    """L4: a substring match on the port attaches to a browser that is merely a lookalike."""
+    from hermes_cli.worker_screens.discovery import Proc, _browser_pid
+
+    exact = Proc(pid=11, ppid=1, command=(
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless "
+        "--remote-debugging-port=9222 --user-data-dir=/tmp/profile"))
+    longer_port = Proc(pid=12, ppid=1, command=(
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless "
+        "--remote-debugging-port=92220 --user-data-dir=/tmp/profile"))
+    suffix = Proc(pid=13, ppid=1, command=(
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless "
+        "--remote-debugging-port=9222x --user-data-dir=/tmp/profile"))
+    helper = Proc(pid=14, ppid=11, command=(
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --type=renderer "
+        "--remote-debugging-port=9222"))
+
+    assert _browser_pid({11: exact}, None, 9222) == 11
+    assert _browser_pid({12: longer_port}, None, 9222) is None, "92220 is not 9222"
+    assert _browser_pid({13: suffix}, None, 9222) is None, "the argument must be exactly the flag"
+    assert _browser_pid({14: helper}, None, 9222) is None, "a renderer helper is never the browser"
+    assert _browser_pid({}, None, 9222) is None, "no match fails closed"
