@@ -570,3 +570,32 @@ def test_the_retrys_own_answer_returns_to_one_request_in_flight(monkeypatch):
     requests = pipeline.take_upstream()
     assert requests[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST])
     assert len(requests) == 10, "exactly one new request: no surplus piled up"
+# ---- security L8: an unplaceable DesktopSize must not keep the stale crop ------------------------
+
+
+def test_an_unplaceable_desktop_size_falls_back_to_the_whole_framebuffer(monkeypatch):
+    """L8: the old crop (0,1440,1280,720) outlived a 1440x900 framebuffer and moved the pointer to
+    (1000, 2940), outside the new canvas. The fallback is the whole new framebuffer, identity."""
+    pipeline = ready_pipeline(2)
+    pipeline.take_viewer()
+    pipeline.take_upstream()
+    # Patch AFTER the pipeline is up: the initial ServerInit layout must still succeed.
+    monkeypatch.setattr(layout, "layout", lambda displays, width, height: None)
+
+    resize = (struct.pack(">BBH", 0, 0, 1)
+              + struct.pack(">HHHHi", 0, 0, 1440, 900, rt.PSEUDO_DESKTOP_SIZE))
+    pipeline.feed_server(resize)
+
+    assert (pipeline.fb_width, pipeline.fb_height) == (1440, 900)
+    assert pipeline.viewer_size == (1440, 900), "the crop follows the framebuffer it cannot place"
+    assert pipeline.display.rect == rt.Rect(0, 0, 1440, 900)
+
+    announced = pipeline.take_viewer()
+    assert announced, "the viewer is told the canvas changed"
+    assert struct.unpack(">HH", announced[0][8:12]) == (1440, 900)
+
+    # A pointer inside the STALE crop but outside the new canvas is dropped, never translated.
+    assert pipeline.client_message(struct.pack(">BBHH", 5, 0, 1000, 1500)) == b""
+    # A pointer inside the new canvas goes upstream untranslated.
+    assert pipeline.client_message(struct.pack(">BBHH", 5, 0, 1000, 800)) == \
+        struct.pack(">BBHH", 5, 0, 1000, 800)
