@@ -143,6 +143,12 @@ beforeEach(() => {
           this.onClose.push(listener)
         }
       }
+      removeEventListener() {
+        // The pane removes its `open`/`visibilitychange` listeners on detach; nothing to do here.
+      }
+      send() {
+        // The pane tells the bridge whether it is visible; the stub records nothing about it.
+      }
       // The bridge closing us: the raw close frame reaches our listener, then noVNC
       // reports a statusless `disconnect` — the code is only on the socket event.
       serverClose(code: number) {

@@ -30,6 +30,8 @@ import {
   retainBotScreen,
   viewerHash
 } from './screen-connection'
+import { applyControlFrame, badgeKind, routeControlFrames, routeVisibility } from './screen-control'
+import { ImageSwitchCard } from './screen-image-switch'
 import { ScreenNotInstalled } from './screen-install'
 import {
   $screenState,
@@ -41,7 +43,6 @@ import {
   setScreenUnavailable,
   setScreenViewer
 } from './screen-state'
-import { badgeKind, routeControlFrames } from './screen-control'
 import type { RosterRow } from './types'
 
 type RfbLike = {
@@ -149,6 +150,8 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
   // Removes the current attach's `paste` listener; torn down on every detach so a stale
   // one never outlives its RFB client.
   const pasteCleanup = useRef<(() => void) | null>(null)
+  // Removes the current attach's `visibilitychange` listener (see the load budget below).
+  const visibilityCleanup = useRef<(() => void) | null>(null)
   const [conn, setConn] = useState<ConnState>('idle')
   const [error, setError] = useState<null | string>(null)
   const [busy, setBusy] = useState(false)
@@ -233,6 +236,8 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
     retention.current = null
     pasteCleanup.current?.()
     pasteCleanup.current = null
+    visibilityCleanup.current?.()
+    visibilityCleanup.current = null
   }, [])
 
   const attach = useCallback(
@@ -332,41 +337,14 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
         // zero bytes, so the pane claims them first (it binds its own handler in the constructor).
         routeControlFrames(ws, payload => {
           if (generation !== attachGeneration.current) {
-            return
+            return  // a frame from an attach the pane has already replaced
           }
 
-          if (payload.op === 'input_capability') {
-            const next = {
-              input: payload.input !== false,
-              reason: typeof payload.reason === 'string' ? payload.reason : null
-            }
-
-            setInput(next)
-
-            return
-          }
-
-          if (payload.op === 'host_state') {
-            // Host-global, so a positive answer is the only thing it can do here: it latches the
-            // hint for THIS attach. A later false or unknown answer proves nothing about this
-            // connection and must not retract what the reader has already been shown.
-            if (payload.virtual_login === true) {
-              setSawVirtualLogin(true)
-            }
-
-            return
-          }
-
-          if (payload.op === 'host_session') {
-            // This attach's own bridge saw the host's login window become the console while this
-            // was the ONLY viewer attached: no virtual login session exists anywhere, so the hint
-            // is answered. Keep the RFB connection — a redial would land in a fresh login window.
-            if (payload.console === true) {
-              setConsoleTookOver(true)
-            }
-
-            return
-          }
+          applyControlFrame(payload, {
+            input: setInput,
+            virtualLogin: () => setSawVirtualLogin(true),
+            consoleTookOver: () => setConsoleTookOver(true)
+          })
         })
         client.addEventListener('connect', () => {
           if (generation === attachGeneration.current) {
@@ -412,6 +390,8 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
           void refresh()
         })
         rfb.current = client
+        // Load budget: a hidden pane tells the bridge to stop the picture; see routeVisibility.
+        visibilityCleanup.current = routeVisibility(ws)
         // Explicit user paste only: a native `paste` event on the canvas (never polling, never
         // logged) forwarded as noVNC ClientCutText. `viewOnly` is read live off `client`, so a
         // paste after control changes hands mid-session is silently dropped, same as the gateway's
@@ -609,27 +589,15 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
   }
 
   if (status && !status.running && status.image_switch) {
-    const sw = status.image_switch
-
+    // Both answers pin an image server-side, so the card disappears after either.
     return (
-      <div className="grid min-h-48 place-items-center p-6 text-center">
-        <div className="flex max-w-md flex-col items-center gap-2">
-          <div className="text-sm font-medium">{t.screen.imageSwitchTitle}</div>
-          <div className="text-xs text-muted-foreground">
-            {t.screen.imageSwitchBody(sw.current_image, sw.target_image)}
-          </div>
-          <div className="flex gap-2">
-            <Button disabled={busy} onClick={() => void decideImageSwitch(true)} size="sm">
-              {busy ? <GlyphSpinner /> : <Codicon name="arrow-swap" />}
-              {t.screen.imageSwitchApprove}
-            </Button>
-            <Button disabled={busy} onClick={() => void decideImageSwitch(false)} size="sm" variant="ghost">
-              {t.screen.imageSwitchKeep}
-            </Button>
-          </div>
-          {error ? <div className="text-xs text-red-500">{error}</div> : null}
-        </div>
-      </div>
+      <ImageSwitchCard
+        busy={busy}
+        error={error}
+        onDecide={approve => void decideImageSwitch(approve)}
+        sw={status.image_switch}
+        t={t}
+      />
     )
   }
 

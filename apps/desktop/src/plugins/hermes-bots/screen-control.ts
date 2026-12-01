@@ -16,6 +16,94 @@ export function badgeKind(iHold: boolean, inputAvailable: boolean, humanOther: b
   return humanOther ? 'other' : 'agent'
 }
 
+/**
+ * The pane's own control frame: stop or resume the picture without dropping the connection.
+ *
+ * The bridge answers it by pausing the pipeline — no upstream FramebufferUpdateRequest, no encode,
+ * no send — while keeping the socket and the lease. Resume asks upstream for a whole frame, because
+ * the screen moved while nobody was watching. Sent on `visibilitychange`, so a pane in a background
+ * tab or a minimised window costs the Mini nothing.
+ */
+export function pauseFrame(paused: boolean): string {
+  return JSON.stringify({ op: 'pause', paused })
+}
+
+/** What the pane does with one bridge control frame. */
+export type ControlEffects = {
+  input: (next: { input: boolean; reason: string | null }) => void
+  /** The bridge saw this console's login window become the console (host-wide). */
+  virtualLogin: () => void
+  /** ...and it proved it was THIS viewer's own connection. */
+  consoleTookOver: () => void
+}
+
+/**
+ * Apply one bridge control frame — the same allowlist the pane has always honoured, out of the
+ * component so every branch is one line and the latch rules stay in one place:
+ *
+ * * `input_capability` is this connection's own answer; it replaces the previous one.
+ * * `host_state.virtual_login` is HOST-GLOBAL, so a positive answer only ever LATCHES the hint: a
+ *   later false or unknown poll proves nothing about this connection and must not retract it.
+ * * `host_session.console` is a claim about this attach (the bridge checked sole membership), so it
+ *   answers the hint instead.
+ */
+export function applyControlFrame(payload: Record<string, unknown>, effects: ControlEffects): void {
+  if (payload.op === 'input_capability') {
+    effects.input({
+      input: payload.input !== false,
+      reason: typeof payload.reason === 'string' ? payload.reason : null
+    })
+
+    return
+  }
+
+  if (payload.op === 'host_state' && payload.virtual_login === true) {
+    effects.virtualLogin()
+
+    return
+  }
+
+  if (payload.op === 'host_session' && payload.console === true) {
+    effects.consoleTookOver()
+  }
+}
+
+/**
+ * Watch the document's visibility for one attach and tell the bridge each time it changes.
+ *
+ * Returns the teardown for that attach. The socket is dialled before the pane can speak on it, so
+ * the first answer is sent on `open`; an already-open socket gets it immediately. A pane that opens
+ * in a background tab is paused from its first frame.
+ */
+export function routeVisibility(
+  socket: {
+    readyState: number
+    send: (data: string) => void
+    addEventListener: (type: string, handler: () => void) => void
+    removeEventListener: (type: string, handler: () => void) => void
+  },
+  doc: {
+    hidden?: boolean
+    addEventListener: (type: string, handler: () => void) => void
+    removeEventListener: (type: string, handler: () => void) => void
+  } = document
+): () => void {
+  const announce = () => {
+    if (socket.readyState === 1 /* WebSocket.OPEN */) {
+      socket.send(pauseFrame(doc.hidden === true))
+    }
+  }
+
+  socket.addEventListener('open', announce)
+  doc.addEventListener('visibilitychange', announce)
+  announce()
+
+  return () => {
+    socket.removeEventListener('open', announce)
+    doc.removeEventListener('visibilitychange', announce)
+  }
+}
+
 /** Parse one out-of-band text frame from the bridge; null when it is not one of ours. */
 export function readControlFrame(text: string): Record<string, unknown> | null {
   let parsed: unknown

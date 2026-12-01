@@ -109,6 +109,8 @@ beforeEach(() => {
     class {
       binaryType = ''
       addEventListener() {}
+      removeEventListener() {}
+      send() {}
       close() {}
     }
   )
