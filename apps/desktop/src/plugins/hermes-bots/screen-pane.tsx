@@ -41,6 +41,7 @@ import {
   setScreenUnavailable,
   setScreenViewer
 } from './screen-state'
+import { badgeKind, routeControlFrames } from './screen-control'
 import type { RosterRow } from './types'
 
 type RfbLike = {
@@ -50,6 +51,7 @@ type RfbLike = {
   focusOnClick: boolean
   background: string
   qualityLevel: number
+  showDotCursor: boolean
   addEventListener: (type: string, handler: (event: { detail?: { clean?: boolean; reason?: string } }) => void) => void
   disconnect: () => void
   focus: () => void
@@ -57,6 +59,12 @@ type RfbLike = {
 }
 
 type ConnState = 'idle' | 'attaching' | 'live' | 'error'
+
+/** What the bridge says about this connection's input, per connection (`input_capability`). */
+type InputCapability = { input: boolean; reason: string | null }
+
+/** What the console itself is doing (`host_state`): locked, and whether this is a virtual login. */
+type HostConsoleState = { locked: boolean | null; virtualLogin: boolean | null }
 
 /** Bridge close code when another viewer took the lease (mirrors tui_gateway display bridge). */
 const CLOSE_CONTROL_TAKEN = 4000
@@ -149,6 +157,17 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
   const [busy, setBusy] = useState(false)
   // Caption after a 4000 eviction; cleared once the watch-mode re-attach paints live frames.
   const [evicted, setEvicted] = useState(false)
+  // The bridge's per-connection answers, both delivered as text frames beside the RFB bytes:
+  // whether THIS connection can forward input at all (and why not), and what the console is doing.
+  const [input, setInput] = useState<InputCapability | null>(null)
+  const [hostConsole, setHostConsole] = useState<HostConsoleState>({ locked: null, virtualLogin: null })
+  // EVERY password-only connection lands in a separate login-window session first; once the user
+  // logs in there, the same connection becomes the real console. Reconnect once at that handover
+  // so the pane is not left holding a stream that stopped painting (the bridge's request watchdog
+  // is the other half of that fix).
+  const [switchTick, setSwitchTick] = useState(0)
+  const handledSwitch = useRef(0)
+  const sawVirtualLogin = useRef(false)
   const attachGeneration = useRef(0)
   const dialedAt = useRef(0)
   const rapidEvictions = useRef(0)
@@ -242,6 +261,8 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
       const generation = attachGeneration.current
       setConn('attaching')
       setError(null)
+      // Whatever the last connection negotiated does not describe this one.
+      setInput(null)
 
       try {
         // Load the client BEFORE dialing: noVNC's Websock installs its own `onopen`, so a socket that
@@ -298,7 +319,45 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
         client.focusOnClick = true
         client.background = 'transparent'
         client.qualityLevel = 7
+        // Belt and braces for the pointer: the bridge mints a cursor shape (upstream carries Raw +
+        // CopyRect only), and this dot still shows a pointer when a viewer format cannot carry it.
+        client.showDotCursor = true
+        // A fresh connection has no capability yet, so only the lease decides here; the first
+        // `input_capability` frame corrects it through the effect below.
         client.viewOnly = !leaseHeldBy(observe.lease, minted)
+        // The bridge speaks JSON beside the RFB bytes. noVNC would read a text frame as a run of
+        // zero bytes, so the pane claims them first (it binds its own handler in the constructor).
+        routeControlFrames(ws, payload => {
+          if (generation !== attachGeneration.current) {
+            return
+          }
+
+          if (payload.op === 'input_capability') {
+            const next = {
+              input: payload.input !== false,
+              reason: typeof payload.reason === 'string' ? payload.reason : null
+            }
+
+            setInput(next)
+
+            return
+          }
+
+          if (payload.op === 'host_state') {
+            const locked = typeof payload.locked === 'boolean' ? payload.locked : null
+            const virtualLogin = typeof payload.virtual_login === 'boolean' ? payload.virtual_login : null
+            setHostConsole({ locked, virtualLogin })
+
+            if (virtualLogin === true) {
+              sawVirtualLogin.current = true
+            } else if (virtualLogin === false && sawVirtualLogin.current) {
+              // The login window became the console: this connection may have lost its frame flow
+              // across the handover. Reconnect once into the session that just took over.
+              sawVirtualLogin.current = false
+              setSwitchTick(tick => tick + 1)
+            }
+          }
+        })
         client.addEventListener('connect', () => {
           if (generation === attachGeneration.current) {
             setConn('live')
@@ -402,13 +461,28 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
 
   useEffect(() => {
     if (rfb.current) {
-      rfb.current.viewOnly = !iHold
+      // Two separate questions: the LEASE decides who may type, the CONNECTION decides whether
+      // typing can reach the screen at all. Both must hold.
+      const canType = iHold && input?.input !== false
 
-      if (iHold) {
+      rfb.current.viewOnly = !canType
+
+      if (canType) {
         rfb.current.focus()
       }
     }
-  }, [iHold])
+  }, [iHold, input])
+
+  // Reconnect once when the login window becomes the console (virtual_login true -> false). One
+  // reconnect per handover: a stream that keeps reporting handovers cannot loop.
+  useEffect(() => {
+    if (!switchTick || handledSwitch.current === switchTick) {
+      return
+    }
+
+    handledSwitch.current = switchTick
+    void attach(false)
+  }, [attach, switchTick])
 
   const start = useCallback(async () => {
     setBusy(true)
@@ -577,6 +651,11 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
   }
 
   const humanOther = lease?.holder === 'human' && !iHold
+  // The lease grants control; the bridge says whether this CONNECTION can carry input at all.
+  const inputAvailable = input === null || input.input
+  const badge = badgeKind(iHold, inputAvailable, humanOther)
+  const viewOnlyReason =
+    input?.reason === 'pending' ? t.screen.viewOnlyNegotiating : t.screen.viewOnlyHostDisplay
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -636,11 +715,17 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
             <Codicon name="bell" /> {lease.reason}
           </span>
         ) : null}
-        {iHold ? (
+        {badge === 'you' ? (
           <span className="rounded bg-red-500/15 px-2 py-0.5 font-medium text-red-600 dark:text-red-400">
             {t.screen.youControl}
           </span>
-        ) : humanOther ? (
+        ) : badge === 'viewOnly' ? (
+          // Holding the lease is not the same as being able to type: this connection cannot carry
+          // input at all, so say so instead of claiming control the bridge will drop.
+          <span className="rounded bg-muted px-2 py-0.5 text-muted-foreground" title={viewOnlyReason}>
+            {t.screen.viewOnly} — {viewOnlyReason}
+          </span>
+        ) : badge === 'other' ? (
           <span className="rounded bg-muted px-2 py-0.5 text-muted-foreground">{t.screen.otherControls}</span>
         ) : (
           <span className="rounded bg-muted px-2 py-0.5 text-muted-foreground">{t.screen.agentControls}</span>
@@ -697,11 +782,20 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
             <GlyphSpinner /> {t.screen.attaching}
           </div>
         ) : null}
-        {evicted ? (
-          <div className="pointer-events-none absolute inset-x-0 top-0 bg-amber-950/80 px-3 py-1.5 text-center text-xs text-amber-100">
-            {t.screen.controlTaken}
-          </div>
-        ) : null}
+        <div className="pointer-events-none absolute inset-x-0 top-0 flex flex-col">
+          {hostConsole.virtualLogin ? (
+            // A locked Mac gives a password-only viewer its OWN login-window session. It is not
+            // the console, and it will not start showing it by itself once the console unlocks.
+            <div className="bg-amber-950/85 px-3 py-1.5 text-center text-xs text-amber-100">
+              {t.screen.virtualLoginBanner}
+            </div>
+          ) : null}
+          {evicted ? (
+            <div className="bg-amber-950/80 px-3 py-1.5 text-center text-xs text-amber-100">
+              {t.screen.controlTaken}
+            </div>
+          ) : null}
+        </div>
         {conn === 'error' && error ? (
           <div className="absolute inset-x-0 bottom-0 bg-red-950/80 px-3 py-1.5 text-xs text-red-200">{error}</div>
         ) : null}

@@ -24,7 +24,7 @@ import {
   SIDEBAR_PROFILE_GROUP_HEADER_AREA,
   translateNow
 } from '@hermes/plugin-sdk'
-import type { ChatEmptyProps, PluginContext, ProfileGroupRoute } from '@hermes/plugin-sdk'
+import type { ChatEmptyProps, PaletteContribution, PluginContext, ProfileGroupRoute } from '@hermes/plugin-sdk'
 
 import { startFaceClock, stopFaceClock } from './avatar'
 import {
@@ -82,6 +82,7 @@ import {
 } from './roster-pane'
 import { botRosterMeta, botWorkspaceOwnerKey, setBotsWorkspaceOwner } from './routing'
 import { startScreenAutoRaise } from './screen-autoraise'
+import { openWorkerScreens } from './worker-screens'
 import { ProfileGroupScreenPortal } from './screen-portal'
 import { startHideSweepScheduler } from './session-sweep'
 import { bumpBotOpenGeneration, getBotOpenGeneration, ID, setPluginCtx } from './shared'
@@ -896,6 +897,27 @@ export default {
           }
         }
       }
+    })
+
+    // Last, so an early throw by a stubbed host (the mention tests' host has no translator)
+    // cannot stop the contributions above from registering.
+    // Kanban/test runs start headless Chromes; the gateway already serves a read-only live view of
+    // them at /worker-screens, on the same origin this Desktop talks to (already tailnet-served —
+    // nothing new is exposed). This is only the way in: the page is gateway HTML, not an app route.
+    ctx.register({
+      id: 'worker-screens',
+      area: PALETTE_AREA,
+      data: {
+        id: 'bots.workerScreens',
+        label: ctx.i18n.t('screen.workerScreens'),
+        keywords: ['worker', 'screens', 'chrome', 'headless', 'kanban', 'browser'],
+        run: () => {
+          void openWorkerScreens().catch((err: unknown) => {
+            const detail = err instanceof Error ? err.message : String(err)
+            host.notify({ kind: 'error', message: `${ctx.i18n.t('screen.workerScreensFailed')}: ${detail}` })
+          })
+        }
+      } satisfies PaletteContribution
     })
   }
 }

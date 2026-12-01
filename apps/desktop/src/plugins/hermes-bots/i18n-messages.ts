@@ -394,6 +394,15 @@ export type BotsMessages = {
     agentControls: string
     controlTaken: string
     needsHttps: string
+    /** The bridge says this connection cannot carry input at all: the lease is not the whole story. */
+    viewOnly: string
+    viewOnlyNegotiating: string
+    viewOnlyHostDisplay: string
+    /** Every password-only connection lands in a login-window session until someone logs in. */
+    virtualLoginBanner: string
+    /** The gateway's existing read-only live view of headless test Chromes. */
+    workerScreens: string
+    workerScreensFailed: string
   }
 
   /** Bot-scoped scheduled jobs. Generic scheduling chrome (weekday names,
