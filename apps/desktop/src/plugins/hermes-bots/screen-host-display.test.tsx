@@ -154,7 +154,9 @@ it('the picker offers every display, preselects the main one and remembers the c
       ]
     })
   )
-  const select = view.getByLabelText('Display') as HTMLSelectElement
+  // The picker appears only once the status the pane re-reads on mount has been applied: wait for the
+  // element itself instead of racing the resolution with a synchronous query.
+  const select = (await view.findByLabelText('Display')) as HTMLSelectElement
 
   expect(select.value).toBe('3')
   expect(Array.from(select.options).map(option => option.textContent)).toEqual(['Beyond TV · main', 'Wokyis'])
@@ -169,8 +171,13 @@ it('the picker offers every display, preselects the main one and remembers the c
 })
 
 it('a single display has no picker, and a vanished remembered display falls back to main', async () => {
-  const one = await mount(hostStatus(true, { displays: [{ id: 3, name: 'Beyond TV', main: true }] }))
+  const one = await mount(
+    hostStatus(true, { displays: [{ id: 3, name: 'Beyond TV', main: true, width: 2560, height: 1440 }] })
+  )
 
+  // Assert the single-display case only after the status has settled: the live-console state is the
+  // pane's marker for "status applied", so a picker that appeared late can no longer slip past.
+  expect(await one.findByText('Real console')).toBeTruthy()
   expect(one.queryByLabelText('Display')).toBeNull()
   one.unmount()
 
@@ -178,13 +185,13 @@ it('a single display has no picker, and a vanished remembered display falls back
   const two = await mount(
     hostStatus(true, {
       displays: [
-        { id: 3, name: 'Beyond TV', main: true },
-        { id: 2, name: 'Wokyis', main: false }
+        { id: 3, name: 'Beyond TV', main: true, width: 2560, height: 1440 },
+        { id: 2, name: 'Wokyis', main: false, width: 1280, height: 720 }
       ]
     })
   )
 
-  expect((two.getByLabelText('Display') as HTMLSelectElement).value).toBe('3')
+  expect(((await two.findByLabelText('Display')) as HTMLSelectElement).value).toBe('3')
   expect(globalThis.localStorage.getItem('hermes.screen.display.default')).toBe('3')
   two.unmount()
 })

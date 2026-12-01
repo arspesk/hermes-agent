@@ -261,6 +261,32 @@ def test_bridge_crops_the_selected_display_and_speaks_tight(tmp_path, monkeypatc
     _assert_no_errors(server)
 
 
+def test_write_frames_forwards_no_input_on_a_view_only_connection(tmp_path):
+    """The lease gate says yes, the connection is view-only: nothing may go upstream."""
+    from tools.bot_desktop.rfb_filter import Frame
+
+    home = str(tmp_path)
+    lease._write(lease._path(home), lease.Lease(holder=lease.HUMAN, viewer_id="v", epoch=1))
+    key = struct.pack(">BBxxI", 4, 1, 0x61)
+
+    class _Writer:
+        def __init__(self):
+            self.data = bytearray()
+
+        def write(self, data):
+            self.data += data
+
+    admitted = _Writer()
+    assert display._write_frames(admitted, [Frame(key, True, 1)], profile_key=home,
+                                 viewer_id="v") is True
+    assert bytes(admitted.data) == key
+
+    view_only = _Writer()
+    assert display._write_frames(view_only, [Frame(key, True, 1)], profile_key=home,
+                                 viewer_id="v", view_only=True) is False
+    assert bytes(view_only.data) == b""
+
+
 def _drain(server):
     while True:
         try:
@@ -301,6 +327,18 @@ def test_a_viewer_without_tight_gets_the_raw_stream_and_the_bridge_stays_up(tmp_
             ws.send(struct.pack(">BBHHHH", 3, 0, 0, 0, FB_W, FB_H))
             chunk = await asyncio.wait_for(ws.outgoing.get(), 5)
             assert chunk, "the raw stream is still flowing"  # the rest of the frame / the next one
+
+            # Round-2 finding: without a selected-display transform this route is VIEW-ONLY. Nothing
+            # the viewer types or clicks may reach the real console — not even from the lease holder —
+            # while the video and the flow-control requests keep flowing.
+            lease.acquire("v", profile_key=str(tmp_path))
+            await asyncio.sleep(0.05)
+            _drain(server)
+            ws.send(struct.pack(">BBHH", 5, 1, 10, 20)              # PointerEvent: input
+                    + struct.pack(">BBxxI", 4, 1, 0x61)               # KeyEvent: input
+                    + struct.pack(">BBHHHH", 3, 1, 0, 0, FB_W, FB_H))  # incremental request: barrier
+            message = await asyncio.wait_for(server.received.get(), 5)
+            assert message[0] == 3, f"view-only connection forwarded input: {message!r}"
         finally:
             ws.disconnect(1000)
             await asyncio.wait_for(task, 5)

@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 import pytest
 
 from hermes_cli.web_routers import display
-from tools.bot_desktop import host_display, lease, runtime
+from tools.bot_desktop import display_layout, host_display, lease, runtime
 from tools.bot_desktop.rfb_auth import vnc_response
 from tests.bot_desktop_lease import reset_lease
 
@@ -33,6 +33,10 @@ def _darwin(monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.delenv(host_display.DEFAULT_PASSWORD_ENV, raising=False)
     monkeypatch.delenv(host_display.DISABLE_ENV, raising=False)
+    # The real enumeration is CoreGraphics plus a ``system_profiler`` subprocess; these tests are
+    # about the gate and the bridge, so the picker metadata is stubbed at that one seam. A fake
+    # server has no displays, which also keeps the bridge on the raw path the fixtures assert.
+    monkeypatch.setattr(display_layout, "displays", lambda **kw: [])
     reset_lease()
     yield
     reset_lease()
@@ -57,6 +61,9 @@ def test_darwin_gate_reports_host_display_and_never_launches_or_installs(monkeyp
     monkeypatch.setenv(host_display.DEFAULT_PASSWORD_ENV, _PASSWORD)
     monkeypatch.setattr(host_display, "reachable", lambda *a, **k: True)
     monkeypatch.setattr(host_display, "console_locked", lambda: False)
+    monkeypatch.setattr(display_layout, "displays", lambda **kw: [
+        display_layout.DisplayInfo(id=3, name="Beyond TV", main=True, x=0, y=0, w=1280, h=720,
+                                   pixel_w=2560, pixel_h=1440)])
 
     def boom(*a, **k):
         pytest.fail("host-display mode must not launch Xvnc/Xfce or install packages")
@@ -71,7 +78,9 @@ def test_darwin_gate_reports_host_display_and_never_launches_or_installs(monkeyp
     assert st.pid is None and st.display is None and st.socket is None
     assert st.remote == "127.0.0.1:5900"
     assert st.host_display == {"configured": True, "reachable": True, "locked": False,
-                               "password_env": "HERMES_HOST_VNC_PASSWORD", "error": None}
+                               "password_env": "HERMES_HOST_VNC_PASSWORD", "error": None,
+                               "displays": [{"id": 3, "name": "Beyond TV", "main": True,
+                                             "width": 2560, "height": 1440}]}
     with pytest.raises(RuntimeError, match="real console"):
         runtime.start()
     with pytest.raises(RuntimeError, match="real console"):
@@ -171,7 +180,8 @@ def test_computer_use_is_not_blocked_as_a_remote_screen_on_darwin():
 # ---- bridge: fake macOS Screen Sharing on loopback ---------------------------------------------------
 
 class _Ws:
-    def __init__(self):
+    def __init__(self, query=None):
+        self.query_params = query or {}
         self.incoming = asyncio.Queue()
         self.outgoing = asyncio.Queue()
         self.sent = bytearray()
@@ -255,7 +265,7 @@ async def _next(queue):
     return await asyncio.wait_for(queue.get(), 5)
 
 
-def test_viewer_without_the_lease_cannot_inject_input_but_the_holder_can(tmp_path, monkeypatch):
+def test_viewer_without_the_lease_cannot_inject_input_and_the_raw_fallback_is_view_only(tmp_path, monkeypatch):
     monkeypatch.setenv(host_display.DEFAULT_PASSWORD_ENV, _PASSWORD)
 
     async def run():
@@ -274,8 +284,12 @@ def test_viewer_without_the_lease_cannot_inject_input_but_the_holder_can(tmp_pat
                 assert await _next(received) == _UPDATE
                 lease.acquire("watcher", profile_key=str(tmp_path / "profiles" / "third"), takeover=True)
                 await asyncio.sleep(0.3)
-                ws.send(_KEY + _POINTER)
-                assert await _next(received) == _KEY + _POINTER
+                ws.send(_KEY + _POINTER + _UPDATE)
+                # Host-display mode WITHOUT a selected-display transform (no displays enumerated here)
+                # is VIEW-ONLY: the pane shows the console, but even the lease holder's input cannot be
+                # translated for a display nobody selected, so none of it reaches the console. The
+                # Tight/JPEG suite covers the holder's input once the transform is live.
+                assert await _next(received) == _UPDATE
             finally:
                 ws.disconnect(1000)
                 await asyncio.wait_for(task, 5)
