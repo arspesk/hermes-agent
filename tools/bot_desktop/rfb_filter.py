@@ -51,6 +51,20 @@ class RfbClientFilter:
         self._allow_input = allow_input
         self._buf = bytearray()
         self._handshake_left = 1 if authenticated else 12 + 1 + 1  # ClientInit, plus local negotiation
+        # Set by :meth:`drop_queued_input`: the message at the head of the buffer began under a lease
+        # generation that has since been revoked, so it is consumed but never forwarded.
+        self._drop_head = False
+
+    def drop_queued_input(self) -> None:
+        """Forget the input message that is QUEUED (only partially received) when the lease changes.
+
+        Bytes typed under a revoked generation must not reach Xvnc when the message completes — not
+        even if this viewer holds the lease again by then. Its bytes are still consumed in order:
+        discarding a prefix would make the remainder parse as a message type and desynchronise the
+        stream for good.
+        """
+        if self._buf and self._buf[0] in _INPUT_TYPES:
+            self._drop_head = True
 
     def feed(self, chunk: bytes) -> bytes:
         self._buf += chunk
@@ -74,7 +88,8 @@ class RfbClientFilter:
                 break
             msg = bytes(self._buf[:length])
             del self._buf[:length]
-            if msg[0] in _INPUT_TYPES and not self._allow_input():
+            stale, self._drop_head = self._drop_head, False
+            if msg[0] in _INPUT_TYPES and (stale or not self._allow_input()):
                 continue
             out += msg
         return bytes(out)

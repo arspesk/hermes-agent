@@ -13,10 +13,11 @@ Watch mode and reconnects. A viewer a browser tab asked for signs out with that 
 
 Design notes. The ticket rides in the query string on purpose: noVNC's Websock owns the socket and
 cannot negotiate a subprotocol or add a header, and the ticket is single-use and expires in 30 s, so
-a logged URL is spent by the time anyone reads it. The bridge's input gate re-reads ``lease.json`` at
-most every ``_LEASE_REFRESH_S`` (250 ms) between in-process ``on_change`` callbacks: that bounds how
-long another PROCESS's takeover can go unnoticed, and is the price of not stat-ing the lease file on
-the event loop for every pointer move.
+a logged URL is spent by the time anyone reads it. The bridge's input gate caches the lease decision
+instead of reading ``lease.json`` per pointer move, and verifies it against a stat fingerprint of the
+lease file (inode + mtime + size) before every input message: every transition replaces the file, so
+a takeover by another PROCESS lands on the very next key or pointer event, and the file is re-read
+and parsed only when it actually moved.
 """
 
 from __future__ import annotations
@@ -41,7 +42,28 @@ _CLOSE_DESKTOP_GONE = 4001
 _CLOSE_BAD_TICKET = 4401
 _CLOSE_NOT_ALLOWED = 4403
 _CLOSE_PROTOCOL = 1003
-_LEASE_REFRESH_S = 0.25
+
+_UNREADABLE_LEASE = object()
+
+
+def _lease_stamp(path: Optional[Path]):
+    """A cheap fingerprint of the authoritative lease file the input gate is verified against.
+
+    Every transition is written under the lease lock and moved into place with ``os.replace``, so the
+    inode and mtime change on each write: while the fingerprint is unchanged no process has moved the
+    lease since the decision bound to it, and that decision's epoch is still authoritative. A stat is
+    one syscall; re-reading and parsing the file on the event loop for every pointer move is what the
+    decision cache exists to avoid.
+    """
+    if path is None:  # no lease authority at all (no account home, ...): fail closed
+        return _UNREADABLE_LEASE
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None  # no file = fresh profile, the agent holds (``lease._read``'s rule)
+    except OSError:
+        return _UNREADABLE_LEASE
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def _should_evict(held: dict, lease, viewer_id: str) -> bool:
@@ -180,33 +202,59 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
 
     loop = asyncio.get_running_loop()
     evicted = asyncio.Event()
-    held = {"ever": _lease.viewer_may_send_input(viewer_id, profile_key=profile_home)}
-    # Input gate cache: reading lease.json per client message (a stat + read on the event loop for
-    # every pointer move) is replaced by a decision refreshed on this process's on_change callback
-    # and by a file re-read at most every _LEASE_REFRESH_S, so another process's takeover still lands.
-    allowed = {"input": held["ever"], "at": loop.time()}
+    try:
+        lease_path = _lease.lease_file(profile_home)
+    except Exception:  # no lease authority to read: fail closed, like lease.get()
+        lease_path = None
+    # Fingerprint BEFORE the read: a write racing us then leaves a stamp older than the decision, and
+    # the next check re-reads once more. The reverse order would bind a stale decision to a fresh stamp.
+    stamp = _lease_stamp(lease_path)
+    start = _lease.get(profile_key=profile_home)
+    held = {"ever": start.holder == _lease.HUMAN and start.viewer_id == viewer_id}
+    # Input gate: the decision is bound to the lease generation (epoch) it was taken under and is
+    # verified against the lease file before every input message, so a takeover by another process
+    # is seen on the very next key or pointer event, and input queued under a revoked generation is
+    # dropped instead of being replayed.
+    allowed = {
+        "input": held["ever"] and stamp is not _UNREADABLE_LEASE,
+        "epoch": start.epoch,
+        "stamp": stamp,
+    }
 
-    def _refresh_allowed(lease=None) -> None:
-        if lease is None:
-            lease = _lease.get(profile_key=profile_home)
-        allowed["input"] = lease.holder == _lease.HUMAN and lease.viewer_id == viewer_id
-        allowed["at"] = loop.time()
+    def _refresh_allowed() -> None:
+        stamp_now = _lease_stamp(lease_path)  # pessimistic, like the initial read
+        lease = _lease.get(profile_key=profile_home)
+        allowed["input"] = (stamp_now is not _UNREADABLE_LEASE and lease.holder == _lease.HUMAN
+                            and lease.viewer_id == viewer_id)
+        allowed["epoch"] = lease.epoch
+        allowed["stamp"] = stamp_now
+
+    def _lease_moved() -> None:
+        """Re-read the authoritative lease and forget input queued under a generation it revoked.
+        Runs on the loop: the drop mutates the parse buffer the pumps own."""
+        previous = allowed["epoch"]
+        _refresh_allowed()
+        if allowed["epoch"] != previous:
+            rfb_filter.drop_queued_input()
+
+    def _sync_lease() -> None:
+        if _lease_stamp(lease_path) != allowed["stamp"]:
+            _lease_moved()
 
     def _may_send_input() -> bool:
-        if loop.time() - allowed["at"] > _LEASE_REFRESH_S:
-            _refresh_allowed()
+        _sync_lease()
         return allowed["input"]
 
     def _on_lease(key: str, lease) -> None:
         if key != profile_key and key != _lease.HOST_KEY:
             return
-        loop.call_soon_threadsafe(_refresh_allowed, lease)
+        loop.call_soon_threadsafe(_lease_moved)
         if _should_evict(held, lease, viewer_id):
             loop.call_soon_threadsafe(evicted.set)
-    unsubscribe = _lease.on_change(_on_lease)
 
     rfb_filter = (RfbClientFilter(_may_send_input, authenticated=True) if endpoint
                   else RfbClientFilter(_may_send_input))
+    unsubscribe = _lease.on_change(_on_lease)
     authenticated = asyncio.Event()
     viewer_handshake = ViewerHandshake() if endpoint else None
 
@@ -267,6 +315,9 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                     reply, data = viewer_handshake.feed(data)
                     if reply:
                         await ws.send_bytes(reply)
+                # Before this chunk is parsed: if the lease moved, forget input queued under the
+                # generation it revoked, so completing it cannot resurrect that keystroke later.
+                _sync_lease()
                 allowed = rfb_filter.feed(data)
             except ValueError as exc:
                 await ws.close(code=_CLOSE_PROTOCOL, reason=str(exc)[:100])
