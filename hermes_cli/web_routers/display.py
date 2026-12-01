@@ -573,9 +573,18 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 if active.paused:
                     # Nobody is watching: drop anything queued upstream and touch nothing else.
                     upstream["queued"] = b""
+                    active.forget_pending_request()
                 else:
                     queued, upstream["queued"] = upstream["queued"], b""
                     if queued and not await send_upstream(queued):
+                        return
+                    # The control path never writes upstream. A resume, or a display switch, is
+                    # asked for HERE at the tick's cadence: N toggles inside one interval buy one
+                    # request, it respects the single-outstanding rule, and it can never stack
+                    # behind a request the tick already wrote.
+                    active.request_next()
+                    fresh = active.take_upstream()
+                    if fresh and not await send_upstream(fresh):
                         return
                     # A console-session switch can swallow the answer to the one outstanding update
                     # request: the pipeline would then wait for ever on a connection that is still
@@ -752,10 +761,13 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 # a viewer outside that mode gets the historical protocol close.
                 if pipeline is not None:
                     _control_message(text)
-                    for outgoing in pipeline.take_viewer():  # DesktopSize for the new display
+                    # Viewer-bound messages only (the DesktopSize of a display switch). Upstream is
+                    # written by the paint tick alone: a pause/resume or a display toggle used to
+                    # write a full-display FramebufferUpdateRequest from HERE, off the tick's budget
+                    # and once per control frame, so a viewer could buy a full Raw frame (about
+                    # 14.7 MB over loopback at 2560x1440) per message.
+                    for outgoing in pipeline.take_viewer():
                         await send_bytes(outgoing)
-                    if not await send_upstream(pipeline.take_upstream()):
-                        return
                     continue
                 await close_viewer(_CLOSE_PROTOCOL, "RFB is binary")
                 return

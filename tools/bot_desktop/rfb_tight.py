@@ -802,6 +802,8 @@ class HostScreenPipeline:
         self._dirty = _Dirty()
         self._viewer_credit = 0
         self._want_full = True
+        self._want_full_refresh = False  # the screen moved while paused: the next ask is a whole frame
+        self._last_switch_at: Optional[float] = None  # monotonic time of the last display switch
         self._requests_in_flight = 0   # request messages on the wire, each still owed one answer
         self._request_sent_at: Optional[float] = None  # when the newest copy was written; None = not yet
         self._request_seq = 0          # a NEW request bumps it; a retry is a COPY of the same one
@@ -1227,21 +1229,30 @@ class HostScreenPipeline:
         self._request_sent_at = None
 
     def _request_full(self) -> None:
+        # This IS the whole-frame ask: the next one can follow the cover again.
+        self._want_full_refresh = False
         self._queue_request(False)
 
     def request_next(self) -> None:
         """Choose the next upstream request — only once this generation's paints are applied.
 
         The bridge calls this at its post-apply boundary; :meth:`apply_paints` calls it for the
-        offline path, and an update whose rects all clipped away calls it directly. Choosing it
-        inside the parse loop samples ``_covered()`` before the deferred conversion marks the
-        cover, so the bridge asks for a full frame it already has.
+        offline path, an update whose rects all clipped away calls it directly, and the paint tick
+        calls it on every pass so a resume or a display switch is asked for on the tick's cadence.
+        Choosing it inside the parse loop samples ``_covered()`` before the deferred conversion
+        marks the cover, so the bridge asks for a full frame it already has.
+
+        Nothing is asked while paused (nobody is watching), and nothing is asked while a request
+        is still owed an answer — that single-outstanding rule is what stops a burst of pause or
+        display toggles from stacking requests.
         """
         if self.mode is not Mode.PROXY or self.display is None or self.display.rect is None:
             return
-        if self._requests_in_flight:
+        if self._paused or self._requests_in_flight:
             return
-        self._queue_request(self._covered())
+        incremental = self._covered() and not self._want_full_refresh
+        self._want_full_refresh = False
+        self._queue_request(incremental)
 
     def request_sent(self) -> None:
         """The bridge has written the outstanding request (or its newest retry copy): its clock
@@ -1299,13 +1310,37 @@ class HostScreenPipeline:
         return False
 
     def select_display(self, display_id: int) -> bool:
+        """Switch to *display_id*, or do nothing when it is already what this viewer streams.
+
+        A same-id control frame used to re-lay out, re-allocate the framebuffer, re-announce the
+        canvas and ask upstream for a full frame — so ``{"op": "display", "id": <current>}`` was a
+        full-refresh button any viewer could hold down. It is a no-op now.
+        """
+        if self.display is not None and self.display.id == display_id:
+            return True
         target = next((d for d in self._displays if d.id == display_id), None)
         if target is None:
             return False
         if target.rect is None:  # geometry not mapped yet: it is applied when ServerInit lands
             self._selected_id = display_id
             return True
+        if not self._switch_allowed():
+            return False
         self._select(target, announce=True)
+        return True
+
+    def _switch_allowed(self) -> bool:
+        """At most one display switch per paint interval for this viewer.
+
+        Each switch re-lays out the crop, allocates a framebuffer and asks upstream for a whole
+        frame, while the tick can deliver only one of those per interval anyway. A viewer that
+        toggles faster than that buys nothing and only burns the gateway's loop.
+        """
+        interval = 1.0 / max(1.0, float(self.fps_cap))
+        now = time.monotonic()
+        if self._last_switch_at is not None and now - self._last_switch_at < interval:
+            return False
+        self._last_switch_at = now
         return True
 
     def _select(self, display, *, announce: bool) -> None:
@@ -1329,7 +1364,10 @@ class HostScreenPipeline:
         self._upstream_out.clear()
         if announce and self.mode is Mode.PROXY:
             self._viewer_out.append(desktop_size_update(width, height))
-        if self.mode is Mode.PROXY:
+        if self.mode is Mode.PROXY and not self._paused:
+            # The new crop's request is queued here but written by the PAINT TICK, never by the
+            # control path that asked for the switch. While paused nobody is watching, so it waits
+            # for the resume (which asks for a whole frame anyway).
             self._request_full()
 
     # ---- draining ------------------------------------------------------------------------
@@ -1414,9 +1452,24 @@ class HostScreenPipeline:
         self._requests_in_flight = 0
         self._request_sent_at = None
         if not paused and self.mode is Mode.PROXY:
+            # The refresh is asked for by the caller's PAINT TICK (request_next), never from here:
+            # writing it from the pause/resume path bought a full-display Raw frame, an off-loop
+            # conversion and a log line per edge, off the tick's budget, for any viewer that could
+            # send the frame. ``_want_full_refresh`` makes that first ask a whole frame.
             self._want_full = True
-            self._request_full()
+            self._want_full_refresh = True
         return True
+
+    def forget_pending_request(self) -> None:
+        """Drop the request the pipeline has chosen but the caller has not written.
+
+        The paint tick calls this while paused: it discards whatever was queued for upstream, and
+        without this the pipeline would still believe a request is in flight and refuse to ask
+        again when the picture resumes.
+        """
+        self._upstream_out.clear()
+        self._requests_in_flight = 0
+        self._request_sent_at = None
 
     @property
     def paused(self) -> bool:
