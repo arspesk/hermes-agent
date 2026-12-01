@@ -154,6 +154,40 @@ def test_a_file_link_another_credential_minted_keeps_working_after_sign_out(weba
     assert client.get(endpoint, params=link).content == b"hello"
 
 
+def test_signing_out_closes_the_worker_screens_viewer_the_tab_opened(webapp, sign_out, monkeypatch):
+    """A ``/worker-screens`` viewer is a grant the browser credential made: ``hermes webapp
+    --sign-out`` closes it with 4401, exactly like the tab's other sockets."""
+    from hermes_cli.worker_screens import discovery, screencast
+    from tests.hermes_cli.test_worker_screens import _FakeCdp, _hub
+
+    client = webapp.client
+    target = discovery.BrowserTarget(
+        key="4711:PAGE1",
+        port=4711,
+        url="http://127.0.0.1:8811/#/page",
+        title="Test page",
+        ws_url="ws://127.0.0.1:4711/devtools/page/PAGE1",
+        profile_dir="/tmp/hf-cdp-abc",
+        browser_pid=100,
+        card_id="t_card",
+    )
+    monkeypatch.setattr(discovery, "resolve_target", lambda key: target)
+    fake = _FakeCdp(frames=5)
+    monkeypatch.setattr(screencast, "HUB", _hub(fake))
+    ticket = client.post(
+        "/api/worker-screens/ticket", params={"key": "4711:PAGE1"},
+        headers={"X-Hermes-Session-Token": _TOKEN},
+    ).json()["ticket"]
+    with client.websocket_connect(
+        f"ws://localhost/api/worker-screens/ws?view_ticket={ticket}"
+    ) as conn:
+        assert conn.receive_json()["type"] == "hello"
+        assert _close_code(conn, 0.2) is None
+        result = sign_out()
+        assert _close_code(conn) == 4401
+    assert result["signed_out"] is True and result["connections_closed"] >= 1
+
+
 def test_a_socket_admitted_while_the_token_is_replaced_closes_at_once(monkeypatch):
     """The gate checked the old token, then sign-out replaced it and closed the sockets it knew of
     before this one was tracked: tracking it closes it."""

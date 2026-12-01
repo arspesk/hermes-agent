@@ -118,8 +118,11 @@ def _client_with_route(monkeypatch, hub, target_lookup):
 
 
 def _ticket(key="4711:PAGE1"):
+    """A view ticket as the mint route makes one: named for its own socket, pinned to a browser key."""
     return ws_tickets.mint_ticket(
-        user_id="local", provider="worker-screens", extra={"key": key}
+        user_id="local",
+        provider="worker-screens",
+        extra={"key": key, "socket": "worker-screens"},
     )
 
 
@@ -390,7 +393,10 @@ def test_discovery_ignores_a_stale_port_file(tmp_path):
     assert got == []
 
 
-def test_discovery_probes_the_default_port_without_a_profile(tmp_path):
+def test_discovery_never_lists_a_browser_no_process_owns(tmp_path):
+    """A row is listed only when the process that owns the port is readable: with an empty process
+    table (``ps`` unreadable) a port cannot be told apart from someone's headed debug Chrome, so it
+    is not listed at all. Fail closed."""
     got = discovery.discover(
         roots=[tmp_path],
         ports=[9222],
@@ -399,8 +405,28 @@ def test_discovery_probes_the_default_port_without_a_profile(tmp_path):
         env_of=lambda pid: {},
         card_map={},
     )
+    assert got == []
+
+
+def test_discovery_lists_the_default_port_when_its_headless_browser_is_readable(tmp_path):
+    """The bare-port probe still works: the row appears once the process table names the browser and
+    it is headless (a profile-less browser has no card id and no profile dir)."""
+    procs = {
+        30209: discovery.Proc(
+            30209, 1, "/Chrome --headless=new --remote-debugging-port=9222"
+        )
+    }
+    got = discovery.discover(
+        roots=[tmp_path],
+        ports=[9222],
+        processes=procs,
+        http_json=lambda port, path: _pages(port) if port == 9222 else None,
+        env_of=lambda pid: {},
+        card_map={},
+    )
     assert [t.key for t in got] == ["9222:PAGE1"]
     assert got[0].card_id is None and got[0].profile_dir is None
+    assert got[0].browser_pid == 30209
 
 
 def test_kanban_pid_map_reads_only_running_runs(tmp_path):
@@ -519,6 +545,10 @@ def _credentialed_client(monkeypatch, fake=None, *, auth_required=False, sign_in
             )
             if sign_in is not None:
                 request.state.webapp_sign_in = sign_in
+        else:
+            # Exactly what ``web_server.auth_middleware`` does on a loopback bind: the real gate
+            # verifies the session token (and records the credential generation it verified against).
+            web_server._has_valid_session_token(request)
         return await call_next(request)
 
     app.include_router(route.router)
@@ -530,8 +560,10 @@ def test_the_ticket_records_the_browser_credential_the_request_was_admitted_with
 ):
     """A ticket the page's own fetch mints carries the browser credential's generation, read off the
     verified request; a mint with no browser credential (a native client) carries none, so nothing
-    can claim a tab."""
+    can claim a tab. The binding is the shared contract's (``web_session_sockets.admitted_with``),
+    which is what makes every dashboard socket consumer apply sign-out to this ticket."""
     from hermes_cli import browser_credential
+    from hermes_cli.web_session_sockets import admitted_with
 
     client = _credentialed_client(monkeypatch)
     minted = client.post(
@@ -540,13 +572,104 @@ def test_the_ticket_records_the_browser_credential_the_request_was_admitted_with
     assert minted.status_code == 200
     info = route._consume_view_ticket(_Ws(view_ticket=minted.json()["ticket"]))
     assert info and info["key"] == "4711:PAGE1"
-    assert info["admitted_with"] == browser_credential.generation_of(_TOKEN_A)
+    assert info["session_token"] == browser_credential.generation_of(_TOKEN_A)
+    assert admitted_with(info) == browser_credential.generation_of(_TOKEN_A)
 
     native = client.post("/api/worker-screens/ticket?key=4711:PAGE1")
     assert native.status_code == 200
-    assert "admitted_with" not in route._consume_view_ticket(
-        _Ws(view_ticket=native.json()["ticket"])
+    native_info = route._consume_view_ticket(_Ws(view_ticket=native.json()["ticket"]))
+    assert "session_token" not in native_info and "sign_in" not in native_info
+    assert admitted_with(native_info) is None, "a native client names no browser credential"
+
+
+def test_a_view_ticket_is_named_for_the_worker_screens_socket_and_opens_no_other(
+    monkeypatch,
+):
+    """The minted ticket carries the shared socket contract's audience: it names ``worker-screens``,
+    and every other dashboard socket consumer refuses it on the name alone — before any sign-out,
+    not only after one. That is what stops a watch ticket from doubling as a gateway or a shell."""
+    from hermes_cli.web_session_sockets import (
+        OWN_TICKET_SOCKETS,
+        WORKER_SCREENS_SOCKET,
+        ticket_refusal,
     )
+
+    client = _credentialed_client(monkeypatch)
+    minted = client.post(
+        "/api/worker-screens/ticket?key=4711:PAGE1", headers=_token_header()
+    )
+    assert minted.status_code == 200
+    info = route._consume_view_ticket(_Ws(view_ticket=minted.json()["ticket"]))
+    assert info and info["key"] == "4711:PAGE1"
+    assert WORKER_SCREENS_SOCKET == "worker-screens"
+    assert info["socket"] == WORKER_SCREENS_SOCKET
+    assert WORKER_SCREENS_SOCKET in OWN_TICKET_SOCKETS, (
+        "a socket that opens only with a ticket minted for it"
+    )
+    assert ticket_refusal(info, WORKER_SCREENS_SOCKET, auth_required=False) is None
+    for elsewhere in (
+        "gateway",
+        "pty",
+        "console",
+        "host-terminal",
+        "relay",
+        "speak-stream",
+        "transcribe-stream",
+    ):
+        assert ticket_refusal(info, elsewhere, auth_required=False), elsewhere
+
+
+def test_the_viewer_refuses_a_ticket_that_was_not_minted_for_it(monkeypatch):
+    """Only a ticket named for this socket opens it: an unnamed ticket (the shape another consumer
+    mints) and one named for another socket are both refused, and neither dials the browser."""
+    from tests.hermes_cli.test_webapp_sign_out_sockets import _close_code
+
+    fake = _FakeCdp()
+    client = _client_with_route(monkeypatch, _hub(fake), lambda key: _target(key=key))
+    unnamed = ws_tickets.mint_ticket(
+        user_id="local", provider="worker-screens", extra={"key": "4711:PAGE1"}
+    )
+    elsewhere = ws_tickets.mint_ticket(
+        user_id="local",
+        provider="worker-screens",
+        extra={"key": "4711:PAGE1", "socket": "gateway"},
+    )
+    for ticket in (unnamed, elsewhere):
+        with client.websocket_connect(f"/api/worker-screens/ws?view_ticket={ticket}") as conn:
+            assert _close_code(conn, 2.0) == 4401
+    assert fake.commands == [], "a ticket for another socket must never open a CDP session"
+
+
+def test_a_sign_out_during_the_mint_binds_the_ticket_to_the_credential_that_admitted_it(
+    monkeypatch,
+):
+    """The auth gate verified the credential before the handler awaited discovery. Signing out while
+    that wait runs replaces the credential: the ticket must name the REPLACED generation (so it
+    opens nothing), never come out unbound — an unbound ticket is one every consumer accepts."""
+    from hermes_cli import browser_credential
+    from hermes_cli.web_session_sockets import admitted_with, ticket_refusal
+
+    client = _credentialed_client(monkeypatch)
+    admitted = browser_credential.generation_of(_TOKEN_A)
+
+    def rotation_during_discovery(key):
+        browser_credential.rotate(_TOKEN_B)
+        return _target(key=key)
+
+    monkeypatch.setattr(discovery, "resolve_target", rotation_during_discovery)
+    response = client.post(
+        "/api/worker-screens/ticket?key=4711:PAGE1", headers=_token_header()
+    )
+    assert response.status_code == 200
+    info = route._consume_view_ticket(_Ws(view_ticket=response.json()["ticket"]))
+    assert info is not None
+    assert admitted_with(info) == admitted, (
+        "the ticket must name the credential the gate verified, not the one in use after the wait"
+    )
+    assert not browser_credential.is_current(admitted)
+    assert ticket_refusal(
+        info, "worker-screens", auth_required=False
+    ), "a ticket minted under a replaced credential opens nothing"
 
 
 def test_a_gated_webapp_login_mints_a_viewer_that_signs_out_with_it(monkeypatch):
@@ -562,7 +685,8 @@ def test_a_gated_webapp_login_mints_a_viewer_that_signs_out_with_it(monkeypatch)
     minted = client.post("/api/worker-screens/ticket?key=4711:PAGE1")
     assert minted.status_code == 200
     info = route._consume_view_ticket(_Ws(view_ticket=minted.json()["ticket"]))
-    assert info and info["admitted_with"] == login
+    assert info and info["sign_in"] == login
+    assert web_session_sockets.admitted_with(info) == login
 
     ticket = client.post("/api/worker-screens/ticket?key=4711:PAGE1").json()["ticket"]
     with client.websocket_connect(
@@ -585,7 +709,8 @@ def test_a_dashboard_login_not_bound_to_the_credential_is_not_revoked_with_it(
 
     client = _credentialed_client(monkeypatch, _FakeCdp(), auth_required=True)
     ticket = client.post("/api/worker-screens/ticket?key=4711:PAGE1").json()["ticket"]
-    assert "admitted_with" not in route._consume_view_ticket(_Ws(view_ticket=ticket))
+    unbound = route._consume_view_ticket(_Ws(view_ticket=ticket))
+    assert unbound and web_session_sockets.admitted_with(unbound) is None
     ticket = client.post("/api/worker-screens/ticket?key=4711:PAGE1").json()["ticket"]
     with client.websocket_connect(
         f"/api/worker-screens/ws?view_ticket={ticket}"
@@ -755,6 +880,69 @@ def test_a_redirect_from_the_page_socket_is_refused_not_followed():
             await redirect_server.wait_closed()
             await target_server.wait_closed()
         assert reached == [], "a redirect sent this server to another socket"
+
+    asyncio.run(run())
+
+
+def test_the_cdp_client_bounds_an_incoming_message(monkeypatch):
+    """The page socket is local, but its traffic is still a message off a socket: the client caps it
+    at ``MAX_CDP_MESSAGE_BYTES`` instead of taking whatever the browser sends."""
+    seen = {}
+
+    async def run():
+        import websockets
+        from websockets.asyncio.server import serve
+
+        original = websockets.connect
+
+        def recording_connect(*args, **kwargs):
+            seen.update(kwargs)
+            return original(*args, **kwargs)
+
+        async def handler(ws):
+            async for _raw in ws:
+                pass
+
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            monkeypatch.setattr(websockets, "connect", recording_connect)
+            cdp = await screencast.CdpSession.open(
+                f"ws://127.0.0.1:{port}/devtools/page/PAGE1"
+            )
+            await cdp.close()
+
+    asyncio.run(run())
+    assert isinstance(screencast.MAX_CDP_MESSAGE_BYTES, int)
+    assert 0 < screencast.MAX_CDP_MESSAGE_BYTES <= 16 * 1024 * 1024
+    assert seen["max_size"] == screencast.MAX_CDP_MESSAGE_BYTES
+
+
+def test_a_cdp_message_over_the_cap_ends_the_session(monkeypatch):
+    """The cap is enforced, not decorative: a frame over it ends the session (the reader stops, the
+    connection closes), so a caller gets an error instead of a message of the browser's choosing."""
+
+    async def run():
+        from websockets.asyncio.server import serve
+
+        async def handler(ws):
+            await ws.send(json.dumps({"id": 1, "result": {"pad": "x" * 4096}}))
+            await asyncio.sleep(0.5)
+
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            monkeypatch.setattr(screencast, "MAX_CDP_MESSAGE_BYTES", 1024)
+            cdp = await screencast.CdpSession.open(
+                f"ws://127.0.0.1:{port}/devtools/page/PAGE1"
+            )
+            try:
+                await asyncio.wait_for(asyncio.shield(cdp._reader), timeout=5)
+                assert cdp._ws.close_code is not None, (
+                    "an over-cap frame must end the connection, not be buffered"
+                )
+                with pytest.raises(Exception):
+                    await cdp.call("Page.enable")
+            finally:
+                await cdp.close()
 
     asyncio.run(run())
 
