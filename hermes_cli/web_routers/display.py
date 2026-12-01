@@ -334,7 +334,8 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
     # promises. ``stats`` is the connection's own record — the sessions Arsenii hit live logged
     # nothing at all, so a frozen pane had no server-side story to read.
     send_lock = asyncio.Lock()
-    stats = {"bytes": 0, "code": None, "reason": "", "opened": loop.time()}
+    stats = {"bytes": 0, "code": None, "reason": "", "opened": loop.time(),
+             "frames": 0, "first_frame_at": 0.0, "last_frame_at": 0.0, "send_ms": 0.0}
     try:
         lease_path = _lease.lease_file(profile_home)
     except Exception:  # no lease authority to read: fail closed, like lease.get()
@@ -404,7 +405,10 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         except Exception:  # no CoreGraphics, no displays: passthrough is the safe answer
             found = []
         if found:
-            pipeline = HostScreenPipeline(found, requested)
+            from tools.bot_desktop import host_display as _host_display
+            # The paint budget lives in config (default 15, ceiling 30): the Mini also runs the
+            # gateway, the cards and the local services.
+            pipeline = HostScreenPipeline(found, requested, fps_cap=_host_display.max_fps())
 
     def _view_only() -> bool:
         """Host display with no working selected-display transform: the pane may WATCH the raw merged
@@ -417,8 +421,13 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
 
     async def send_bytes(data: bytes) -> None:
         async with send_lock:
+            started = loop.time()
             stats["bytes"] += len(data)
             await ws.send_bytes(data)
+            # The drain cost of this frame: with a padded send buffer awaiting the socket IS the
+            # backpressure, so its duration is the only honest "how far behind is the viewer"
+            # number Starlette exposes (there is no ``bufferedAmount`` on an ASGI websocket).
+            stats["send_ms"] = max(stats["send_ms"], (loop.time() - started) * 1000.0)
 
     async def send_control(payload: dict) -> None:
         """A JSON control frame for the pane. RFB is binary; the pane reads these off its own
@@ -505,12 +514,27 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         return pipeline.client_message(data_frame.data)
 
     def _control_message(text: str) -> None:
-        """A text frame from the pane: ``{"op": "display", "id": <CGDirectDisplayID>}``."""
+        """A text frame from the pane: ``{"op": "display", "id": <CGDirectDisplayID>}``,
+        ``{"op": "pause", "paused": true|false}``."""
         try:
             payload = json.loads(text)
         except ValueError:
             return
-        if not isinstance(payload, dict) or payload.get("op") not in (None, "display", "select_display"):
+        if not isinstance(payload, dict) or payload.get("op") not in (
+                None, "display", "select_display", "pause"):
+            return
+        if payload.get("op") == "pause":
+            # Nobody is watching the pane (hidden / minimised). The socket and the lease stay; the
+            # picture stops: no upstream request, no encode, no send. With zero viewers there are
+            # zero upstream requests, and the console's own RFB server goes quiet again.
+            paused = payload.get("paused")
+            if pipeline is not None and isinstance(paused, bool) and pipeline.set_paused(paused):
+                # Anything already queued for upstream was cut from a picture nobody is looking
+                # at; the resume path queues a whole frame instead.
+                upstream["queued"] = b""
+                _log.info("display ws: picture %s (viewer=%s display=%s)",
+                          "paused" if paused else "resumed", _viewer_label(viewer_id),
+                          _display_summary())
             return
         raw_id = payload.get("id", payload.get("display"))
         try:
@@ -521,45 +545,97 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             pipeline.select_display(display_id)
 
     async def paint_frames() -> None:
-        """At most ``fps_cap`` frames a second, one per outstanding viewer request (RFB flow control)."""
+        """Push the picture on the Mini's own clock instead of the viewer's round trip.
+
+        Before continuous updates this loop delivered exactly one frame per outstanding viewer
+        request, so a proxied pane ran at 1/RTT — about 7 fps for the work laptop's 150 ms
+        Cloudflare path, and pointer/key events paid the same trip. Now:
+
+        * a viewer that offered -313 is pushed frames as damage arrives, at most ``fps_cap`` a
+          second (default 15, ceiling 30), with no request in between;
+        * a viewer that cannot use the extension keeps the request/response flow, but up to two
+          requests may be outstanding, so a client that pipelines gets the next answer without
+          waiting a full round trip;
+        * upstream is asked for at most ONE update per tick, and an answer that arrives inside the
+          tick does not stack a second request behind it — a static screen therefore costs one
+          request per tick and sends nothing downstream.
+
+        Backpressure is structural: there is one frame slot per viewer. While a frame is being
+        encoded or sent, newer damage coalesces into the framebuffer's dirty rects (never into a
+        queue of frames), so a slow client loses intermediate frames and always ends up looking at
+        the newest picture.
+        """
         while pipeline is not None and pipeline.mode is not Mode.PASSTHROUGH:
-            await asyncio.sleep(1.0 / max(1.0, float(pipeline.fps_cap)))
-            if pipeline is None or pipeline.mode is not Mode.PROXY:
-                continue
-            # A console-session switch can swallow the answer to the one outstanding update
-            # request: the pipeline would then wait for ever on a connection that is still open.
-            # Ask again instead — this is the difference between a frozen pane and a 1 s stall.
-            retry = pipeline.watch_request()
-            if retry and upstream["writer"] is not None:
-                try:
-                    upstream["writer"].write(retry)
-                    await upstream["writer"].drain()
-                except (OSError, RuntimeError):
-                    return
-                pipeline.request_sent()
-                if pipeline.request_retries <= 5:
-                    _log.info("display ws: no update within %.1fs, asked again (retry %d, display=%s)",
-                              REQUEST_WATCHDOG_S, pipeline.request_retries, _display_summary())
-            plan = pipeline.take_frame()
-            if not plan:
-                continue
+            active = pipeline
+            started = loop.time()
+            interval = 1.0 / max(1.0, float(active.fps_cap))
             try:
-                encoded = await asyncio.to_thread(encode_frame, plan, jpeg_quality(pipeline.quality_level))
-            except Exception as exc:  # a broken JPEG encoder must not wedge the bridge
-                _log.warning("display ws: Tight re-encode failed: %s", exc)
+                if active.paused:
+                    # Nobody is watching: drop anything queued upstream and touch nothing else.
+                    upstream["queued"] = b""
+                else:
+                    queued, upstream["queued"] = upstream["queued"], b""
+                    if queued and not await send_upstream(queued):
+                        return
+                    # A console-session switch can swallow the answer to the one outstanding update
+                    # request: the pipeline would then wait for ever on a connection that is still
+                    # open. Ask again instead — this is the difference between a frozen pane and a
+                    # 1 s stall.
+                    retry = active.watch_request()
+                    if retry and upstream["writer"] is not None:
+                        try:
+                            upstream["writer"].write(retry)
+                            await upstream["writer"].drain()
+                        except (OSError, RuntimeError):
+                            return
+                        active.request_sent()
+                        if active.request_retries <= 5:
+                            _log.info("display ws: no update within %.1fs, asked again (retry %d, display=%s)",
+                                      REQUEST_WATCHDOG_S, active.request_retries, _display_summary())
+                    # Continuous viewers are throttled by this tick alone; request/response ones
+                    # may have two credits to spend at once.
+                    budget = 1 if active.continuous else 2
+                    for _ in range(budget):
+                        plan = active.take_frame()
+                        if not plan:
+                            break
+                        try:
+                            encoded = await asyncio.to_thread(encode_frame, plan,
+                                                              jpeg_quality(active.quality_level))
+                        except Exception as exc:  # a broken JPEG encoder must not wedge the bridge
+                            _log.warning("display ws: Tight re-encode failed: %s", exc)
+                            return
+                        if pipeline is None or not pipeline.frame_is_current(plan):
+                            # A display switch landed while these pixels were being encoded: they
+                            # carry the OLD geometry and the new DesktopSize is already on the
+                            # wire. Drop them, and hand the viewer's outstanding request to the
+                            # display that replaced it.
+                            if pipeline is not None:
+                                pipeline.reclaim_frame(plan)
+                            continue
+                        await send_bytes(encoded)
+                        stats["frames"] += 1
+                        stats["first_frame_at"] = stats["first_frame_at"] or loop.time()
+                        stats["last_frame_at"] = loop.time()
+            except asyncio.CancelledError:
+                raise
+            except (OSError, RuntimeError, WebSocketDisconnect, ProtocolError) as exc:
+                # never leave a viewer attached to a dead painter
+                _log.warning("display ws: painter stopped: %s", exc)
                 return
-            if pipeline is None or not pipeline.frame_is_current(plan):
-                # A display switch landed while these pixels were being encoded: they carry the OLD
-                # geometry and the new DesktopSize is already on the wire. Drop them, and hand the
-                # viewer's outstanding request to the display that replaced it.
-                if pipeline is not None:
-                    pipeline.reclaim_frame(plan)
-                continue
-            await send_bytes(encoded)
+            # Pace against the START of the pass, so the achieved rate is the cap rather than
+            # cap-minus-work. A pass that took longer than the interval (a slow viewer) simply runs
+            # again: its send already awaited for as long as the socket needed, and the next frame
+            # is built from the newest damage, so no backlog forms.
+            delay = started + interval - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
 
     # The upstream socket has two writers — the reader draining the pipeline and the painter's
-    # watchdog — and both run on this loop, so a plain dict is enough.
-    upstream: dict = {"writer": None}
+    # watchdog — and both run on this loop, so a plain dict is enough. ``queued`` is what the
+    # pipeline has chosen to ask upstream for but the paint tick has not written yet (at most one
+    # request: the pipeline never queues a second while one is outstanding).
+    upstream: dict = {"writer": None, "queued": b""}
 
     async def note_console_takeover(sampled_generation: int) -> None:
         """Tell the pane the login window became the console, if the sample still proves it.
@@ -654,8 +730,10 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                               _viewer_label(viewer_id), _display_summary(), pipeline.desktop_name)
                 for outgoing in pipeline.take_viewer():
                     await send_bytes(outgoing)
-                if not await send_upstream(pipeline.take_upstream()):
-                    return
+                # Written by the paint tick, at most once per tick — writing it here would let an
+                # answer that lands inside the same tick start the next request immediately, which
+                # is a busy loop on a static screen.
+                upstream["queued"] = pipeline.take_upstream()
             else:
                 await send_bytes(chunk)  # awaiting the send is the backpressure toward Xvnc
 
@@ -811,9 +889,13 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 _log.debug("display ws ended: %r", exc)
     finally:
         _detach_viewer(viewers_key)
-        _log.info("display ws close: viewer=%s mode=%s display=%s frames=%d bytes=%d code=%s reason=%s",
+        span = stats["last_frame_at"] - stats["first_frame_at"]
+        fps = (stats["frames"] - 1) / span if stats["frames"] > 1 and span > 0 else 0.0
+        _log.info("display ws close: viewer=%s mode=%s display=%s frames=%d fps=%.1f backlog=%d "
+                  "send_ms=%.1f bytes=%d code=%s reason=%s",
                   _viewer_label(viewer_id), _mode_name(), _display_summary(),
-                  pipeline.frames_sent if pipeline is not None else 0,
+                  pipeline.frames_sent if pipeline is not None else stats["frames"],
+                  fps, pipeline.pending_rects if pipeline is not None else 0, stats["send_ms"],
                   stats["bytes"], stats["code"] if stats["code"] is not None else "-",
                   stats["reason"] or "-")
         unsubscribe()

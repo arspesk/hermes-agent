@@ -36,12 +36,24 @@ PSEUDO_CURSOR = -239
 PSEUDO_DESKTOP_SIZE = -223
 PSEUDO_LAST_RECT = -224
 PSEUDO_EXTENDED_DESKTOP_SIZE = -308
+#: The ContinuousUpdates extension (TigerVNC, -313). The viewer offers it in SetEncodings; the
+#: bridge answers with ``EndOfContinuousUpdates`` (server message 150) to say it can push frames
+#: without waiting for ``FramebufferUpdateRequest``, and the viewer then enables them with
+#: ``EnableContinuousUpdates`` (client message 150). This is what takes the client round trip out of
+#: the frame rate: noVNC 1.7 stops requesting frames while it is enabled and paints whatever arrives.
+PSEUDO_CONTINUOUS_UPDATES = -313
+END_OF_CONTINUOUS_UPDATES = 150
 
 TIGHT_FILL = 0x80
 TIGHT_JPEG = 0x90
 
 DEFAULT_QUALITY_LEVEL = 6
-DEFAULT_FPS_CAP = 30.0
+#: Frames per second the bridge paints a viewer at, at most. The Mini also runs the gateway, the
+#: cards and the local services, so the default is deliberately modest; ``max_fps`` raises it to
+#: :data:`MAX_FPS_CAP` and no further. Before continuous updates the ceiling was the client round
+#: trip (~7 fps on the work laptop), so even 15 is about twice what the pane used to show.
+DEFAULT_FPS_CAP = 15.0
+MAX_FPS_CAP = 30.0
 
 #: What the viewer is told its pixels are: 32bpp, depth 24, little endian, RGB in memory.
 #: noVNC asks for exactly this (``RFB.messages.pixelFormat`` with depth 24); keeping the two in
@@ -340,6 +352,7 @@ class ClientMessage:
     SET_ENCODINGS = 2
     FRAMEBUFFER_UPDATE_REQUEST = 3
     POINTER = 5
+    ENABLE_CONTINUOUS_UPDATES = 150
     SET_DESKTOP_SIZE = 251
 
 
@@ -453,12 +466,33 @@ def jpeg_quality(level: int) -> int:
 #: for ever: one connection, one frozen frame, no error anywhere.
 REQUEST_WATCHDOG_S = 1.0
 
+#: How many viewer update requests may be outstanding at once when continuous updates are NOT in
+#: play. One is a lock-step frame per viewer round trip; two let a client that pipelines its
+#: requests receive the next answer while the previous one is still in flight.
+MAX_VIEWER_REQUESTS_IN_FLIGHT = 2
+
 
 def upstream_set_encodings() -> bytes:
     """What the bridge asks screensharingd for: Raw + CopyRect, nothing else."""
     encodings = (ENCODING_RAW, ENCODING_COPY_RECT)
     return struct.pack(">BxH", ClientMessage.SET_ENCODINGS, len(encodings)) + b"".join(
         struct.pack(">i", e) for e in encodings)
+
+
+def end_of_continuous_updates() -> bytes:
+    """Server message 150: "this server can push updates without a request".
+
+    TigerVNC's extension has the server announce support with this message; a viewer that offered
+    -313 answers with ``EnableContinuousUpdates`` and then stops asking for frames. It is also what
+    the server sends when the mode ends, so a viewer that never offered it is never sent this.
+    """
+    return struct.pack(">B3x", END_OF_CONTINUOUS_UPDATES)
+
+
+def enable_continuous_updates(enable: bool, rect: Rect) -> bytes:
+    """Client message 150 — what the viewer sends after the announcement above."""
+    return struct.pack(">BBHHHH", ClientMessage.ENABLE_CONTINUOUS_UPDATES, 1 if enable else 0,
+                       rect.x, rect.y, rect.w, rect.h)
 
 
 def framebuffer_update_request(incremental: bool, rect: Rect) -> bytes:
@@ -632,6 +666,9 @@ class _Dirty:
     def __bool__(self) -> bool:
         return bool(self._rects)
 
+    def __len__(self) -> int:
+        return len(self._rects)
+
 
 class FramePlan(NamedTuple):
     """One viewer frame that was taken (and encoded) against a snapshot of the selected display.
@@ -719,6 +756,12 @@ class HostScreenPipeline:
     the caller's flush loop. Upstream is one outstanding request at a time; until the selected
     display has been fully painted the requests are non-incremental, which is what makes Apple's
     server send whole displays rather than only the damaged strips.
+
+    Continuous updates (viewers that offer -313) take the viewer out of that loop: the bridge
+    announces the extension, the viewer enables it, and from then on frames are pushed on the
+    caller's paint tick without waiting for a request — so the frame rate is the paint budget, not
+    the client's round trip. While nobody is watching (the pane hidden) the caller pauses the
+    pipeline: no upstream request, no encode, no send.
     """
 
     def __init__(self, displays: list, selected_id: Optional[int] = None, *,
@@ -755,7 +798,11 @@ class HostScreenPipeline:
         self._request_retries = 0
         self._in_update = False        # inside one update's parse (the caller owns the next request)
         self._frames_sent = 0
+        self._updates_received = 0
         self._desktop_resizes = 0      # DesktopSize rects accepted on THIS upstream
+        self._supports_continuous = False  # the viewer offered -313 in its SetEncodings
+        self._continuous = False       # ...and then enabled it with EnableContinuousUpdates
+        self._paused = False           # nobody is watching: no requests, no encode, no send
 
     # ---- viewer side ---------------------------------------------------------------------
 
@@ -770,6 +817,7 @@ class HostScreenPipeline:
             if kind == ClientMessage.SET_ENCODINGS:
                 encodings = parse_set_encodings(msg)
                 self._viewer_wants_cursor = PSEUDO_CURSOR in encodings
+                self._supports_continuous = PSEUDO_CONTINUOUS_UPDATES in encodings
                 if ENCODING_TIGHT in encodings and self._can_proxy():
                     self.quality_level = quality_level_from_encodings(encodings)
                     self._enter_proxy()
@@ -786,6 +834,8 @@ class HostScreenPipeline:
                 held, self._held_client = self._held_client, []
                 self._held_bytes = 0
                 return b"".join(held + [msg])
+            if kind == ClientMessage.ENABLE_CONTINUOUS_UPDATES:
+                return b""  # never upstream: screensharingd was not offered the extension
             if kind in _INPUT_KINDS:
                 # Never retained: there is no selected display to translate against yet, and a held
                 # keystroke would be released by a later fallback — after the lease may have moved.
@@ -804,6 +854,8 @@ class HostScreenPipeline:
             return b""
 
         # PROXY
+        if self._viewer_control_message(msg):
+            return b""
         if kind == ClientMessage.SET_PIXEL_FORMAT:
             # Not forwarded: upstream keeps its own format and the bridge owns the pixels. It IS
             # what a Cursor pseudo-rect must be encoded in, so the viewer's choice is remembered.
@@ -812,23 +864,6 @@ class HostScreenPipeline:
             except ProtocolError:
                 self._viewer_pixel_format = None
             self._queue_cursor()
-            return b""
-        if kind == ClientMessage.SET_ENCODINGS:
-            encodings = parse_set_encodings(msg)
-            if ENCODING_TIGHT not in encodings:
-                # Cannot happen in practice (we only proxy when Tight was offered), but never
-                # lurch into Raw frames the viewer did not ask for.
-                return b""
-            self.quality_level = quality_level_from_encodings(encodings)
-            self._viewer_wants_cursor = PSEUDO_CURSOR in encodings
-            return b""
-        if kind == ClientMessage.FRAMEBUFFER_UPDATE_REQUEST:
-            if len(msg) < 10:
-                raise ProtocolError("short FramebufferUpdateRequest")
-            incremental = msg[1]
-            self._viewer_credit = 1
-            if not incremental:
-                self._want_full = True
             return b""
         if kind == ClientMessage.POINTER:
             if len(msg) < 6:
@@ -845,6 +880,46 @@ class HostScreenPipeline:
             return b""  # never let a viewer resize the Mac's real console
         return msg
 
+    def _viewer_control_message(self, msg: bytes) -> bool:
+        """The PROXY-mode viewer messages the bridge consumes instead of forwarding.
+
+        ``True`` means handled (the caller returns ``b""``). SetEncodings chooses quality and the
+        extensions; EnableContinuousUpdates switches the picture from request-driven to pushed; a
+        FramebufferUpdateRequest keeps the request-driven credit, two deep so a pipelining client
+        never waits a whole round trip for its next answer.
+        """
+        kind = msg[0]
+        if kind == ClientMessage.SET_ENCODINGS:
+            encodings = parse_set_encodings(msg)
+            if ENCODING_TIGHT in encodings:  # otherwise: never lurch into frames it did not ask for
+                self.quality_level = quality_level_from_encodings(encodings)
+                self._viewer_wants_cursor = PSEUDO_CURSOR in encodings
+                self._supports_continuous = PSEUDO_CONTINUOUS_UPDATES in encodings
+                if not self._supports_continuous:
+                    # A viewer that no longer offers the extension cannot be pushed to; fall back
+                    # to request-per-frame rather than sending updates it may not expect.
+                    self._continuous = False
+            return True
+        if kind == ClientMessage.ENABLE_CONTINUOUS_UPDATES:
+            if len(msg) < 10:
+                raise ProtocolError("short EnableContinuousUpdates")
+            self._continuous = bool(msg[1]) and self._supports_continuous
+            if self._continuous:
+                # Frame pushes replace requests, so a leftover credit would deliver a stale frame
+                # from before the toggle. The next paint carries whatever is damaged since.
+                self._viewer_credit = 0
+                self._paused = False
+                self.request_next()
+            return True  # never upstream: screensharingd was not offered the extension
+        if kind == ClientMessage.FRAMEBUFFER_UPDATE_REQUEST:
+            if len(msg) < 10:
+                raise ProtocolError("short FramebufferUpdateRequest")
+            self._viewer_credit = min(MAX_VIEWER_REQUESTS_IN_FLIGHT, self._viewer_credit + 1)
+            if not msg[1]:
+                self._want_full = True
+            return True
+        return False
+
     def _can_proxy(self) -> bool:
         return (self.pixel_format is not None and self.pixel_format.usable()
                 and self.display is not None and self.display.rect is not None
@@ -853,6 +928,11 @@ class HostScreenPipeline:
     def _enter_proxy(self) -> None:
         self.mode = Mode.PROXY
         self._viewer_out.append(desktop_size_update(self.display.rect.w, self.display.rect.h))
+        if self._supports_continuous:
+            # Announce the extension AFTER the crop's DesktopSize: noVNC re-sends
+            # EnableContinuousUpdates with the new size on a resize, so the enable it sends in
+            # answer to this one already names the cropped rectangle.
+            self._viewer_out.append(end_of_continuous_updates())
         self._queue_cursor()
         self._upstream_out += upstream_set_encodings()
         self._request_full()
@@ -917,6 +997,7 @@ class HostScreenPipeline:
             # DesktopSize rect inside it re-arms a request of its own (the new crop), and that one
             # must not be cancelled by the bookkeeping below.
             answered = self._request_seq
+            self._updates_received += 1
             self._in_update = True
             try:
                 self._apply_update(message.update)
@@ -1119,7 +1200,7 @@ class HostScreenPipeline:
         nothing is outstanding). ``elapsed`` is for tests; production passes ``None``, and then a
         request that has not been written yet (``_request_sent_at is None``) is never re-sent.
         """
-        if self.mode is not Mode.PROXY or not self._request_outstanding:
+        if self.mode is not Mode.PROXY or not self._request_outstanding or self._paused:
             return b""
         if self.display is None or self.display.rect is None:
             return b""
@@ -1198,12 +1279,20 @@ class HostScreenPipeline:
         return out
 
     def take_frame(self) -> Optional[FramePlan]:
-        """Consume the viewer's credit and hand back the pixels to encode (thread-safe: copies)."""
+        """Consume the viewer's credit and hand back the pixels to encode (thread-safe: copies).
+
+        In continuous mode there is no credit to consume: the caller's paint tick is the only
+        throttle, and the frame carries every rect damaged since the previous one (so a slow
+        viewer loses intermediate frames, never resolution). While paused — nobody is watching the
+        pane — nothing is taken at all.
+        """
         if self._paints:
             # A caller that never drained `take_paints` (the offline pipeline tests do exactly
             # that) still gets correct pixels: settle them here, on this thread, before framing.
             self._flush_paints()
-        if self.mode is not Mode.PROXY or not self._viewer_credit or self.display is None:
+        if self.mode is not Mode.PROXY or self.display is None or self._paused:
+            return None
+        if not self._continuous and not self._viewer_credit:
             return None
         if self._want_full and not self._covered():
             return None  # hold the viewer's request until the display has been painted once
@@ -1215,7 +1304,8 @@ class HostScreenPipeline:
             rects = self._dirty.take()
             if not rects:
                 return None
-        self._viewer_credit = 0
+        if not self._continuous:
+            self._viewer_credit -= 1
         self._frames_sent += 1
         out = []
         for rect in rects:
@@ -1232,6 +1322,53 @@ class HostScreenPipeline:
         that replaced it is painted on the next pass instead of waiting for another request."""
         if plan.generation != self._generation and not self._viewer_credit:
             self._viewer_credit = 1
+
+    def set_paused(self, paused: bool) -> bool:
+        """Stop or resume the picture because nobody is watching the pane.
+
+        A hidden or minimised pane stays attached (the socket and the lease survive), so without
+        this it would keep the console's own RFB server answering one incremental request per
+        paint tick for a screen no human is looking at. Pausing drops the request queued for
+        upstream and forgets the outstanding one; resuming asks for a WHOLE frame first, because
+        the screen moved while nobody was watching and the crop's pixels are stale.
+
+        Returns whether the state actually changed, so the caller can flush only on a real edge.
+        """
+        paused = bool(paused)
+        if paused == self._paused:
+            return False
+        self._paused = paused
+        # A request sitting in the queue was built for a crop that is not being looked at; it must
+        # not reach the wire when the picture resumes.
+        self._upstream_out.clear()
+        self._request_outstanding = False
+        self._request_sent_at = None
+        if not paused and self.mode is Mode.PROXY:
+            self._want_full = True
+            self._request_full()
+        return True
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @property
+    def continuous(self) -> bool:
+        """Whether the viewer enabled continuous updates (frames are pushed, not requested)."""
+        return self._continuous
+
+    @property
+    def supports_continuous(self) -> bool:
+        return self._supports_continuous
+
+    @property
+    def pending_rects(self) -> int:
+        """Damage rects not yet encoded and sent: the viewer's picture backlog at this instant."""
+        return len(self._dirty)
+
+    @property
+    def updates_received(self) -> int:
+        return self._updates_received
 
     @property
     def frames_sent(self) -> int:
