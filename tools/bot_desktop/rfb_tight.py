@@ -517,6 +517,14 @@ CURSOR_HEIGHT = 18
 CURSOR_HOTSPOT = (0, 0)
 _CURSOR_BODY = ((0, 0), (0, 16), (4, 12), (7, 18), (9, 17), (6, 11), (11, 11))
 
+#: Cursor updates ONE viewer may be minted over its whole connection. A viewer needs one; a handful
+#: more covers a pixel-format change (and a change back). Every PROXY SetPixelFormat used to append
+#: another 916-byte Cursor update to the viewer queue while nothing upstream ever drains it, so a
+#: 400 KB flood held 18.3 MB (45.8x) for any authenticated viewer, watcher included. One pending
+#: slot plus this budget bounds both the held bytes and the resends; past it the pane's own dot
+#: cursor still gives the viewer a pointer.
+MAX_CURSOR_UPDATES = 8
+
 
 @lru_cache(maxsize=1)
 def cursor_rgba() -> bytes:
@@ -784,6 +792,8 @@ class HostScreenPipeline:
         self._init_consumed = False
         self._viewer_pixel_format: Optional[PixelFormat] = None  # what the VIEWER asked for
         self._viewer_wants_cursor = False
+        self._pending_cursor: Optional[bytes] = None  # the ONE cursor update not yet handed out
+        self._cursor_updates = 0        # cursor updates minted for this viewer (bounded)
 
         self._fb = None                # numpy (h, w, 3) for the selected display
         self._cover = None             # numpy bool tile grid
@@ -938,19 +948,30 @@ class HostScreenPipeline:
         self._request_full()
 
     def _queue_cursor(self) -> None:
-        """Send the viewer the bridge's pointer, once, if it asked for the Cursor pseudo-encoding.
+        """Hand the viewer the bridge's pointer — at most ONE pending, at most a few per viewer.
 
         The upstream stream carries Raw + CopyRect only, so no cursor shape ever arrives from
         screensharingd and noVNC hides the local pointer over the canvas until the server gives it
         one — so the pane had no pointer at all. The bridge mints the shape itself, in the viewer's
         own pixel format, with the hotspot in the rect header.
+
+        A SetPixelFormat is 20 bytes of client input; the Cursor update it used to append is 916
+        bytes the viewer queue never had to drain, so a viewer could hold 45x its own input (the
+        400 KB -> 18.3 MB probe). The slot is replaced, never appended: the viewer always gets the
+        newest format, and no more bytes are held than one update. After ``MAX_CURSOR_UPDATES``
+        the bridge stops minting — the pane's own dot cursor still shows a pointer.
         """
-        if not self._viewer_wants_cursor:
+        if not self._viewer_wants_cursor or self._cursor_updates >= MAX_CURSOR_UPDATES:
             return
         pixel_format = self._viewer_pixel_format or default_viewer_pixel_format()
         update = cursor_update(pixel_format)
-        if update is not None:
-            self._viewer_out.append(update)
+        if update is None:
+            # This format cannot express the shape: a cursor minted for the old one would be read
+            # with the wrong byte order now, so drop it rather than send those bytes.
+            self._pending_cursor = None
+            return
+        self._pending_cursor = update
+        self._cursor_updates += 1
 
     # ---- upstream side -------------------------------------------------------------------
 
@@ -1271,6 +1292,11 @@ class HostScreenPipeline:
 
     def take_viewer(self) -> list[bytes]:
         out, self._viewer_out = self._viewer_out, []
+        if self._pending_cursor is not None:
+            # The one cursor slot rides out with this drain and is gone: a flood of SetPixelFormat
+            # messages can replace it, never grow it.
+            out.append(self._pending_cursor)
+            self._pending_cursor = None
         return out
 
     def take_upstream(self) -> bytes:

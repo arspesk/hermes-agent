@@ -441,3 +441,74 @@ def test_a_retry_is_cut_from_the_current_crop_and_rides_alone(monkeypatch):
     assert request_rect(retry) == (0, 1440, 1280, 720), "the retry follows the selected display"
     assert len(retry) == 10, "only the retry: no queued bytes ride along"
     assert pipeline.take_upstream() == b""
+# ---- security L5: the injected cursor is bounded per viewer --------------------------------------
+#
+# Each PROXY SetPixelFormat used to append another 916-byte Cursor update to the viewer queue and
+# nothing upstream ever drains it, so 400 KB of 20-byte messages held 18.3 MB (45.8x) for any
+# authenticated viewer, watcher included. The fix keeps ONE pending cursor and a small per-viewer
+# budget, so the queue is bounded no matter how often (or how variously) the viewer asks.
+
+
+def pixel_format_message(pixel_format: rt.PixelFormat) -> bytes:
+    """A SetPixelFormat (client message 0): 4 bytes of padding, then the 16-byte format."""
+    return b"\x00\x00\x00\x00" + struct.pack(
+        ">BBBBHHHBBBxxx", pixel_format.bpp, pixel_format.depth, pixel_format.big_endian,
+        pixel_format.true_colour, pixel_format.red_max, pixel_format.green_max,
+        pixel_format.blue_max, pixel_format.red_shift, pixel_format.green_shift,
+        pixel_format.blue_shift)
+
+
+LITTLE_RGB = rt.default_viewer_pixel_format()
+BIG_ENDIAN_RGB = rt.PixelFormat(32, 24, 1, 1, 255, 255, 255, 0, 8, 16)
+BLUE_FIRST = rt.PixelFormat(32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
+
+
+def test_a_pixel_format_flood_queues_at_most_one_cursor_update():
+    """L5: 20 bytes in must not buy a held 916-byte update per message (the 400 KB probe)."""
+    pipeline = ready_pipeline(2, 1, -260, 7, 16, 0, -26, -239)
+    pipeline.take_viewer()
+    message = pixel_format_message(LITTLE_RGB)
+    for _ in range(400):
+        pipeline.client_message(message)
+
+    frames = pipeline.take_viewer()
+    cursor_bytes = sum(len(frame) for frame in _cursor_frames(frames))
+    assert cursor_bytes <= len(rt.cursor_update(LITTLE_RGB)), (
+        f"{cursor_bytes} cursor bytes were held for 400 SetPixelFormat messages")
+
+
+def test_the_same_pixel_format_is_never_re_minted_without_bound():
+    """An unchanged format may be re-sent, but never once per message for ever."""
+    pipeline = ready_pipeline(2, 1, -260, 7, 16, 0, -26, -239)
+    pipeline.take_viewer()
+    message = pixel_format_message(LITTLE_RGB)
+
+    delivered = []
+    for _ in range(50):
+        pipeline.client_message(message)
+        delivered.extend(_cursor_frames(pipeline.take_viewer()))
+    assert len(delivered) <= rt.MAX_CURSOR_UPDATES
+
+
+def test_a_pixel_format_change_still_moves_the_cursor_to_the_new_format():
+    """The bound must not cost a real format change its cursor."""
+    pipeline = ready_pipeline(2, 1, -260, 7, 16, 0, -26, -239)
+    pipeline.take_viewer()
+
+    pipeline.client_message(pixel_format_message(BLUE_FIRST))
+    (update,) = _cursor_frames(pipeline.take_viewer())
+    assert update == rt.cursor_update(BLUE_FIRST), "the update is minted in the viewer's new format"
+
+
+def test_cursor_updates_per_viewer_are_capped():
+    """L5: alternating formats must not buy one minted cursor per message, for ever."""
+    pipeline = ready_pipeline(2, 1, -260, 7, 16, 0, -26, -239)
+    pipeline.take_viewer()
+
+    formats = (BLUE_FIRST, BIG_ENDIAN_RGB)
+    delivered = 0
+    for index in range(40):
+        pipeline.client_message(pixel_format_message(formats[index % 2]))
+        delivered += len(_cursor_frames(pipeline.take_viewer()))
+    assert delivered <= rt.MAX_CURSOR_UPDATES, (
+        f"{delivered} cursor updates were minted for one viewer")
