@@ -122,16 +122,19 @@ def test_a_pane_that_shows_again_repaints_a_whole_frame_and_asks_once():
     assert first is not None and first.full is True
 
     pipeline.set_paused(True)
-    pipeline.take_upstream()
+    assert pipeline.take_upstream() == b"", "the pause wrote upstream"
     assert pipeline.take_frame() is None
 
     assert pipeline.set_paused(False) is True
-    # The resume itself writes nothing; the tick asks, once, for a whole frame.
-    assert pipeline.take_upstream() == b""
+    # The control path never writes upstream (L9). The resume arms ONE whole-frame ask, which the
+    # paint tick makes on its next pass — through the single-outstanding gate, because the request
+    # the hidden period abandoned may still be owed an answer a static screen will hold.
+    assert pipeline.take_upstream() == b"", "the resume wrote upstream from the control path"
     pipeline.request_next()
     request = pipeline.take_upstream()
     assert len(request) == 10 and request[0] == rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST
     assert request[1] == 0, "after a pause the next ask must be a whole frame"
+    pipeline.request_sent()
     pipeline.request_next()
     assert pipeline.take_upstream() == b"", "the same tick asked twice"
 
@@ -579,148 +582,55 @@ def test_a_throttled_viewer_paints_fresh_frames_and_a_fast_one_is_unaffected(tmp
 
 # ---- 5. queued upstream work survives chunks that ask for nothing --------------------------------
 
-def test_queued_upstream_work_survives_a_chunk_that_asks_for_nothing():
-    pipeline = _ready_pipeline(offer_continuous=True)
-    state = {"writer": None, "queued": b"", "generation": pipeline.generation}
-    _apply(pipeline, RECT, (1, 2, 3), drain=False)
-    display._stash_upstream(state, pipeline)
-    queued = state["queued"]
-    assert queued[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST])
-
-    # A chunk that completes no message (a TCP split through an update) must not replace what is
-    # queued: the old assignment wiped the request the paint tick had not written yet, and the
-    # pipeline then waited for an answer to a request that never left the process.
-    pipeline.feed_server(b"\x00\x00")
-    display._stash_upstream(state, pipeline)
-    assert state["queued"] == queued, "a partial chunk wiped the request the tick had not written"
-
-    # Same for a complete message that asks for nothing new.
-    pipeline.feed_server(_empty_update())
-    display._stash_upstream(state, pipeline)
-    assert state["queued"] != b"", "a damage-free answer emptied the upstream queue"
-
-
-def test_queued_upstream_work_is_dropped_when_the_display_generation_changes():
+def test_a_chunk_that_asks_for_nothing_keeps_the_request_the_tick_has_not_written():
     pipeline = _ready_pipeline(offer_continuous=False)
-    _apply(pipeline, RECT, (1, 2, 3), drain=False)
-    state = {"writer": None, "queued": b"", "generation": pipeline.generation}
-    display._stash_upstream(state, pipeline)
-    stale = state["queued"]
-    assert stale[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST])
+    _apply(pipeline, rt.Rect(0, 0, 32, 32), (1, 2, 3), drain=False)
+    assert pipeline.requests_in_flight == 1
+
+    # A chunk that completes no message (a TCP split through an update) must not disturb what is
+    # queued: the bridge no longer drains requests in its reader at all, so the request simply
+    # stays in the pipeline until the paint tick writes it.
+    pipeline.feed_server(b"\x00\x00")
+    assert pipeline.requests_in_flight == 1, "a partial chunk dropped the queued request"
+    # Same for a complete answer that asks for nothing new.
+    pipeline.feed_server(_empty_update())
+    assert pipeline.requests_in_flight == 1, "a damage-free answer dropped the queued request"
+    assert pipeline.take_upstream()[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST])
+
+
+def test_a_display_switch_drops_the_request_cut_for_the_old_crop():
+    pipeline = _ready_pipeline(offer_continuous=False)
+    _apply(pipeline, rt.Rect(0, 0, 32, 32), (1, 2, 3), drain=False)
+    assert pipeline.requests_in_flight == 1
 
     generation_before = pipeline.generation
     assert pipeline.select_display(7) is True  # the display already streamed: a no-op
     assert pipeline.generation == generation_before
 
-    # A real switch to a second display bumps the generation and queues the new crop's request.
+    # A real switch to a second display bumps the generation, forgets the old crop's request and
+    # queues a whole-frame ask for the new one.
     from tools.bot_desktop.display_layout import DisplayInfo
     pipeline._displays = pipeline._displays + [DisplayInfo(
         id=9, name="Second", main=False, x=0, y=0, w=64, h=64, pixel_w=64, pixel_h=64,
         rect=rt.Rect(0, 0, 64, 64))]
     assert pipeline.select_display(9) is True
     assert pipeline.generation != generation_before
-    display._stash_upstream(state, pipeline)
-    assert state["generation"] == pipeline.generation
-    assert state["queued"] != stale, "bytes cut for the old crop were kept"
-    assert state["queued"][:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST])
+    request = pipeline.take_upstream()
+    assert len(request) == 10, "exactly the new crop's request, no leftovers from the old one"
+    assert request[0] == rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST
+    assert request[1] == 0, "a switch asks for a whole frame"
+    assert struct.unpack(">HH", request[6:10]) == (64, 64), "the request names the old crop"
 
 
-# ---- 6. one capture and one encode per display, however many viewers watch it (#924) -------------
-
-
-def test_two_viewers_on_one_display_share_one_capture_and_one_encode(tmp_path, monkeypatch):
-    """#924: the second viewer on a display must not double the upstream requests or the encodes.
-
-    The reviewer measured 44 requests + 44 encodes at steady state for one viewer, and 88 + 88 for
-    two on the same display. Sharing the picture means the oldest active viewer owns the capture;
-    the other forwards the exact bytes it encodes. Both keep their own upstream connection — that
-    is where their handshake and input live — but only one of them asks for frames.
-    """
-    screen = _Screen("full")
-    first = _Viewer()
-    second = _Viewer()
-    encodes = {"count": 0}
-    real_encode = display.encode_frame
-
-    def counting_encode(*args, **kwargs):
-        encodes["count"] += 1
-        return real_encode(*args, **kwargs)
-
-    monkeypatch.setattr(display, "encode_frame", counting_encode)
-    result: dict = {}
-
-    async def run() -> None:
-        running = await asyncio.start_server(screen.serve, "127.0.0.1", 0)
-        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
-        bridges = [
-            asyncio.create_task(display._bridge(viewer, {"hermes_home": str(tmp_path),
-                                                         "viewer_id": name}))
-            for viewer, name in ((first, "a"), (second, "b"))
-        ]
-        try:
-            await first.handshake()
-            await second.handshake()
-            first.opening(offer_continuous=True)
-            second.opening(offer_continuous=True)
-            assert await first.negotiate(), "the first viewer never negotiated continuous updates"
-            assert await second.negotiate(), "the second viewer never negotiated continuous updates"
-            await asyncio.sleep(0.4)  # let the join settle and the first full frame land
-            consumers = [asyncio.create_task(viewer.consume(0.0, ack=True))
-                         for viewer in (first, second)]
-            _count_requests(screen)          # everything up to the window is warm-up
-            _count_requests(screen)
-            encodes["count"] = 0
-            first.consumed.clear()
-            second.consumed.clear()
-            await asyncio.sleep(2.0)
-            for consumer in consumers:
-                consumer.cancel()
-            await asyncio.gather(*consumers, return_exceptions=True)
-            result["requests"] = _count_requests(screen)
-            result["encodes"] = encodes["count"]
-            result["frames_a"] = [item[1] for item in first.consumed if _is_frame(item[1])]
-            result["frames_b"] = [item[1] for item in second.consumed if _is_frame(item[1])]
-            result["connections"] = screen.connections
-        finally:
-            first.disconnect(1000)
-            second.disconnect(1000)
-            await asyncio.gather(*bridges, return_exceptions=True)
-            running.close()
-            await running.wait_closed()
-            if screen.handlers:
-                await asyncio.wait_for(asyncio.gather(*screen.handlers, return_exceptions=True), 5)
-
-    asyncio.run(run())
-    _assert_clean(screen, first)
-    _assert_clean(screen, second)
-
-    frames_a = len(result["frames_a"])
-    frames_b = len(result["frames_b"])
-    assert result["connections"] == 2, "each viewer keeps its own connection (handshake and input)"
-    assert frames_a >= 10, f"the first viewer painted only {frames_a} frames in 2 s"
-    assert frames_b >= 10, f"the second viewer painted only {frames_b} frames in 2 s"
-
-    # One upstream request stream: 15 fps for 2 s is ~30, and two independent streams would be ~60.
-    assert result["requests"] <= frames_a * 1.3, (
-        f"{result['requests']} upstream requests for {frames_a} frames on one display: the second "
-        f"viewer is asking for its own copy")
-    # One encode per frame, not one per viewer.
-    assert result["encodes"] <= frames_a * 1.3, (
-        f"{result['encodes']} encodes for {frames_a} frames on one display: every frame is being "
-        f"encoded once per viewer")
-    # The second viewer forwards the SAME bytes (at most one extra full frame while it joins).
-    shared_only = set(result["frames_b"]) - set(result["frames_a"])
-    assert len(shared_only) <= 1, (
-        f"{len(shared_only)} of the second viewer's frames were encoded on its own connection; it "
-        f"must forward the first viewer's bytes")
+# ---- 6. two viewers on one display are independent -----------------------------------------------
 
 
 def test_a_throttled_reader_does_not_drag_the_healthy_viewer_on_its_display(tmp_path, monkeypatch):
     """The review's item 3, on one display: a slow reader must not cost the fast one its rate.
 
-    Sharing one capture must not couple the viewers: the owner keeps encoding at its own cap, the
-    slow reader's queue holds at most MAX_FRAMES_IN_FLIGHT whole frames (dropping them re-syncs it
-    with a full frame), and the healthy viewer's frames keep arriving at the paint budget.
+    Every viewer has its own upstream pipeline (capture, request stream, encode, credit-gated
+    queue), so neither viewer's read speed, acks or pause state can gate the other's picture. The
+    healthy viewer must stay at the cap while the 250 ms reader keeps a bounded frame age.
     """
     screen = _Screen("full")
     fast = _Viewer()
@@ -795,55 +705,3 @@ def test_a_throttled_reader_does_not_drag_the_healthy_viewer_on_its_display(tmp_
         f"({len(result['fast'])} frames in 2 s): the slow reader is dragging it")
     assert len(result["slow"]) >= 3, (
         f"the throttled viewer painted only {len(result['slow'])} frames in 2 s at 250 ms/read")
-
-
-def test_a_follower_takes_the_capture_over_when_the_owner_leaves(tmp_path, monkeypatch):
-    """Closing the tab that owned the picture must not take the other viewer's picture with it."""
-    screen = _Screen("full")
-    first = _Viewer()
-    second = _Viewer()
-    result: dict = {}
-
-    async def run() -> None:
-        running = await asyncio.start_server(screen.serve, "127.0.0.1", 0)
-        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
-        bridges = [
-            asyncio.create_task(display._bridge(viewer, {"hermes_home": str(tmp_path),
-                                                         "viewer_id": name}))
-            for viewer, name in ((first, "a"), (second, "b"))
-        ]
-        try:
-            await first.handshake()
-            await second.handshake()
-            first.opening(offer_continuous=True)
-            second.opening(offer_continuous=True)
-            assert await first.negotiate()
-            assert await second.negotiate()
-            consumer = asyncio.create_task(second.consume(0.0, ack=True))
-            await asyncio.sleep(0.6)
-            assert [item for item in second.consumed if _is_frame(item[1])], "the follower never painted"
-            second.consumed.clear()
-            first.disconnect(1000)  # the owner's tab closes: the follower must take over
-            await asyncio.sleep(1.2)
-            consumer.cancel()
-            await asyncio.gather(consumer, return_exceptions=True)
-            result["after"] = [item[1] for item in second.consumed if _is_frame(item[1])]
-            result["connections"] = screen.connections
-        finally:
-            first.disconnect(1000)
-            second.disconnect(1000)
-            await asyncio.gather(*bridges, return_exceptions=True)
-            running.close()
-            await running.wait_closed()
-            if screen.handlers:
-                await asyncio.wait_for(asyncio.gather(*screen.handlers, return_exceptions=True), 5)
-
-    asyncio.run(run())
-    _assert_clean(screen, first)
-    _assert_clean(screen, second)
-
-    assert len(result["after"]) >= 6, (
-        f"the surviving viewer painted {len(result['after'])} frames after the owner left: the "
-        f"capture did not move to it")
-    assert result["connections"] == 2, "the survivor redialled the console instead of taking over"
-

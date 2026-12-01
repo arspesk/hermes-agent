@@ -435,7 +435,9 @@ def test_a_retry_is_cut_from_the_current_crop_and_rides_alone(monkeypatch):
     pipeline = ready_pipeline(3)
 
     assert pipeline.select_display(2) is True   # the switch queues display 2's request
-    pipeline.request_sent()                     # and the bridge writes it
+    queued = pipeline.take_upstream()           # and the bridge writes it
+    assert request_rect(queued) == (0, 1440, 1280, 720)
+    pipeline.request_sent()
     retry = pipeline.watch_request()            # its answer never came
 
     assert request_rect(retry) == (0, 1440, 1280, 720), "the retry follows the selected display"
