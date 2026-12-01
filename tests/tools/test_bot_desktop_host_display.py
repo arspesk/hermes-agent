@@ -194,9 +194,15 @@ class _Ws:
         self.incoming.put_nowait({"type": "websocket.disconnect", "code": code})
 
     async def handshake(self):
-        assert await asyncio.wait_for(self.outgoing.get(), 5) == _VERSION + b"\x01\x01"
-        self.send(_VERSION + b"\x01")
-        assert await asyncio.wait_for(self.outgoing.get(), 5) == b"\0" * 4
+        """The viewer side of the bridge's LOCK-STEP handshake (e3ab34b22a): the banner alone, the
+        security list only after our version, the result only after our selection, then ClientInit.
+        Pipelining these deadlocks noVNC 1.7 and this fixture modelled it, so the bridge's ClientInit
+        never arrived and the fake server saw a closed socket instead."""
+        assert await asyncio.wait_for(self.outgoing.get(), 5) == _VERSION
+        self.send(_VERSION)
+        assert await asyncio.wait_for(self.outgoing.get(), 5) == b"\x01\x01"  # one type: None
+        self.send(b"\x01")
+        assert await asyncio.wait_for(self.outgoing.get(), 5) == b"\0" * 4  # security result
         self.send(b"\x01" + _UPDATE)  # ClientInit then the first update request
 
 
