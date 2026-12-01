@@ -45,14 +45,17 @@ logger = logging.getLogger("agent.conversation_loop")
 
 # A provider-requested pause longer than 30 seconds is no longer an interactive
 # retry.  When another provider is configured, prefer it over parking the
-# conversation.  Short throttles still retain credential-pool recovery and
-# same-provider retries.
+# conversation.  A same-provider credential-pool rotation still gets the first
+# chance while the pool has another usable entry; only a pool with nowhere to
+# rotate defers straight to the eager failover.  Short throttles retain
+# credential-pool recovery and same-provider retries exactly as before.
 _LONG_RATE_LIMIT_RETRY_AFTER_SECONDS = 30.0
 
 
 def _prefer_fallback_over_long_retry(agent: Any, api_error: Exception, classified: Any) -> bool:
     """True for a rate limit whose provider-declared wait exceeds the interactive ceiling while
-    a fallback is still pending: skip credential-pool recovery and fail over eagerly."""
+    a fallback is still pending: the turn must not park waiting it out. Credential-pool rotation
+    runs first when the pool has another usable entry (see ``recover_after_classification``)."""
     from agent.retry_utils import provider_retry_after_seconds
 
     if classified.reason != FailoverReason.rate_limit:
@@ -683,7 +686,7 @@ def recover_after_classification(
     strip → Anthropic OAuth 1M-beta disable → per-provider 401 credential refresh →
     format-recovery strips.
     Returns ``(retry_now, recovered_with_pool)``; the latter feeds the Nous rate-limit guard."""
-    from agent.conversation_loop import _is_nous_inference_route
+    from agent.conversation_loop import _is_nous_inference_route, _ra
 
     # The credit-limited 402 clamp runs before pool rotation, which would bench a credential
     # that still has credit. A ``reasoning.context`` 400 is classified reasoning_mandatory, whose rung
@@ -716,12 +719,20 @@ def recover_after_classification(
             _vlines(agent, "🔐 Nous paid access verified — refreshed runtime credentials and retrying request...")
             return True, False
 
-    # A long provider-requested wait with a fallback pending skips pool recovery: the
-    # eager failover in route_classified_error takes it instead.
+    # Credential-pool rotation gets the first chance even on a long provider wait: U4 used
+    # to skip it whenever a fallback was pending, so a second same-provider account was
+    # never tried. A pool with nowhere to rotate still defers to the eager failover in
+    # route_classified_error, so the turn never parks. When rotation is tried on such a
+    # wait it rotates immediately — the rotate-after-one-retry ladder would park the turn
+    # for the whole window.
+    _long_retry = _prefer_fallback_over_long_retry(agent, api_error, classified)
     recovered_with_pool = False
-    if not _prefer_fallback_over_long_retry(agent, api_error, classified):
+    if not _long_retry or _ra()._pool_may_recover_from_rate_limit(
+        getattr(agent, "_credential_pool", None)
+    ):
         recovered_with_pool, _retry.has_retried_429 = agent._recover_with_credential_pool(
-            status_code=status_code, has_retried_429=_retry.has_retried_429,
+            status_code=status_code,
+            has_retried_429=True if _long_retry else _retry.has_retried_429,
             classified_reason=classified.reason, error_context=_pool_error_context(agent, classified, error_context),
             billing_unverified=classified.billing_unverified,
         )
@@ -1995,9 +2006,10 @@ def route_classified_error(
         or (_is_transport_failure and retry_count >= 2)
     ) and not (getattr(classified, "error_context", None) or {}).get("usage_window")  # never switch models on a plan limit
     if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
-        # No eager fallback while credential pool rotation may recover. Exception: an
-        # upstream-aggregator 429 — the pool can't help, always fall back.
-        # Fixes #11314.
+        # No eager fallback while credential pool rotation may recover (it has already been
+        # tried on a long wait — a long retry with a fallback pending always falls over here
+        # rather than parking). Exception: an upstream-aggregator 429 — the pool can't help,
+        # always fall back. Fixes #11314.
         _is_upstream = classified.reason == FailoverReason.upstream_rate_limit
         pool_may_recover = (
             False if (_is_upstream or _prefer_fallback_over_long_retry(agent, api_error, classified))

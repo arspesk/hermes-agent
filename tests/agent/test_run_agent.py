@@ -1807,9 +1807,9 @@ class TestRetryAfterCap:
     def test_long_retry_after_prefers_fallback_for_every_provider(
         self, agent, provider
     ):
-        """A multi-credential pool must not park a turn for minutes when a
-        fallback provider is ready, regardless of which provider returned the
-        rate limit."""
+        """A pool with no usable rotation target must not park a turn for
+        minutes when a fallback provider is ready, regardless of which
+        provider returned the rate limit."""
 
         class _RateLimitError(Exception):
             status_code = 429
@@ -1828,7 +1828,9 @@ class TestRetryAfterCap:
 
         pool = MagicMock()
         pool.entries.return_value = [MagicMock(), MagicMock()]
-        pool.has_available.return_value = True
+        # Every entry is benched: there is nowhere to rotate, so the eager
+        # failover is the only way to keep the turn moving.
+        pool.has_available.return_value = False
         agent.provider = provider
         agent._credential_pool = pool
         agent._fallback_chain = [{"provider": "openai", "model": "fallback"}]
@@ -1850,6 +1852,124 @@ class TestRetryAfterCap:
         # v0.22.0 also forwards the provider's ``reset_at`` to the fallback switch.
         activate.assert_called_once()
         assert activate.call_args.kwargs["reason"] == FailoverReason.rate_limit
+        self._assert_no_backoff_sleep(sleep)
+
+    @staticmethod
+    def _long_wait_usage_limit_error():
+        """A Codex-style usage-limit 429 carrying a multi-minute Retry-After."""
+
+        class _UsageLimitError(Exception):
+            status_code = 429
+            response = SimpleNamespace(headers={"retry-after": "300"})
+            body = {
+                "error": {
+                    "type": "usage_limit_reached",
+                    "message": "You've hit your usage limit. Try again at 3:00 PM.",
+                }
+            }
+
+            def __str__(self):
+                return "Error code: 429 - Rate limit exceeded."
+
+        return _UsageLimitError()
+
+    def _run_long_wait_with_pool(self, agent, pool, pool_result):
+        """Drive one long-wait 429 through the turn loop; record recovery order."""
+        responses = [self._long_wait_usage_limit_error(), _mock_response(content="Recovered")]
+
+        def _fake_api_call(api_kwargs):
+            result = responses.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        agent._credential_pool = pool
+        agent._fallback_chain = [{"provider": "openai", "model": "fallback"}]
+        agent._fallback_index = 0
+        agent._interruptible_api_call = _fake_api_call
+        agent._persist_session = lambda *args, **kwargs: None
+        agent._save_trajectory = lambda *args, **kwargs: None
+
+        calls = []
+
+        def _recover_pool(**kwargs):
+            calls.append("pool")
+            return pool_result
+
+        def _activate_fallback(**kwargs):
+            calls.append("fallback")
+            return True
+
+        with (
+            patch.object(agent, "_recover_with_credential_pool", side_effect=_recover_pool) as recover_pool,
+            patch.object(agent, "_try_activate_fallback", side_effect=_activate_fallback) as activate,
+            patch("run_agent.time.sleep") as sleep,
+        ):
+            result = agent.run_conversation("hello")
+        return result, calls, recover_pool, activate, sleep
+
+    def test_long_retry_after_rotates_same_provider_pool_before_fallback(self, agent):
+        """A second same-provider account is tried before the fallback chain.
+
+        Regression: U4 skipped credential-pool recovery whenever a 429 carried a
+        long Retry-After, so a healthy second account in the same pool (the Codex
+        ``finturf`` entry) was never used and the turn jumped providers.
+        """
+        pool = MagicMock()
+        pool.entries.return_value = [MagicMock(), MagicMock()]
+        pool.has_available.return_value = True
+
+        result, calls, recover_pool, activate, sleep = self._run_long_wait_with_pool(
+            agent, pool, (True, False)
+        )
+
+        assert result["completed"] is True
+        assert result["final_response"] == "Recovered"
+        # Rotation is the only recovery attempted: the same-provider account serves it.
+        assert calls == ["pool"]
+        activate.assert_not_called()
+        # A long wait rotates on the first pass instead of retrying the benched account.
+        assert recover_pool.call_args.kwargs["has_retried_429"] is True
+        assert recover_pool.call_args.kwargs["classified_reason"] == FailoverReason.rate_limit
+        self._assert_no_backoff_sleep(sleep)
+
+    def test_long_retry_after_falls_back_when_no_other_pool_entry_is_usable(self, agent):
+        """The other account is exhausted/benched: keep U4's eager failover."""
+        from agent.credential_pool import STATUS_EXHAUSTED
+
+        benched = MagicMock()
+        benched.last_status = STATUS_EXHAUSTED
+        pool = MagicMock()
+        pool.entries.return_value = [MagicMock(), benched]
+        pool.has_available.return_value = True
+
+        result, calls, recover_pool, activate, sleep = self._run_long_wait_with_pool(
+            agent, pool, (False, True)
+        )
+
+        assert result["completed"] is True
+        assert result["final_response"] == "Recovered"
+        # Rotation is attempted before the fallback, never after it.
+        assert calls == ["pool", "fallback"]
+        recover_pool.assert_called_once()
+        activate.assert_called_once()
+        self._assert_no_backoff_sleep(sleep)
+
+    def test_long_retry_after_falls_back_from_a_single_entry_pool(self, agent):
+        """A single credential has nowhere to rotate: fail over eagerly."""
+        pool = MagicMock()
+        pool.entries.return_value = [MagicMock()]
+        pool.has_available.return_value = True
+
+        result, calls, recover_pool, activate, sleep = self._run_long_wait_with_pool(
+            agent, pool, (False, True)
+        )
+
+        assert result["completed"] is True
+        assert result["final_response"] == "Recovered"
+        assert calls == ["fallback"]
+        recover_pool.assert_not_called()
+        activate.assert_called_once()
         self._assert_no_backoff_sleep(sleep)
 
     @pytest.mark.parametrize("retry_after", ["15", "30"])
