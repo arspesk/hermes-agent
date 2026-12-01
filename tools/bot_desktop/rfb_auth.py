@@ -101,23 +101,41 @@ async def authenticate(reader, writer, password: str) -> None:
 
 
 class ViewerHandshake:
-    """Strip the viewer's version and None selection before the post-auth input filter."""
+    """Strip the viewer's version and None selection before the post-auth input filter.
 
-    greeting = _VERSION + b"\x01\x01"
+    Lock-step like a real RFB 3.8 server: the version banner alone, the security list only after the
+    viewer's version, the result only after its selection. Sending the list with the banner deadlocks
+    noVNC 1.7: ``_negotiateProtocolVersion`` returns falsy, so the rest of that frame sits unread
+    until a next frame that never comes (the viewer hangs on "Connecting", nothing logged).
+    """
+
+    greeting = _VERSION
+    _SECURITY_LIST = b"\x01\x01"  # one type: None (the bridge already authenticated upstream)
+    _SECURITY_OK = b"\0\0\0\0"
 
     def __init__(self):
         self._buffer = bytearray()
+        self._version_seen = False
         self.done = False
 
     def feed(self, chunk: bytes) -> tuple[bytes, bytes]:
         if self.done:
             return b"", chunk
         self._buffer.extend(chunk)
-        if len(self._buffer) < 13:
-            return b"", b""
-        if self._buffer[:13] != _VERSION + b"\x01":
+        reply = b""
+        if not self._version_seen:
+            if len(self._buffer) < 12:
+                return b"", b""
+            if bytes(self._buffer[:12]) != _VERSION:
+                raise ValueError("invalid viewer RFB handshake")
+            del self._buffer[:12]
+            self._version_seen = True
+            reply += self._SECURITY_LIST
+        if not self._buffer:
+            return reply, b""
+        if self._buffer[0] != 1:
             raise ValueError("invalid viewer RFB handshake")
         self.done = True
-        payload = bytes(self._buffer[13:])
+        payload = bytes(self._buffer[1:])
         self._buffer.clear()
-        return b"\0\0\0\0", payload
+        return reply + self._SECURITY_OK, payload

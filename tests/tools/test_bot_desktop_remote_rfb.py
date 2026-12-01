@@ -62,10 +62,13 @@ class _Ws:
         self.incoming.put_nowait({"type": "websocket.disconnect", "code": code})
 
     async def handshake(self):
-        assert await asyncio.wait_for(self.outgoing.get(), 5) == _VERSION + b"\x01\x01"
+        # Lock-step like noVNC: the banner alone, then nothing is sent until the server answers.
+        assert await asyncio.wait_for(self.outgoing.get(), 5) == _VERSION
         # Exercise arbitrary WS fragmentation, including coalesced ClientInit and a request.
-        for byte in _VERSION + b"\x01":
+        for byte in _VERSION:
             self.send(bytes([byte]))
+        assert await asyncio.wait_for(self.outgoing.get(), 5) == b"\x01\x01"
+        self.send(b"\x01")
         assert await asyncio.wait_for(self.outgoing.get(), 5) == b"\0" * 4
         self.send(b"\0" + _UPDATE)  # Exclusive is rewritten to shared.
 
@@ -606,3 +609,26 @@ def test_remote_screen_refuses_local_driver_after_lease_but_does_not_fence_mcp(t
         result = json.loads(handle_computer_use({"action": action, "coordinate": [1, 1]}))
         assert result["code"] == "remote_screen_not_drivable"
         assert "gateway host" in result["error"] and "different display" in result["error"]
+
+
+def test_viewer_handshake_is_lock_step_for_novnc():
+    """noVNC 1.7 reads the banner, answers, and stops parsing that frame: a security list bundled
+    with the banner is never read, so the viewer deadlocks on "Connecting". The list must follow
+    the viewer's version, and the result its selection."""
+    from tools.bot_desktop.rfb_auth import ViewerHandshake
+
+    hs = ViewerHandshake()
+    assert hs.greeting == _VERSION
+    assert hs.feed(_VERSION[:5]) == (b"", b"")
+    assert hs.feed(_VERSION[5:]) == (b"\x01\x01", b"")
+    assert not hs.done
+    assert hs.feed(b"\x01" + b"\x01rest") == (b"\0\0\0\0", b"\x01rest")
+    assert hs.done
+    assert hs.feed(b"more") == (b"", b"more")
+
+    coalesced = ViewerHandshake()  # a client that pipelines version + selection still works
+    assert coalesced.feed(_VERSION + b"\x01\x01") == (b"\x01\x01\0\0\0\0", b"\x01")
+
+    for bad in (b"RFB 003.003\n", _VERSION + b"\x02"):
+        with pytest.raises(ValueError):
+            ViewerHandshake().feed(bad)
