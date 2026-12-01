@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import os
 import tempfile
+import threading
 
 from hermes_cli.web_routers import display
 from tests.bot_desktop_lease import reset_lease
@@ -207,3 +208,104 @@ def test_drop_queued_input_leaves_the_stream_alone_when_no_input_is_queued():
     parser.drop_queued_input()
     assert parser.feed(encodings[4:]) == encodings
     assert parser.feed(fresh) == fresh
+
+
+def test_an_input_message_keeps_the_generation_its_first_byte_arrived_in():
+    """The epoch travels with the bytes: a keystroke whose framing started under one generation stays
+    tagged with THAT generation when the rest of it arrives after a handoff and a re-acquire, while a
+    message that starts in the later chunk carries the later generation."""
+    parser = RfbClientFilter(lambda: True)
+    assert [f.epoch for f in parser.feed_frames(_HANDSHAKE, epoch=1)] == [None]
+    stale, fresh = key_event(0x41), key_event(0x42)
+    assert parser.feed_frames(stale[:3], epoch=1) == []
+    frames = parser.feed_frames(stale[3:] + fresh, epoch=3)
+    assert [(f.data, f.is_input, f.epoch) for f in frames] == [(stale, True, 1), (fresh, True, 3)]
+
+
+class _RecordingWriter:
+    def __init__(self) -> None:
+        self.data = bytearray()
+
+    def write(self, data: bytes) -> None:
+        self.data += data
+
+
+def test_only_a_current_generation_from_the_holder_is_written(tmp_path):
+    """Normal-input control for the handoff regression below: with the authority free, a key tagged
+    with the live generation is written; the same key tagged with the previous generation, or from
+    another viewer, is not."""
+    from tools.bot_desktop.rfb_filter import Frame
+
+    home = str(tmp_path / "profile")
+    lease._write(lease._path(home), lease.Lease(holder=lease.HUMAN, viewer_id="desk-1", epoch=7))
+
+    writer = _RecordingWriter()
+    assert display._write_frames(writer, [Frame(key_event(0x41), True, 7)],
+                                 profile_key=home, viewer_id="desk-1") is True
+    assert bytes(writer.data) == key_event(0x41)
+
+    writer = _RecordingWriter()
+    assert display._write_frames(writer, [Frame(key_event(0x42), True, 6)],
+                                 profile_key=home, viewer_id="desk-1") is False
+    assert bytes(writer.data) == b""
+
+    writer = _RecordingWriter()
+    assert display._write_frames(writer, [Frame(key_event(0x43), True, 7)],
+                                 profile_key=home, viewer_id="desk-2") is False
+    assert bytes(writer.data) == b""
+
+
+async def _no_input_crosses_a_handoff_landing_mid_enqueue(home: str) -> None:
+    async with _bridge(home) as (ws, xvnc):
+        ws.push(_HANDSHAKE)
+        await _wait_for(lambda: bytes(xvnc.data) == _HANDSHAKE, xvnc)
+
+        holding, release = threading.Event(), threading.Event()
+
+        def other_process() -> None:
+            # Exactly what lease.acquire() takes before it replaces the lease file: while this lock is
+            # held no epoch can be proven, and the bridge must not forward the input it just parsed.
+            with lease._locked(lease._path(home)):
+                holding.set()
+                release.wait(5)
+                lease._write(lease._path(home),
+                             lease.Lease(holder=lease.HUMAN, viewer_id="desk-2", epoch=2))
+
+        thread = threading.Thread(target=other_process, daemon=True)
+        thread.start()
+        assert await asyncio.to_thread(holding.wait, 5)
+        try:
+            ws.push(key_event(0x41) + _UPDATE_REQUEST)
+            # The request is not gated: it arriving alone means the key did not reach Xvnc while no
+            # epoch could be proven. On the round-1 head the key was written here regardless.
+            await _wait_for(lambda: bytes(xvnc.data) == _HANDSHAKE + _UPDATE_REQUEST, xvnc)
+        finally:
+            release.set()
+            thread.join(5)
+        assert not thread.is_alive()
+
+        # The takeover is committed now (desk-2, epoch 2): desk-1's next key is still dropped, and
+        # the request behind it still arrives.
+        ws.push(key_event(0x42) + _UPDATE_REQUEST)
+        await _wait_for(
+            lambda: bytes(xvnc.data) == _HANDSHAKE + _UPDATE_REQUEST + _UPDATE_REQUEST, xvnc)
+
+        # desk-1 takes the console back as a NEW generation: what it types now must reach the screen.
+        lease._write(lease._path(home), lease.Lease(holder=lease.HUMAN, viewer_id="desk-1", epoch=3))
+        fresh = key_event(0x43)
+        ws.push(fresh)
+        await _wait_for(
+            lambda: bytes(xvnc.data) == _HANDSHAKE + _UPDATE_REQUEST + _UPDATE_REQUEST + fresh, xvnc)
+
+
+def test_a_handoff_cannot_land_between_the_epoch_check_and_the_screen():
+    """Fail-first: the round-1 head verified the lease before PARSING and wrote outside any lock, so a
+    handoff that committed in between was forwarded anyway (the key reached Xvnc while the authority
+    lock was held). The fix decides and writes in the same critical section."""
+    reset_lease()
+    try:
+        with tempfile.TemporaryDirectory() as home:
+            lease.acquire("desk-1", profile_key=home)
+            asyncio.run(_no_input_crosses_a_handoff_landing_mid_enqueue(home))
+    finally:
+        reset_lease()
