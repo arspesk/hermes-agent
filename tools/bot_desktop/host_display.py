@@ -60,6 +60,34 @@ def _cfg() -> dict[str, Any]:
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
+#: Paint budget for the Screen pane. 15 fps is about twice what the pane managed over the work
+#: laptop's Cloudflare round trip before continuous updates, and the Mini has other work to do;
+#: ``computer_use.host_display.max_fps`` may raise it, never past the hard ceiling.
+DEFAULT_MAX_FPS = 15.0
+MAX_FPS_CEILING = 30.0
+
+
+def max_fps() -> float:
+    """The pane's paint budget: ``computer_use.host_display.max_fps``, default 15, capped at 30.
+
+    Never raises: a malformed or non-positive value falls back to the default rather than letting a
+    typo turn into a busy loop (or into no frames at all).
+    """
+    raw = None
+    try:
+        raw = _cfg().get("max_fps")
+    except Exception:  # unreadable config must not take the pane down over a paint budget
+        logger.warning("computer_use.host_display.max_fps unreadable; painting at %s fps",
+                       DEFAULT_MAX_FPS, exc_info=True)
+        return DEFAULT_MAX_FPS
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_FPS
+    if value != value or value <= 0:  # NaN / zero / negative
+        return DEFAULT_MAX_FPS
+    return min(value, MAX_FPS_CEILING)
+
 
 def password_env_name() -> str:
     """The env var holding the password: ``vnc_password_env``, a LITERAL variable name (no ``${...}``
