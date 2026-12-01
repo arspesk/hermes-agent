@@ -16,13 +16,15 @@ import type * as ScreenConnection from './screen-connection'
 import type { RosterRow } from './types'
 
 const sockets = vi.hoisted(
-  () =>
-    [] as Array<{
-      sent: string[]
-      readyState: number
-      closeCodes: number[]
-      open: () => void
-    }>
+  () => [] as Array<{
+    sent: string[]
+    readyState: number
+    closeCodes: number[]
+    onmessage: ((event: MessageEvent) => void) | null
+    open: () => void
+    /** Hand the pane one bridge frame, as the real socket would. */
+    deliver: (data: string | ArrayBuffer) => void
+  }>
 )
 
 const rfbs = vi.hoisted(() => [] as Array<{ emit: (type: string, detail?: unknown) => void }>)
@@ -131,6 +133,7 @@ beforeEach(() => {
       sent: string[] = []
       readyState = 0 // CONNECTING: noVNC's socket is dialled before the pane can speak on it
       closeCodes: number[] = []
+      onmessage: ((event: MessageEvent) => void) | null = null
       private onOpen: Array<() => void> = []
       constructor() {
         sockets.push(this)
@@ -154,6 +157,10 @@ beforeEach(() => {
         }
       }
 
+      deliver(data: string | ArrayBuffer) {
+        this.onmessage?.({ data } as MessageEvent)
+      }
+
       send(data: string) {
         this.sent.push(data)
       }
@@ -173,6 +180,12 @@ it('stops the picture while the pane is hidden and asks for a whole frame when i
   await act(async () => {})
 
   act(() => sockets[0].open())
+
+  // Opened, but the bridge has not said it re-encodes this connection yet: a raw route answers a
+  // text frame with close 1003, so the pane stays silent until the capability arrives.
+  expect(sockets[0].sent).toEqual([])
+
+  act(() => sockets[0].deliver(JSON.stringify({ op: 'capabilities', pause: true, flow_control: true })))
 
   // Visible, and the bridge knows it: the pane opened it, so the first answer is "do not pause".
   expect(sockets[0].sent).toEqual([JSON.stringify({ op: 'pause', paused: false })])
@@ -194,10 +207,47 @@ it('pauses a pane that is opened in a background tab from its first frame', asyn
   await act(async () => {})
 
   act(() => sockets[0].open())
+  expect(sockets[0].sent).toEqual([])
+  act(() => sockets[0].deliver(JSON.stringify({ op: 'capabilities', pause: true, flow_control: true })))
+
   expect(sockets[0].sent).toEqual([JSON.stringify({ op: 'pause', paused: true })])
 
   act(() => setHidden(false))
   expect(sockets[0].sent.at(-1)).toBe(JSON.stringify({ op: 'pause', paused: false }))
+  view.unmount()
+})
+
+it('never sends a text frame on a route that did not confirm the pause capability', async () => {
+  const view = render(<BotScreenPane bot={bot} />)
+  await waitFor(() => expect(sockets).toHaveLength(1))
+  await act(async () => {})
+
+  act(() => sockets[0].open())
+  // A raw/passthrough bridge sends no capabilities frame. Hiding and showing the pane used to
+  // send `{"op":"pause"}` anyway, and the bridge closed the socket 1003 "RFB is binary" before
+  // the first pixel — an ordinary raw/Xvnc viewer must never see a text frame.
+  act(() => setHidden(true))
+  act(() => setHidden(false))
+  act(() => sockets[0].deliver(JSON.stringify({ op: 'host_state', locked: false, virtual_login: false })))
+
+  expect(sockets[0].sent).toEqual([])
+  expect(sockets[0].closeCodes).toEqual([])
+  view.unmount()
+})
+
+it('acknowledges each binary frame only after the bridge advertises flow control', async () => {
+  const view = render(<BotScreenPane bot={bot} />)
+  await waitFor(() => expect(sockets).toHaveLength(1))
+  await act(async () => {})
+
+  act(() => sockets[0].open())
+  act(() => sockets[0].deliver(new ArrayBuffer(8)))
+  expect(sockets[0].sent).toEqual([])
+
+  act(() => sockets[0].deliver(JSON.stringify({ op: 'capabilities', pause: true, flow_control: true })))
+  const before = sockets[0].sent.length
+  act(() => sockets[0].deliver(new ArrayBuffer(8)))
+  expect(sockets[0].sent.slice(before)).toEqual([JSON.stringify({ op: 'frame_ack' })])
   view.unmount()
 })
 
