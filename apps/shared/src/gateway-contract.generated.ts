@@ -1425,6 +1425,15 @@ export interface DisplayHostDisplay {
   locked?: boolean | null
   password_env: string
   error?: string | null
+  displays?: DisplayChoice[]
+}
+/** One physical display of this Mac's console, as the pane's picker offers it. */
+export interface DisplayChoice {
+  id: number
+  name: string
+  main?: boolean
+  width: number
+  height: number
 }
 /** ``tools/bot_desktop/lease.py::Lease`` as clients may see it: the holder's viewer id is a capability and never leaves the gateway; ``viewer_hash`` lets the holder recognise itself. */
 export interface DisplayLease {

@@ -17302,6 +17302,41 @@
         "title": "DispatchType",
         "type": "string"
       },
+      "DisplayChoice": {
+        "additionalProperties": false,
+        "description": "One physical display of this Mac's console, as the pane's picker offers it.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "main": {
+            "default": false,
+            "title": "Main",
+            "type": "boolean"
+          },
+          "width": {
+            "title": "Width",
+            "type": "integer"
+          },
+          "height": {
+            "title": "Height",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "width",
+          "height"
+        ],
+        "title": "DisplayChoice",
+        "type": "object"
+      },
       "DisplayHostDisplay": {
         "additionalProperties": false,
         "description": "macOS only: this Mac's real console shown over its own Screen Sharing. Never carries the password.",
@@ -17341,6 +17376,14 @@
             ],
             "default": null,
             "title": "Error"
+          },
+          "displays": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/DisplayChoice"
+            },
+            "title": "Displays",
+            "type": "array"
           }
         },
         "required": [

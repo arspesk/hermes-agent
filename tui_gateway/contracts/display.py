@@ -42,6 +42,16 @@ class DisplayImageSwitch(Result):
     containers: int
 
 
+class DisplayChoice(Result):
+    """One physical display of this Mac's console, as the pane's picker offers it."""
+
+    id: int
+    name: str
+    main: bool = False
+    width: int
+    height: int
+
+
 class DisplayHostDisplay(Result):
     """macOS only: this Mac's real console shown over its own Screen Sharing. Never carries the password."""
 
@@ -50,6 +60,7 @@ class DisplayHostDisplay(Result):
     locked: bool | None = None  # best effort: the lock screen / login window is showing; null = could not tell
     password_env: str  # NAME of the env var that holds the password
     error: str | None = None
+    displays: list[DisplayChoice] = []  # empty when CoreGraphics cannot be read
 
 
 class DisplayStatus(Result):

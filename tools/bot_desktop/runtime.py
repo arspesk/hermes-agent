@@ -783,6 +783,16 @@ def status(profile: Optional[str] = None) -> DesktopStatus:
     )
 
 
+def _console_displays() -> list[dict[str, object]]:
+    """The Mac's active displays for the pane's picker; best effort (no CoreGraphics -> empty list)."""
+    try:
+        from tools.bot_desktop import display_layout
+        return [{"id": d.id, "name": d.name, "main": d.main,
+                 "width": d.pixel_w, "height": d.pixel_h} for d in display_layout.displays()]
+    except Exception:
+        return []
+
+
 def _host_display_status(profile: Optional[str]) -> DesktopStatus:
     """macOS: nothing to install or start. ``running`` means the console can be attached right now: Screen
     Sharing answers on loopback AND the VNC password is stored; ``host_display`` says which part is missing."""
@@ -805,7 +815,7 @@ def _host_display_status(profile: Optional[str]) -> DesktopStatus:
         geometry=geometry(), install_command=None, browser=None, placement=host_display.PLACEMENT,
         remote=f"{host}:{port}" if host is not None else None,
         host_display={"configured": is_configured, "reachable": is_reachable, "locked": locked,
-                      "password_env": password_env, "error": error})
+                      "password_env": password_env, "error": error, "displays": _console_displays()})
 
 
 def _sandbox_status(profile: Optional[str], where) -> DesktopStatus:

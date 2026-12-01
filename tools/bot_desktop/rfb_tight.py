@@ -1,0 +1,839 @@
+"""Crop one display out of macOS Screen Sharing's merged framebuffer and re-encode it as Tight/JPEG.
+
+Why this exists: screensharingd gives a non-Apple viewer one framebuffer with every display in
+it, and offers no Tight/JPEG. noVNC 1.7 then picks ZRLE, decodes it in JS, and a full frame is
+megabytes. The bridge here sits between noVNC and the server: it asks upstream for Raw 32bpp
+(cheap over loopback, and the bridge owns the pixels), keeps its own copy of the *selected*
+display, and sends the viewer Tight JPEG rects instead. When the viewer does not offer Tight, or
+the geometry cannot be trusted, the bridge keeps today's passthrough untouched.
+
+Wire details that matter (verified against noVNC 1.7's decoders):
+* Tight JPEG rect: control byte ``0x90`` (high nibble 9 = JPEG, low nibble 0 = no zlib reset),
+  then the JPEG length as Tight's 1-3 byte compact length, then the JPEG bytes. The rectangle's
+  pixel format is irrelevant to a JPEG rect.
+* Tight fill rect: control ``0x80`` + 3 RGB bytes (noVNC's ``_fillRect`` reads exactly 3).
+* ``DesktopSize`` (pseudo-encoding -223) is one rect with no payload: it resizes the viewer's
+  canvas in place, which is how a display switch avoids a reconnect.
+* Upstream only ever sees Raw (0) and CopyRect (1). Apple's server ignores the requested
+  rectangle and rotates through the displays on successive non-incremental requests, so the
+  pipeline keeps requesting until the selected display has been fully painted.
+"""
+
+from __future__ import annotations
+
+import io
+import struct
+from dataclasses import dataclass
+from enum import Enum
+from typing import Iterable, Optional
+
+ENCODING_RAW = 0
+ENCODING_COPY_RECT = 1
+ENCODING_TIGHT = 7
+PSEUDO_DESKTOP_SIZE = -223
+PSEUDO_LAST_RECT = -224
+PSEUDO_EXTENDED_DESKTOP_SIZE = -308
+
+TIGHT_FILL = 0x80
+TIGHT_JPEG = 0x90
+
+DEFAULT_QUALITY_LEVEL = 6
+DEFAULT_FPS_CAP = 30.0
+
+#: What the viewer is told its pixels are: 32bpp, depth 24, little endian, RGB in memory.
+#: noVNC asks for exactly this (``RFB.messages.pixelFormat`` with depth 24); keeping the two in
+#: step means any Raw/fill bytes we ever send are interpreted the same way on both sides.
+VIEWER_PIXEL_FORMAT = struct.pack(">BBBBHHHBBBBBB", 32, 24, 0, 1, 255, 255, 255, 0, 8, 16, 0, 0, 0)
+
+
+class ProtocolError(ValueError):
+    """The upstream stream was not something this pipeline can safely re-frame."""
+
+
+@dataclass(frozen=True)
+class Rect:
+    x: int
+    y: int
+    w: int
+    h: int
+
+    @property
+    def right(self) -> int:
+        return self.x + self.w
+
+    @property
+    def bottom(self) -> int:
+        return self.y + self.h
+
+    @property
+    def area(self) -> int:
+        return max(0, self.w) * max(0, self.h)
+
+    def intersect(self, other: Rect) -> Optional[Rect]:
+        left = max(self.x, other.x)
+        top = max(self.y, other.y)
+        right = min(self.right, other.right)
+        bottom = min(self.bottom, other.bottom)
+        if right <= left or bottom <= top:
+            return None
+        return Rect(left, top, right - left, bottom - top)
+
+    def union(self, other: Rect) -> Rect:
+        left = min(self.x, other.x)
+        top = min(self.y, other.y)
+        return Rect(left, top, max(self.right, other.right) - left, max(self.bottom, other.bottom) - top)
+
+    def translated(self, dx: int, dy: int) -> Rect:
+        return Rect(self.x + dx, self.y + dy, self.w, self.h)
+
+    def touches(self, other: Rect, gap: int = 0) -> bool:
+        return not (self.right + gap <= other.x or other.right + gap <= self.x
+                    or self.bottom + gap <= other.y or other.bottom + gap <= self.y)
+
+
+@dataclass(frozen=True)
+class PixelFormat:
+    bpp: int
+    depth: int
+    big_endian: int
+    true_colour: int
+    red_max: int
+    green_max: int
+    blue_max: int
+    red_shift: int
+    green_shift: int
+    blue_shift: int
+
+    @classmethod
+    def parse(cls, data: bytes) -> PixelFormat:
+        if len(data) < 16:
+            raise ProtocolError("short pixel format")
+        (bpp, depth, big_endian, true_colour, red_max, green_max, blue_max,
+         red_shift, green_shift, blue_shift) = struct.unpack(">BBBBHHHBBB", data[:13])
+        return cls(bpp, depth, big_endian, true_colour, red_max, green_max, blue_max,
+                   red_shift, green_shift, blue_shift)
+
+    @property
+    def bytes_per_pixel(self) -> int:
+        return self.bpp // 8
+
+    def usable(self) -> bool:
+        return (self.true_colour == 1 and self.bpp == 32 and not self.big_endian
+                and self.red_max == self.green_max == self.blue_max == 255)
+
+    def to_rgb(self, pixels, width: int, height: int):
+        """``pixels`` (bytes) as an (h, w, 3) uint8 RGB array. Only 32bpp true colour is accepted."""
+        import numpy as np
+        if not self.usable():
+            raise ProtocolError(f"unsupported upstream pixel format: {self}")
+        raw = np.frombuffer(pixels, dtype=np.uint8)
+        if raw.size != width * height * 4:
+            raise ProtocolError("raw rect size does not match its dimensions")
+        quad = raw.reshape(height, width, 4)
+        value = (quad[:, :, 0].astype(np.uint32)
+                 | (quad[:, :, 1].astype(np.uint32) << 8)
+                 | (quad[:, :, 2].astype(np.uint32) << 16))
+        out = np.empty((height, width, 3), dtype=np.uint8)
+        out[:, :, 0] = (value >> self.red_shift) & 0xFF
+        out[:, :, 1] = (value >> self.green_shift) & 0xFF
+        out[:, :, 2] = (value >> self.blue_shift) & 0xFF
+        return out
+
+
+@dataclass(frozen=True)
+class ServerInit:
+    width: int
+    height: int
+    pixel_format: PixelFormat
+    name: str
+    raw: bytes
+
+
+@dataclass(frozen=True)
+class RawRect:
+    rect: Rect
+    data: bytes
+
+
+@dataclass(frozen=True)
+class CopyRect:
+    rect: Rect
+    src_x: int
+    src_y: int
+
+
+@dataclass(frozen=True)
+class FramebufferUpdate:
+    rects: tuple
+
+
+@dataclass(frozen=True)
+class ServerMessage:
+    """A complete upstream message. ``raw`` is the exact wire bytes (for pass-through messages)."""
+
+    kind: int
+    raw: bytes
+    init: Optional[ServerInit] = None
+    update: Optional[FramebufferUpdate] = None
+
+
+class ServerStream:
+    """Split the upstream byte stream into whole RFB server messages.
+
+    Only the messages a Raw/CopyRect client can receive are framed. Anything else (an encoding
+    we did not ask for) raises :class:`ProtocolError`: forwarding it blind would desynchronise
+    the stream, and the bridge answers that by closing the viewer (which then reconnects into
+    passthrough) rather than by showing corrupt pixels.
+    """
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+
+    def feed(self, data: bytes) -> None:
+        self._buf += data
+
+    def pending(self) -> int:
+        return len(self._buf)
+
+    def next_message(self) -> Optional[ServerMessage]:
+        buf = self._buf
+        if len(buf) < 1:
+            return None
+        kind = buf[0]
+        if kind == 0:  # FramebufferUpdate
+            if len(buf) < 4:
+                return None
+            count = int.from_bytes(buf[2:4], "big")
+            offset = 4
+            rects = []
+            for _ in range(count):
+                if len(buf) < offset + 12:
+                    return None
+                x, y, w, h, encoding = struct.unpack(">HHHHi", bytes(buf[offset:offset + 12]))
+                offset += 12
+                rect = Rect(x, y, w, h)
+                if encoding == ENCODING_RAW:
+                    size = w * h * 4
+                    if len(buf) < offset + size:
+                        return None
+                    rects.append(RawRect(rect, bytes(buf[offset:offset + size])))
+                    offset += size
+                elif encoding == ENCODING_COPY_RECT:
+                    if len(buf) < offset + 4:
+                        return None
+                    src_x, src_y = struct.unpack(">HH", bytes(buf[offset:offset + 4]))
+                    rects.append(CopyRect(rect, src_x, src_y))
+                    offset += 4
+                elif encoding in (PSEUDO_DESKTOP_SIZE, PSEUDO_LAST_RECT):
+                    pass  # no payload
+                elif encoding == PSEUDO_EXTENDED_DESKTOP_SIZE:
+                    if len(buf) < offset + 4:
+                        return None
+                    screens = buf[offset]
+                    size = 4 + 16 * screens
+                    if len(buf) < offset + size:
+                        return None
+                    offset += size
+                else:
+                    raise ProtocolError(f"upstream sent unrequested encoding {encoding}")
+            if len(buf) < offset:
+                return None
+            raw = bytes(buf[:offset])
+            del buf[:offset]
+            return ServerMessage(kind=0, raw=raw, update=FramebufferUpdate(tuple(rects)))
+        if kind == 2:  # Bell
+            if len(buf) < 1:
+                return None
+            raw = bytes(buf[:1])
+            del buf[:1]
+            return ServerMessage(kind=2, raw=raw)
+        if kind == 3:  # ServerCutText
+            if len(buf) < 8:
+                return None
+            length = struct.unpack(">i", bytes(buf[4:8]))[0]
+            if length < 0 or length > 16 * 1024 * 1024:
+                raise ProtocolError("unreasonable ServerCutText length")
+            size = 8 + length
+            if len(buf) < size:
+                return None
+            raw = bytes(buf[:size])
+            del buf[:size]
+            return ServerMessage(kind=3, raw=raw)
+        if kind == 1:  # SetColourMapEntries
+            if len(buf) < 6:
+                return None
+            count = int.from_bytes(buf[4:6], "big")
+            size = 6 + 6 * count
+            if len(buf) < size:
+                return None
+            raw = bytes(buf[:size])
+            del buf[:size]
+            return ServerMessage(kind=1, raw=raw)
+        if kind == 150:  # EndOfContinuousUpdates
+            if len(buf) < 4:
+                return None
+            raw = bytes(buf[:4])
+            del buf[:4]
+            return ServerMessage(kind=150, raw=raw)
+        if kind == 248:  # Fence
+            if len(buf) < 9:
+                return None
+            size = 9 + buf[8]
+            if len(buf) < size:
+                return None
+            raw = bytes(buf[:size])
+            del buf[:size]
+            return ServerMessage(kind=248, raw=raw)
+        raise ProtocolError(f"unknown RFB server message type {kind}")
+
+    def next_server_init(self) -> Optional[ServerInit]:
+        """Consume a ServerInit if the buffer starts with one (only valid right after ClientInit)."""
+        buf = self._buf
+        if len(buf) < 24:
+            return None
+        width, height = struct.unpack(">HH", bytes(buf[:4]))
+        pixel_format = PixelFormat.parse(bytes(buf[4:20]))
+        name_length = int.from_bytes(buf[20:24], "big")
+        if name_length > 4096:
+            raise ProtocolError("unreasonable ServerInit name length")
+        if len(buf) < 24 + name_length:
+            return None
+        name = bytes(buf[24:24 + name_length]).decode("utf-8", "replace")
+        raw = bytes(buf[:24 + name_length])
+        del buf[:24 + name_length]
+        return ServerInit(width, height, pixel_format, name, raw)
+
+
+class ClientMessage:
+    """Client message types we inspect; everything else is forwarded untouched."""
+
+    SET_PIXEL_FORMAT = 0
+    SET_ENCODINGS = 2
+    FRAMEBUFFER_UPDATE_REQUEST = 3
+    POINTER = 5
+    SET_DESKTOP_SIZE = 251
+
+
+def parse_set_encodings(msg: bytes) -> list[int]:
+    if len(msg) < 4 or msg[0] != ClientMessage.SET_ENCODINGS:
+        raise ProtocolError("not a SetEncodings message")
+    count = int.from_bytes(msg[2:4], "big")
+    if len(msg) < 4 + 4 * count:
+        raise ProtocolError("short SetEncodings message")
+    return [struct.unpack(">i", msg[4 + 4 * i:8 + 4 * i])[0] for i in range(count)]
+
+
+#: Fixed client-message lengths after the viewer handshake (RFC 6143 §7.5 plus TigerVNC/QEMU).
+_CLIENT_FIXED = {
+    0: 20,    # SetPixelFormat
+    3: 10,    # FramebufferUpdateRequest
+    4: 8,     # KeyEvent
+    5: 6,     # PointerEvent
+    150: 10,  # EnableContinuousUpdates
+    255: 12,  # QEMU client message (Extended KeyEvent)
+}
+_MAX_CUT_TEXT = 256 * 1024
+
+
+class ClientStream:
+    """Frame the viewer's post-handshake byte stream into whole client messages.
+
+    ``RfbClientFilter`` already frames the stream for the lease gate, but it returns one blob for
+    everything it allowed; the pipeline needs message boundaries to rewrite pointer coordinates
+    and SetEncodings. The message lengths are the same table the filter uses, so the two can never
+    disagree about where a message ends.
+    """
+
+    def __init__(self, skip_bytes: int = 0) -> None:
+        self._buf = bytearray()
+        self._prefix = bytearray()
+        self._skip = skip_bytes  # ClientInit: forwarded upstream verbatim, not a framed message
+
+    def take_prefix(self) -> bytes:
+        """The skipped bytes (ClientInit), to be written upstream before any framed messages."""
+        out = bytes(self._prefix)
+        self._prefix.clear()
+        return out
+
+    def feed(self, data: bytes) -> list[bytes]:
+        self._buf += data
+        if self._skip:
+            take = min(self._skip, len(self._buf))
+            self._prefix += self._buf[:take]
+            del self._buf[:take]
+            self._skip -= take
+        out: list[bytes] = []
+        while self._buf:
+            length = self._length()
+            if length is None or len(self._buf) < length:
+                break
+            out.append(bytes(self._buf[:length]))
+            del self._buf[:length]
+        return out
+
+    def _length(self) -> Optional[int]:
+        kind = self._buf[0]
+        if kind in _CLIENT_FIXED:
+            return _CLIENT_FIXED[kind]
+        if kind == ClientMessage.SET_ENCODINGS:
+            if len(self._buf) < 4:
+                return None
+            return 4 + 4 * int.from_bytes(self._buf[2:4], "big")
+        if kind == 6:  # ClientCutText
+            if len(self._buf) < 8:
+                return None
+            length = int.from_bytes(self._buf[4:8], "big", signed=True)
+            if abs(length) > _MAX_CUT_TEXT:
+                raise ProtocolError("clipboard message too large")
+            return 8 + abs(length)
+        if kind == 248:  # Fence
+            if len(self._buf) < 9:
+                return None
+            return 9 + self._buf[8]
+        if kind == ClientMessage.SET_DESKTOP_SIZE:
+            if len(self._buf) < 8:
+                return None
+            return 8 + 16 * self._buf[6]
+        raise ProtocolError(f"unknown RFB client message type {kind}")
+
+
+def quality_level_from_encodings(encodings: Iterable[int]) -> int:
+    """Tight's quality pseudo-encodings are -32 (level 0) .. -23 (level 9)."""
+    for encoding in encodings:
+        if -32 <= encoding <= -23:
+            return encoding + 32
+    return DEFAULT_QUALITY_LEVEL
+
+
+def jpeg_quality(level: int) -> int:
+    level = max(0, min(9, int(level)))
+    return 10 + 10 * level
+
+
+def upstream_set_encodings() -> bytes:
+    """What the bridge asks screensharingd for: Raw + CopyRect, nothing else."""
+    encodings = (ENCODING_RAW, ENCODING_COPY_RECT)
+    return struct.pack(">BxH", ClientMessage.SET_ENCODINGS, len(encodings)) + b"".join(
+        struct.pack(">i", e) for e in encodings)
+
+
+def framebuffer_update_request(incremental: bool, rect: Rect) -> bytes:
+    return struct.pack(">BBHHHH", ClientMessage.FRAMEBUFFER_UPDATE_REQUEST, 1 if incremental else 0,
+                       rect.x, rect.y, rect.w, rect.h)
+
+
+def desktop_size_update(width: int, height: int) -> bytes:
+    return (struct.pack(">BBH", 0, 0, 1)
+            + struct.pack(">HHHHi", 0, 0, width, height, PSEUDO_DESKTOP_SIZE))
+
+
+def compact_length(length: int) -> bytes:
+    if length < 0x80:
+        return bytes([length])
+    if length < 0x4000:
+        return bytes([0x80 | (length & 0x7F), (length >> 7) & 0x7F])
+    if length < 0x400000:
+        return bytes([0x80 | (length & 0x7F), 0x80 | ((length >> 7) & 0x7F), (length >> 14) & 0xFF])
+    raise ValueError("rect payload too large for Tight's compact length")
+
+
+@dataclass(frozen=True)
+class EncodedRect:
+    x: int
+    y: int
+    w: int
+    h: int
+    rgb: bytes
+
+
+def encode_frame(rects: Iterable[EncodedRect], quality: int) -> bytes:
+    """One FramebufferUpdate carrying the rects as Tight JPEG (or a Tight fill for a flat rect)."""
+    from PIL import Image
+
+    items = list(rects)
+    out = bytearray(struct.pack(">BBH", 0, 0, len(items)))
+    for item in items:
+        out += struct.pack(">HHHHi", item.x, item.y, item.w, item.h, ENCODING_TIGHT)
+        if item.w <= 0 or item.h <= 0:
+            out += bytes([TIGHT_FILL, 0, 0, 0])
+            continue
+        image = Image.frombuffer("RGB", (item.w, item.h), item.rgb, "raw", "RGB", 0, 1)
+        import numpy as np
+        pixels = np.frombuffer(item.rgb, dtype=np.uint8).reshape(-1, 3)
+        if pixels.size and np.array_equal(pixels.min(axis=0), pixels.max(axis=0)):
+            out += bytes([TIGHT_FILL]) + pixels[0].tobytes()  # 4 bytes, not a JPEG
+            continue
+        buffer = io.BytesIO()
+        # 4:4:4 for text-heavy desktop content; 4:2:0 only when the viewer asked for low quality.
+        subsampling = 0 if quality >= 50 else 2
+        image.save(buffer, "JPEG", quality=quality, subsampling=subsampling, optimize=False)
+        data = buffer.getvalue()
+        out += bytes([TIGHT_JPEG]) + compact_length(len(data)) + data
+    return bytes(out)
+
+
+class _Dirty:
+    """Coalesce damage into a handful of rects: merge neighbours, collapse to a bbox when it explodes."""
+
+    def __init__(self, max_rects: int = 6, gap: int = 24) -> None:
+        self._rects: list[Rect] = []
+        self._max = max_rects
+        self._gap = gap
+
+    def add(self, rect: Rect) -> None:
+        if rect.area == 0:
+            return
+        merged = rect
+        rest: list[Rect] = []
+        for existing in self._rects:
+            if merged.touches(existing, self._gap):
+                merged = merged.union(existing)
+            else:
+                rest.append(existing)
+        rest.append(merged)
+        if len(rest) > self._max:
+            union = rest[0]
+            for r in rest[1:]:
+                union = union.union(r)
+            rest = [union]
+        self._rects = rest
+
+    def take(self) -> list[Rect]:
+        out, self._rects = self._rects, []
+        return out
+
+    def clear(self) -> None:
+        self._rects = []
+
+    def __bool__(self) -> bool:
+        return bool(self._rects)
+
+
+class Mode(Enum):
+    PENDING = "pending"      # ServerInit seen, waiting for the viewer's SetEncodings
+    PROXY = "proxy"          # crop + Tight JPEG
+    PASSTHROUGH = "passthrough"  # the viewer did not offer Tight: the bridge goes back to raw forwarding
+
+
+TILE = 64
+
+
+class HostScreenPipeline:
+    """Transport-agnostic state machine for one host-display viewer.
+
+    The bridge feeds it upstream bytes and complete (already lease-filtered) viewer messages and
+    drains two queues. It owns the framebuffer, the crop, the pointer translation, the display
+    switch and the viewer flow control; it never touches a socket.
+
+    Frame delivery is one frame per viewer FramebufferUpdateRequest (RFB flow control), capped by
+    the caller's flush loop. Upstream is one outstanding request at a time; until the selected
+    display has been fully painted the requests are non-incremental, which is what makes Apple's
+    server send whole displays rather than only the damaged strips.
+    """
+
+    def __init__(self, displays: list, selected_id: Optional[int] = None, *,
+                 fps_cap: float = DEFAULT_FPS_CAP) -> None:
+        self.mode = Mode.PENDING
+        self._displays = list(displays)
+        self._selected_id = selected_id
+        self.fps_cap = fps_cap
+        self.fb_width = 0
+        self.fb_height = 0
+        self.pixel_format: Optional[PixelFormat] = None
+        self.desktop_name = ""
+        self.display = None            # DisplayInfo with .rect
+        self.quality_level = DEFAULT_QUALITY_LEVEL
+        self._viewer_out: list[bytes] = []
+        self._upstream_out = bytearray()
+        self._held_client: list[bytes] = []
+        self._stream = ServerStream()
+        self._init_consumed = False
+
+        self._fb = None                # numpy (h, w, 3) for the selected display
+        self._cover = None             # numpy bool tile grid
+        self._dirty = _Dirty()
+        self._viewer_credit = 0
+        self._want_full = True
+        self._request_outstanding = False
+        self._frames_sent = 0
+
+    # ---- viewer side ---------------------------------------------------------------------
+
+    def client_message(self, msg: bytes) -> bytes:
+        """Feed one complete, lease-filtered client message. Returns bytes to write upstream."""
+        if not msg:
+            return b""
+        if self.mode is Mode.PASSTHROUGH:
+            return msg
+        kind = msg[0]
+        if self.mode is Mode.PENDING:
+            if kind == ClientMessage.SET_ENCODINGS:
+                encodings = parse_set_encodings(msg)
+                if ENCODING_TIGHT in encodings and self._can_proxy():
+                    self.quality_level = quality_level_from_encodings(encodings)
+                    self._enter_proxy()
+                    return bytes(self._upstream_out)
+                self.mode = Mode.PASSTHROUGH
+                held, self._held_client = self._held_client, []
+                return b"".join(held + [msg])
+            if kind == ClientMessage.FRAMEBUFFER_UPDATE_REQUEST:
+                # A viewer that starts requesting before it has chosen encodings never offered Tight.
+                self.mode = Mode.PASSTHROUGH
+                held, self._held_client = self._held_client, []
+                return b"".join(held + [msg])
+            self._held_client.append(msg)
+            return b""
+
+        # PROXY
+        if kind == ClientMessage.SET_PIXEL_FORMAT:
+            return b""  # the viewer was told our format in ServerInit; upstream keeps its own
+        if kind == ClientMessage.SET_ENCODINGS:
+            encodings = parse_set_encodings(msg)
+            if ENCODING_TIGHT not in encodings:
+                # Cannot happen in practice (we only proxy when Tight was offered), but never
+                # lurch into Raw frames the viewer did not ask for.
+                return b""
+            self.quality_level = quality_level_from_encodings(encodings)
+            return b""
+        if kind == ClientMessage.FRAMEBUFFER_UPDATE_REQUEST:
+            if len(msg) < 10:
+                raise ProtocolError("short FramebufferUpdateRequest")
+            incremental = msg[1]
+            self._viewer_credit = 1
+            if not incremental:
+                self._want_full = True
+            return b""
+        if kind == ClientMessage.POINTER:
+            if len(msg) < 6:
+                raise ProtocolError("short PointerEvent")
+            mask, x, y = struct.unpack(">BHH", msg[1:6])
+            if self.display is None or self.display.rect is None:
+                return b""
+            target = self.display.rect
+            if not (0 <= x < target.w and 0 <= y < target.h):
+                return b""  # outside the selected display: it cannot reach another one
+            return struct.pack(">BBHH", ClientMessage.POINTER, mask,
+                               target.x + x, target.y + y)
+        if kind == ClientMessage.SET_DESKTOP_SIZE:
+            return b""  # never let a viewer resize the Mac's real console
+        return msg
+
+    def _can_proxy(self) -> bool:
+        return (self.pixel_format is not None and self.pixel_format.usable()
+                and self.display is not None and self.display.rect is not None
+                and self._fb is not None)
+
+    def _enter_proxy(self) -> None:
+        self.mode = Mode.PROXY
+        self._viewer_out.append(desktop_size_update(self.display.rect.w, self.display.rect.h))
+        self._upstream_out += upstream_set_encodings()
+        self._request_full()
+
+    # ---- upstream side -------------------------------------------------------------------
+
+    def feed_server(self, data: bytes) -> None:
+        self._stream.feed(data)
+        if not self._init_consumed:
+            init = self._stream.next_server_init()
+            if init is None:
+                return
+            self._init_consumed = True
+            self._on_server_init(init)
+            if self.mode is not Mode.PENDING:
+                return
+        while True:
+            message = self._stream.next_message()
+            if message is None:
+                return
+            self._on_server_message(message)
+
+    def _on_server_init(self, init: ServerInit) -> None:
+        self.fb_width, self.fb_height = init.width, init.height
+        self.pixel_format = init.pixel_format
+        self.desktop_name = init.name
+        if self.mode is Mode.PENDING:
+            # The real ServerInit goes to the viewer (merged framebuffer size); if Tight never
+            # arrives, the viewer is left exactly where passthrough expects it.
+            self._viewer_out.append(init.raw)
+        from tools.bot_desktop import display_layout
+        laid_out = display_layout.layout(self._displays, init.width, init.height)
+        if laid_out is None:
+            self._displays = []
+            return
+        self._displays = laid_out
+        chosen = None
+        if self._selected_id is not None:
+            chosen = next((d for d in laid_out if d.id == self._selected_id), None)
+        if chosen is None:
+            chosen = next((d for d in laid_out if d.main), laid_out[0])
+        self._select(chosen, announce=False)
+
+    def _on_server_message(self, message: ServerMessage) -> None:
+        if message.update is not None:
+            self._apply_update(message.update)
+            self._request_outstanding = False
+            self._request_next()
+            return
+        if message.kind == 150:
+            return
+        if self.mode is Mode.PENDING:
+            self._viewer_out.append(message.raw)
+            return
+        # Bell / cut text / colour map / fence: nothing about them is per-display.
+        self._viewer_out.append(message.raw)
+
+    def _apply_update(self, update: FramebufferUpdate) -> None:
+        if self.mode is Mode.PENDING:
+            return  # nothing requested yet; passthrough viewers get the raw stream
+        if self.display is None or self.display.rect is None:
+            return
+        for item in update.rects:
+            if isinstance(item, RawRect):
+                self._paint_raw(item)
+            elif isinstance(item, CopyRect):
+                self._copy_rect(item)
+
+    def _paint_raw(self, item: RawRect) -> None:
+        import numpy as np
+        target = self.display.rect
+        clipped = item.rect.intersect(target)
+        if clipped is None or self.pixel_format is None:
+            return
+        pix = self.pixel_format.bytes_per_pixel
+        raw = np.frombuffer(item.data, dtype=np.uint8)
+        expected = item.rect.w * item.rect.h * pix
+        if raw.size != expected:
+            raise ProtocolError("raw rect payload does not match its rectangle")
+        src = raw.reshape(item.rect.h, item.rect.w, pix)
+        left = clipped.x - item.rect.x
+        top = clipped.y - item.rect.y
+        pixels = src[top:top + clipped.h, left:left + clipped.w].tobytes()
+        rgb = self.pixel_format.to_rgb(pixels, clipped.w, clipped.h)
+        local = Rect(clipped.x - target.x, clipped.y - target.y, clipped.w, clipped.h)
+        self._fb[local.y:local.y + local.h, local.x:local.x + local.w] = rgb
+        self._mark(local)
+
+    def _copy_rect(self, item: CopyRect) -> None:
+        target = self.display.rect
+        dest = item.rect.intersect(target)
+        if dest is None:
+            return
+        # CopyRect source coordinates are framebuffer-absolute, like the destination: clip the
+        # source to the selected display as well, keeping the source/destination offset identical.
+        shift_x = item.src_x - item.rect.x
+        shift_y = item.src_y - item.rect.y
+        source = dest.translated(shift_x, shift_y)
+        overlap = source.intersect(target)
+        if overlap is None:
+            return
+        width = overlap.w
+        height = overlap.h
+        sx = overlap.x - target.x
+        sy = overlap.y - target.y
+        dx = dest.x - target.x + (overlap.x - source.x)
+        dy = dest.y - target.y + (overlap.y - source.y)
+        self._fb[dy:dy + height, dx:dx + width] = self._fb[sy:sy + height, sx:sx + width].copy()
+        self._mark(Rect(dx, dy, width, height))
+
+    def _mark(self, local: Rect) -> None:
+        import numpy as np
+        self._cover[local.y // TILE:(local.y + local.h + TILE - 1) // TILE,
+                    local.x // TILE:(local.x + local.w + TILE - 1) // TILE] = True
+        self._dirty.add(local)
+
+    def _covered(self) -> bool:
+        return bool(self._cover is not None and self._cover.all())
+
+    def _request_full(self) -> None:
+        if self.display is None or self.display.rect is None:
+            return
+        self._upstream_out += framebuffer_update_request(False, self.display.rect)
+        self._request_outstanding = True
+
+    def _request_next(self) -> None:
+        if self.mode is not Mode.PROXY or self.display is None or self.display.rect is None:
+            return
+        if self._request_outstanding:
+            return
+        self._upstream_out += framebuffer_update_request(self._covered(), self.display.rect)
+        self._request_outstanding = True
+
+    # ---- display switching ---------------------------------------------------------------
+
+    def prefer_display(self, display_id: int) -> bool:
+        """Select before the ServerInit has provided a framebuffer (the pane can ask early)."""
+        if self.display is not None and self.display.id == display_id:
+            return True
+        if any(d.id == display_id for d in self._displays):
+            self._selected_id = display_id
+            return True
+        return False
+
+    def select_display(self, display_id: int) -> bool:
+        target = next((d for d in self._displays if d.id == display_id), None)
+        if target is None:
+            return False
+        if target.rect is None:  # geometry not mapped yet: it is applied when ServerInit lands
+            self._selected_id = display_id
+            return True
+        self._select(target, announce=True)
+        return True
+
+    def _select(self, display, *, announce: bool) -> None:
+        import numpy as np
+        self.display = display
+        self._selected_id = display.id
+        width, height = display.rect.w, display.rect.h
+        self._fb = np.zeros((height, width, 3), dtype=np.uint8)
+        self._cover = np.zeros(((height + TILE - 1) // TILE, (width + TILE - 1) // TILE), dtype=bool)
+        self._dirty.clear()
+        self._want_full = True
+        self._viewer_credit = 0
+        self._request_outstanding = False
+        if announce and self.mode is Mode.PROXY:
+            self._viewer_out.append(desktop_size_update(width, height))
+        if self.mode is Mode.PROXY:
+            self._request_full()
+
+    # ---- draining ------------------------------------------------------------------------
+
+    def take_viewer(self) -> list[bytes]:
+        out, self._viewer_out = self._viewer_out, []
+        return out
+
+    def take_upstream(self) -> bytes:
+        out = bytes(self._upstream_out)
+        self._upstream_out.clear()
+        return out
+
+    def take_frame(self) -> Optional[list[EncodedRect]]:
+        """Consume the viewer's credit and hand back the pixels to encode (thread-safe: copies)."""
+        if self.mode is not Mode.PROXY or not self._viewer_credit or self.display is None:
+            return None
+        if self._want_full and not self._covered():
+            return None  # hold the viewer's request until the display has been painted once
+        if self._want_full:
+            rects = [Rect(0, 0, self.display.rect.w, self.display.rect.h)]
+            self._want_full = False
+            self._dirty.clear()
+        else:
+            rects = self._dirty.take()
+            if not rects:
+                return None
+        self._viewer_credit = 0
+        self._frames_sent += 1
+        out = []
+        for rect in rects:
+            pixels = self._fb[rect.y:rect.y + rect.h, rect.x:rect.x + rect.w]
+            out.append(EncodedRect(rect.x, rect.y, rect.w, rect.h, pixels.tobytes()))
+        return out
+
+    @property
+    def frames_sent(self) -> int:
+        return self._frames_sent
+
+    @property
+    def viewer_size(self) -> tuple[int, int]:
+        if self.display is None or self.display.rect is None:
+            return (0, 0)
+        return (self.display.rect.w, self.display.rect.h)

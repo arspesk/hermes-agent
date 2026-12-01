@@ -49,13 +49,16 @@ class Frame(NamedTuple):
     land between the decision and the screen. ``epoch`` is the generation the message's FIRST byte
     arrived under — a message that started before a handoff keeps that generation even when its
     remaining bytes arrive after the next one, which is what makes a partly typed keystroke
-    droppable. ``revoked`` records an explicit :meth:`RfbClientFilter.drop_queued_input`.
+    droppable. ``revoked`` records an explicit :meth:`RfbClientFilter.drop_queued_input`;
+    ``handshake`` marks the fixed-size pre-message bytes (version/security/ClientInit), which every
+    route forwards verbatim.
     """
 
     data: bytes
     is_input: bool
     epoch: int | None
     revoked: bool = False
+    handshake: bool = False
 
 
 class RfbClientFilter:
@@ -118,7 +121,7 @@ class RfbClientFilter:
                 # watcher or another observer (Xvnc also runs -AlwaysShared; belt and braces at zero cost).
                 if self._handshake_left - take == 0 and take >= 1:
                     head = head[:-1] + b"\x01"
-                frames.append(Frame(head, False, None))
+                frames.append(Frame(head, False, None, handshake=True))
                 del self._buf[:take]
                 self._handshake_left -= take
             if self._handshake_left:
