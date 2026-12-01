@@ -802,9 +802,9 @@ class HostScreenPipeline:
         self._dirty = _Dirty()
         self._viewer_credit = 0
         self._want_full = True
-        self._request_outstanding = False
-        self._request_sent_at: Optional[float] = None  # None = queued, not written yet
-        self._request_seq = 0          # one tick per queued request: which one an answer belongs to
+        self._requests_in_flight = 0   # request messages on the wire, each still owed one answer
+        self._request_sent_at: Optional[float] = None  # when the newest copy was written; None = not yet
+        self._request_seq = 0          # a NEW request bumps it; a retry is a COPY of the same one
         self._request_retries = 0
         self._in_update = False        # inside one update's parse (the caller owns the next request)
         self._frames_sent = 0
@@ -1025,15 +1025,22 @@ class HostScreenPipeline:
             finally:
                 self._in_update = False
             if self._request_seq == answered:
-                self._request_outstanding = False
-                self._request_sent_at = None
-                if not self._paints:
-                    # An answer with nothing left to paint (every rect clipped away, ...) still
-                    # consumed the request: choose the next one now, or the stream waits for ever
-                    # on a request nobody will repeat. Paints that ARE queued are chosen from after
-                    # the caller applies them (see ``apply_paints``) — never from here, where
-                    # coverage is still the pre-paint cover.
-                    self.request_next()
+                # One request message is owed exactly one answer, late or not: retire one copy.
+                # A retry that went out after this request was written is a SECOND copy whose
+                # answer is still owed, so the connection is not idle until both arrive. Without
+                # that accounting every late answer looked like an answer to the retry, asked for
+                # another frame, and left one more request in flight for good (5 late retries ->
+                # 6 requests, and answering them issued 6 new ones).
+                self._requests_in_flight = max(0, self._requests_in_flight - 1)
+                if not self._requests_in_flight:
+                    self._request_sent_at = None
+                    if not self._paints:
+                        # An answer with nothing left to paint (every rect clipped away, ...) still
+                        # consumed the request: choose the next one now, or the stream waits for ever
+                        # on a request nobody will repeat. Paints that ARE queued are chosen from after
+                        # the caller applies them (see ``apply_paints``) — never from here, where
+                        # coverage is still the pre-paint cover.
+                        self.request_next()
             return
         if message.kind == 150:
             return
@@ -1174,7 +1181,7 @@ class HostScreenPipeline:
         return bool(self._cover is not None and self._cover.all())
 
     def _queue_request(self, incremental: bool) -> None:
-        """Queue one upstream update request and arm its bookkeeping.
+        """Queue one NEW upstream update request and arm its bookkeeping.
 
         The watchdog's clock is NOT started here: a request that has not been written yet has not
         timed out. The bridge starts it with :meth:`request_sent` after the write, so a slow write
@@ -1183,9 +1190,23 @@ class HostScreenPipeline:
         if self.display is None or self.display.rect is None:
             return
         self._upstream_out += framebuffer_update_request(incremental, self.display.rect)
-        self._request_outstanding = True
+        self._requests_in_flight += 1
         self._request_sent_at = None
         self._request_seq += 1
+
+    def _queue_retry(self) -> None:
+        """Queue a second COPY of the request already on the wire (the watchdog's re-ask).
+
+        A retry is not a new request: it does not bump ``_request_seq`` (the answer it is owed
+        belongs to the same request either way) and it adds one copy that is still owed an answer.
+        That is what stops a late answer from buying a fresh request while the retry — or the
+        original — is still unanswered.
+        """
+        if self.display is None or self.display.rect is None:
+            return
+        self._upstream_out += framebuffer_update_request(self._covered(), self.display.rect)
+        self._requests_in_flight += 1
+        self._request_sent_at = None
 
     def _request_full(self) -> None:
         self._queue_request(False)
@@ -1200,14 +1221,20 @@ class HostScreenPipeline:
         """
         if self.mode is not Mode.PROXY or self.display is None or self.display.rect is None:
             return
-        if self._request_outstanding:
+        if self._requests_in_flight:
             return
         self._queue_request(self._covered())
 
     def request_sent(self) -> None:
-        """The bridge has written the outstanding request: its watchdog starts now."""
-        if self._request_outstanding and self._request_sent_at is None:
+        """The bridge has written the outstanding request (or its newest retry copy): its clock
+        starts now."""
+        if self._requests_in_flight and self._request_sent_at is None:
             self._request_sent_at = time.monotonic()
+
+    @property
+    def requests_in_flight(self) -> int:
+        """Request messages on the wire and still owed an answer (a retry is another copy)."""
+        return self._requests_in_flight
 
     @property
     def request_retries(self) -> int:
@@ -1221,7 +1248,7 @@ class HostScreenPipeline:
         nothing is outstanding). ``elapsed`` is for tests; production passes ``None``, and then a
         request that has not been written yet (``_request_sent_at is None``) is never re-sent.
         """
-        if self.mode is not Mode.PROXY or not self._request_outstanding or self._paused:
+        if self.mode is not Mode.PROXY or not self._requests_in_flight or self._paused:
             return b""
         if self.display is None or self.display.rect is None:
             return b""
@@ -1234,13 +1261,12 @@ class HostScreenPipeline:
         if waited < REQUEST_WATCHDOG_S:
             return b""
         self._request_retries += 1
-        self._request_outstanding = False
         # The retry is cut from the display that is selected NOW and it is the only thing this
         # call may return: a request still sitting in the queue was built for whatever crop was
         # selected when it was queued, and writing it here would ask the server for a rectangle
         # the viewer is no longer looking at.
         self._upstream_out.clear()
-        self._queue_request(self._covered())
+        self._queue_retry()
         return self.take_upstream()
 
     # ---- display switching ---------------------------------------------------------------
@@ -1277,7 +1303,7 @@ class HostScreenPipeline:
         self._dirty.clear()
         self._want_full = True
         self._viewer_credit = 0
-        self._request_outstanding = False
+        self._requests_in_flight = 0   # the old crop's requests are not this display's
         self._request_sent_at = None
         # A request still sitting in the queue was built from the OLD display's crop. It must never
         # be written: the server would answer a rectangle this viewer is no longer looking at, and
@@ -1367,7 +1393,7 @@ class HostScreenPipeline:
         # A request sitting in the queue was built for a crop that is not being looked at; it must
         # not reach the wire when the picture resumes.
         self._upstream_out.clear()
-        self._request_outstanding = False
+        self._requests_in_flight = 0
         self._request_sent_at = None
         if not paused and self.mode is Mode.PROXY:
             self._want_full = True

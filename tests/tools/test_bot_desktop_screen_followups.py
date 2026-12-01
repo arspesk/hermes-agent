@@ -281,7 +281,7 @@ def test_a_console_session_switch_that_swallows_the_answer_does_not_freeze_the_s
     """The 09:58 repro: one TCP connection, ``vfb 1`` becomes ``vfb 0``, upstream goes silent.
 
     screensharingd keeps the socket open and simply never answers the FramebufferUpdateRequest
-    that was in flight across the switch, so a pipeline that trusts ``_request_outstanding``
+    that was in flight across the switch, so a pipeline that trusts ``_requests_in_flight``
     waits for ever on a connection that is still ESTABLISHED.
     """
     pipeline = ready_pipeline()
@@ -512,3 +512,61 @@ def test_cursor_updates_per_viewer_are_capped():
         delivered += len(_cursor_frames(pipeline.take_viewer()))
     assert delivered <= rt.MAX_CURSOR_UPDATES, (
         f"{delivered} cursor updates were minted for one viewer")
+# ---- security L6: a late answer is accounted for and never ratchets ------------------------------
+
+
+def test_a_late_answer_to_the_original_request_does_not_ask_for_another_frame(monkeypatch):
+    """L6: the retry is a COPY of the same request; one answer retires one copy, never a new ask."""
+    monkeypatch.setattr(rt, "REQUEST_WATCHDOG_S", 0.0)
+    pipeline = ready_pipeline(2)
+    pipeline.request_sent()                      # the first request is on the wire
+
+    assert pipeline.watch_request()[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST])
+    pipeline.request_sent()                      # and the bridge writes the retry copy
+    assert pipeline.request_retries == 1
+
+    # The answer to the ORIGINAL request finally arrives, after the retry went out.
+    pipeline.feed_server(raw_update(CLOCK_RECT, (10, 20, 30)))
+    pipeline.take_frame()                        # the bridge's paint pass settles the pixels
+
+    assert pipeline.take_upstream() == b"", "a late answer is not an excuse to ask again"
+    assert pipeline.request_retries == 1, "an answer never counts as a retry"
+
+
+def test_a_late_answer_keeps_the_retry_on_the_watchdogs_clock(monkeypatch):
+    """L6: clearing the clock on a late answer leaves the retry copy waiting for ever."""
+    clock = [1000.0]
+    monkeypatch.setattr(rt.time, "monotonic", lambda: clock[0])
+    pipeline = ready_pipeline(2)
+    pipeline.request_sent()                      # request on the wire at t=1000
+
+    clock[0] += 1.5
+    assert pipeline.watch_request(), "the answer is late: the bridge asks again"
+    pipeline.request_sent()                      # the retry copy is written at t=1001.5
+
+    clock[0] += 0.1
+    pipeline.feed_server(raw_update(CLOCK_RECT, (10, 20, 30)))   # the original's answer, late
+
+    clock[0] += 0.5                              # 0.6 s after the retry: not timed out yet
+    assert pipeline.watch_request() == b""
+    clock[0] += 0.5                              # 1.1 s after the retry: its answer never came
+    assert pipeline.watch_request()[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST]), \
+        "the retry copy is still owed an answer, so its clock keeps running"
+    assert pipeline.request_retries == 2
+
+
+def test_the_retrys_own_answer_returns_to_one_request_in_flight(monkeypatch):
+    """L6: once both copies are answered the connection is back to a single request, not a ratchet."""
+    monkeypatch.setattr(rt, "REQUEST_WATCHDOG_S", 0.0)
+    pipeline = ready_pipeline(2)
+    pipeline.request_sent()
+    pipeline.watch_request()
+    pipeline.request_sent()
+
+    for _ in range(2):                           # the original's answer, then the retry's
+        pipeline.feed_server(raw_update(CLOCK_RECT, (10, 20, 30)))
+        pipeline.take_frame()
+
+    requests = pipeline.take_upstream()
+    assert requests[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST])
+    assert len(requests) == 10, "exactly one new request: no surplus piled up"
