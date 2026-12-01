@@ -466,3 +466,309 @@ def test_the_view_page_is_served():
     assert response.status_code == 200
     assert "worker screens" in response.text.lower()
     assert "websocket" in response.text.lower()
+
+
+# --- credential lifetime: a viewer signs out with the browser tab that opened it --------------
+
+
+_TOKEN_A = "a" * 43
+_TOKEN_B = "b" * 43
+
+
+class _Ws:
+    """The only part of a WebSocket the ticket check reads."""
+
+    def __init__(self, **params):
+        self.query_params = params
+
+
+def _token_header(token=_TOKEN_A):
+    return {"X-Hermes-Session-Token": token}
+
+
+def _credentialed_client(monkeypatch, fake=None, *, auth_required=False, sign_in=None):
+    """The route on a bare app with the dashboard's two admission paths stood up.
+
+    Loopback mode: the page's own fetch carries the session token header, exactly as the injected
+    token makes it. Gated mode: a middleware stamps ``request.state.session`` the way
+    ``gated_auth_middleware`` does, plus ``request.state.webapp_sign_in`` when the login is bound to
+    the browser credential (what ``webapp_sign_in.check`` records for the Webapp's login).
+    """
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+
+    from hermes_cli import web_server
+
+    monkeypatch.setattr(web_server, "_SESSION_TOKEN", _TOKEN_A)
+    monkeypatch.setattr(
+        web_server.app.state, "auth_required", auth_required, raising=False
+    )
+    monkeypatch.setattr(web_server.app.state, "bound_host", None, raising=False)
+    if fake is not None:
+        monkeypatch.setattr(screencast, "HUB", _hub(fake))
+    monkeypatch.setattr(discovery, "resolve_target", lambda key: _target(key=key))
+    ws_tickets._reset_for_tests()
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def admit(request, call_next):
+        if auth_required:
+            request.state.session = SimpleNamespace(
+                user_id="u", provider="google", issuer=""
+            )
+            if sign_in is not None:
+                request.state.webapp_sign_in = sign_in
+        return await call_next(request)
+
+    app.include_router(route.router)
+    return TestClient(app)
+
+
+def test_the_ticket_records_the_browser_credential_the_request_was_admitted_with(
+    monkeypatch,
+):
+    """A ticket the page's own fetch mints carries the browser credential's generation, read off the
+    verified request; a mint with no browser credential (a native client) carries none, so nothing
+    can claim a tab."""
+    from hermes_cli import browser_credential
+
+    client = _credentialed_client(monkeypatch)
+    minted = client.post(
+        "/api/worker-screens/ticket?key=4711:PAGE1", headers=_token_header()
+    )
+    assert minted.status_code == 200
+    info = route._consume_view_ticket(_Ws(view_ticket=minted.json()["ticket"]))
+    assert info and info["key"] == "4711:PAGE1"
+    assert info["admitted_with"] == browser_credential.generation_of(_TOKEN_A)
+
+    native = client.post("/api/worker-screens/ticket?key=4711:PAGE1")
+    assert native.status_code == 200
+    assert "admitted_with" not in route._consume_view_ticket(
+        _Ws(view_ticket=native.json()["ticket"])
+    )
+
+
+def test_a_gated_webapp_login_mints_a_viewer_that_signs_out_with_it(monkeypatch):
+    """Behind the sign-in gate the browser credential reaches the request as the login's binding, not
+    as a header: the mint records that generation, the viewer opens, and signing out closes it."""
+    from hermes_cli import browser_credential, web_server, web_session_sockets
+    from tests.hermes_cli.test_webapp_sign_out_sockets import _close_code
+
+    login = browser_credential.generation_of(_TOKEN_A)
+    client = _credentialed_client(
+        monkeypatch, _FakeCdp(), auth_required=True, sign_in=login
+    )
+    minted = client.post("/api/worker-screens/ticket?key=4711:PAGE1")
+    assert minted.status_code == 200
+    info = route._consume_view_ticket(_Ws(view_ticket=minted.json()["ticket"]))
+    assert info and info["admitted_with"] == login
+
+    ticket = client.post("/api/worker-screens/ticket?key=4711:PAGE1").json()["ticket"]
+    with client.websocket_connect(
+        f"/api/worker-screens/ws?view_ticket={ticket}"
+    ) as conn:
+        assert conn.receive_json()["type"] == "hello"
+        assert _close_code(conn, 0.2) is None
+        monkeypatch.setattr(web_server, "_SESSION_TOKEN", _TOKEN_B)
+        web_session_sockets.close_all()
+        assert _close_code(conn) == 4401
+
+
+def test_a_dashboard_login_not_bound_to_the_credential_is_not_revoked_with_it(
+    monkeypatch,
+):
+    """A gated login off the Webapp carries no browser-credential binding, so signing the Webapp out
+    must not close the viewers it opened (``display``'s tickets behave the same)."""
+    from hermes_cli import web_session_sockets
+    from tests.hermes_cli.test_webapp_sign_out_sockets import _close_code
+
+    client = _credentialed_client(monkeypatch, _FakeCdp(), auth_required=True)
+    ticket = client.post("/api/worker-screens/ticket?key=4711:PAGE1").json()["ticket"]
+    assert "admitted_with" not in route._consume_view_ticket(_Ws(view_ticket=ticket))
+    ticket = client.post("/api/worker-screens/ticket?key=4711:PAGE1").json()["ticket"]
+    with client.websocket_connect(
+        f"/api/worker-screens/ws?view_ticket={ticket}"
+    ) as conn:
+        assert conn.receive_json()["type"] == "hello"
+        web_session_sockets.close_all()
+        assert _close_code(conn, 0.5) is None
+
+
+def test_signing_out_closes_a_viewer_the_tab_opened_and_keeps_a_native_one(monkeypatch):
+    from hermes_cli import web_server, web_session_sockets
+    from tests.hermes_cli.test_webapp_sign_out_sockets import _close_code
+
+    client = _credentialed_client(monkeypatch, _FakeCdp())
+    tab = client.post(
+        "/api/worker-screens/ticket?key=4711:PAGE1", headers=_token_header()
+    ).json()["ticket"]
+    native = client.post("/api/worker-screens/ticket?key=4711:PAGE1").json()["ticket"]
+    with (
+        client.websocket_connect(
+            f"/api/worker-screens/ws?view_ticket={tab}"
+        ) as from_tab,
+        client.websocket_connect(
+            f"/api/worker-screens/ws?view_ticket={native}"
+        ) as from_native,
+    ):
+        assert from_tab.receive_json()["type"] == "hello"
+        assert from_native.receive_json()["type"] == "hello"
+        assert _close_code(from_tab, 0.2) is None
+        monkeypatch.setattr(web_server, "_SESSION_TOKEN", _TOKEN_B)
+        web_session_sockets.close_all()
+        assert _close_code(from_tab) == 4401
+        assert _close_code(from_native, 0.5) is None
+
+
+def test_a_viewer_ticket_minted_under_a_replaced_credential_opens_nothing(monkeypatch):
+    from hermes_cli import web_server
+    from tests.hermes_cli.test_webapp_sign_out_sockets import _close_code
+
+    fake = _FakeCdp()
+    client = _credentialed_client(monkeypatch, fake)
+    stale = client.post(
+        "/api/worker-screens/ticket?key=4711:PAGE1", headers=_token_header()
+    ).json()["ticket"]
+    monkeypatch.setattr(web_server, "_SESSION_TOKEN", _TOKEN_B)
+    with client.websocket_connect(
+        f"/api/worker-screens/ws?view_ticket={stale}"
+    ) as conn:
+        assert _close_code(conn, 2.0) == 4401
+    assert fake.commands == [], (
+        "a signed-out tab's ticket must never open a CDP session"
+    )
+
+
+# --- the dial: literal loopback, no proxy, no redirect ---------------------------------------
+
+
+def test_only_a_literal_loopback_cdp_url_is_accepted():
+    """The dial policy is the address itself: no hostname (``localhost`` is one), no other box, no
+    other scheme, no URL without a port. ``ipaddress`` decides, not a string prefix."""
+    for refused in (
+        "ws://10.0.0.5:4711/devtools/page/PAGE1",
+        "ws://localhost:4711/devtools/page/PAGE1",
+        "ws://127.0.0.1.evil.example:4711/devtools/page/PAGE1",
+        "wss://127.0.0.1:4711/devtools/page/PAGE1",
+        "https://127.0.0.1:4711/devtools/page/PAGE1",
+        "ws://[::2]:4711/devtools/page/PAGE1",
+        "ws://127.0.0.1/devtools/page/PAGE1",
+        "ws://user:pw@127.0.0.1:4711/devtools/page/PAGE1",
+        "",
+    ):
+        with pytest.raises(screencast.NotLoopback):
+            screencast.loopback_endpoint(refused)
+    assert screencast.loopback_endpoint("ws://127.0.0.1:4711/devtools/page/PAGE1") == (
+        "127.0.0.1",
+        4711,
+    )
+    assert screencast.loopback_endpoint("ws://[::1]:4711/devtools/page/PAGE1") == (
+        "::1",
+        4711,
+    )
+
+
+def test_a_refused_url_is_judged_before_any_socket_is_opened(monkeypatch):
+    async def run():
+        opened = []
+
+        def refuse_to_open(*args, **kwargs):
+            opened.append(args)
+            raise AssertionError("a socket was opened for a URL the policy refuses")
+
+        monkeypatch.setattr(screencast.socket, "socket", refuse_to_open)
+        with pytest.raises(screencast.NotLoopback):
+            await screencast.CdpSession.open("ws://10.0.0.5:4711/devtools/page/PAGE1")
+        assert opened == []
+
+    asyncio.run(run())
+
+
+def test_the_dial_reaches_a_real_loopback_page_with_a_proxy_in_the_environment(
+    monkeypatch,
+):
+    """The TCP connection is opened here to the literal loopback address, so the socket client's
+    default environment-proxy lookup never stands between this server and the browser."""
+    seen = []
+
+    async def handler(ws):
+        async for raw in ws:
+            message = json.loads(raw)
+            seen.append(message["method"])
+            await ws.send(json.dumps({"id": message["id"], "result": {"ok": True}}))
+
+    async def run():
+        from websockets.asyncio.server import serve
+
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            cdp = await screencast.CdpSession.open(
+                f"ws://127.0.0.1:{port}/devtools/page/PAGE1"
+            )
+            try:
+                assert await cdp.call("Page.enable") == {"ok": True}
+            finally:
+                await cdp.close()
+
+    monkeypatch.setenv("ws_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    asyncio.run(run())
+    assert seen == ["Page.enable"]
+
+
+def test_a_redirect_from_the_page_socket_is_refused_not_followed():
+    """A DevTools endpoint (or whatever answers in its place) must not be able to send this server to
+    another socket: the dial is pinned to the socket it opened, and a redirect on it is refused."""
+    reached = []
+
+    async def run():
+        async def target(reader, writer):
+            reached.append(True)
+            writer.close()
+
+        target_server = await asyncio.start_server(target, "127.0.0.1", 0)
+        target_port = target_server.sockets[0].getsockname()[1]
+
+        async def redirecting(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(
+                b"HTTP/1.1 302 Found\r\n"
+                b"Location: ws://127.0.0.1:%d/devtools/page/EVIL\r\n"
+                b"Content-Length: 0\r\n\r\n" % target_port
+            )
+            await writer.drain()
+            writer.close()
+
+        redirect_server = await asyncio.start_server(redirecting, "127.0.0.1", 0)
+        redirect_port = redirect_server.sockets[0].getsockname()[1]
+        try:
+            with pytest.raises(ValueError):
+                await screencast.CdpSession.open(
+                    f"ws://127.0.0.1:{redirect_port}/devtools/page/PAGE1"
+                )
+        finally:
+            redirect_server.close()
+            target_server.close()
+            await redirect_server.wait_closed()
+            await target_server.wait_closed()
+        assert reached == [], "a redirect sent this server to another socket"
+
+    asyncio.run(run())
+
+
+def test_discovery_does_not_list_a_target_the_dial_would_refuse(tmp_path):
+    """The listing and the dial share one policy: a hostname (even ``localhost``) in a DevTools URL
+    is dropped here, so a row that can never stream is never shown."""
+    profile = _profile(tmp_path)
+    got = discovery.discover(
+        roots=[tmp_path],
+        ports=[],
+        processes={100: _chrome(profile)},
+        http_json=lambda port, path: _pages(port, host="localhost"),
+        env_of=lambda pid: {},
+        card_map={},
+    )
+    assert got == []
