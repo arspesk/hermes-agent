@@ -36,3 +36,18 @@ def redact_config_value(value: Any, _depth: int = 0) -> Any:
         return [redact_config_value(v, _depth + 1) for v in value]
     return value
 
+
+
+def strip_console_secrets(config: Any) -> Any:
+    """Copy of a full config READ without the Screen console credentials a client has no use for.
+
+    ``bot_desktop.remote_password`` is the foreign RFB password the gateway presents on the viewer's behalf (the
+    macOS console password never lives in config at all). The key is dropped, not masked: the dashboard form
+    PUTs back what it read and a mask would then be written over the real value, while a missing key is simply
+    not overwritten (the save deep-merges onto disk)."""
+    if not isinstance(config, dict):
+        return config
+    block = config.get("bot_desktop")
+    if not isinstance(block, dict) or "remote_password" not in block:
+        return config
+    return {**config, "bot_desktop": {k: v for k, v in block.items() if k != "remote_password"}}

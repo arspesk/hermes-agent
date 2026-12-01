@@ -607,6 +607,9 @@ def _bot_desktop_keeps_linux_semantics(request, monkeypatch):
     from tools.bot_desktop import host_display
     # An env switch, not a patch: tests that spawn a child process must see it there too.
     monkeypatch.setenv(host_display.DISABLE_ENV, "0")
+    # The lease is machine-global on a Mac whatever that switch says (the switch must never blind the fence), so
+    # the per-profile lease semantics the Linux tests assert need their own seam.
+    monkeypatch.setenv(host_display.NO_CONSOLE_FENCE_ENV, "1")
 
 
 @pytest.fixture(autouse=True)

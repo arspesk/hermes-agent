@@ -151,6 +151,7 @@ method("display.install", params=ProfileParams, result=DisplayInstallResult,
 class DisplayLeaseAcquireParams(ProfileParams):
     viewer_id: str
     reason: str | None = None
+    takeover: bool | None = None  # macOS console only: replace another human holder (explicit and logged)
 
 
 class DisplayLeaseResult(Result):

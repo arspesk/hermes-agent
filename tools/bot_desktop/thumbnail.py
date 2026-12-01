@@ -10,6 +10,7 @@ import base64
 import io
 import os
 import threading
+import time
 from typing import Optional
 
 from tools.bot_desktop import runtime
@@ -49,23 +50,70 @@ def _local_grab(max_size: tuple[int, int], quality: int):
                 os.environ["XAUTHORITY"] = previous
 
 
-def thumbnail_data_url(max_size: tuple[int, int] = THUMB_MAX, quality: int = 72) -> Optional[str]:
-    """``data:image/jpeg;base64,...`` of the running screen, or ``None`` when no screen is up."""
-    endpoint = runtime.remote_endpoint()
-    if endpoint is not None:
-        if runtime.host_display_mode() and not runtime.remote_password():
-            return None  # host display without its credential: nothing to grab, and the pane says so
-        import asyncio
-        from tools.bot_desktop.rfb_thumbnail import grab
-        try:
-            image = asyncio.run(grab(endpoint, runtime.remote_password()))
-        except TimeoutError as exc:
-            raise TimeoutError("remote screen thumbnail timed out while connecting or reading RFB") from exc
-    else:
-        image = _local_grab(max_size, quality)
-        if isinstance(image, str) or image is None:
-            return image
+# Remote previews dial a real RFB login each time, so they are single-flight: one at a time per process, whoever
+# asks. On a Mac every bot's Screen hero polls the SAME console, so a frame is also cached for a few seconds and
+# shared (the Desktop asks every ~4 s per bot; without this each ask is a fresh VNC login on the physical console).
+_HOST_PREVIEW_TTL_S = 5.0
+_PREVIEW_WAIT_S = 15.0
+_remote_preview_lock = threading.Lock()
+_host_frame: dict = {}
+
+
+def _reset_preview_cache() -> None:
+    with _remote_preview_lock:
+        _host_frame.clear()
+
+
+def _encode(image, max_size: tuple[int, int], quality: int) -> str:
     image.thumbnail(max_size)
     buf = io.BytesIO()
     image.convert("RGB").save(buf, "JPEG", quality=quality, optimize=True)
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _grab_remote(endpoint: tuple[str, int]):
+    import asyncio
+    from tools.bot_desktop.rfb_thumbnail import grab
+    try:
+        return asyncio.run(grab(endpoint, runtime.remote_password()))
+    except TimeoutError as exc:
+        raise TimeoutError("remote screen thumbnail timed out while connecting or reading RFB") from exc
+
+
+def _host_preview(endpoint: tuple[str, int], max_size: tuple[int, int], quality: int) -> Optional[str]:
+    """The Mac console's frame, at most one VNC login per TTL however many bots ask. A frame is only shared while
+    the console's lease has not moved since it was taken, so what a human typed never reaches a later viewer."""
+    from tools.bot_desktop import lease
+    key = (max_size, quality)
+    held = _host_frame.get("frame")
+    if held and held["key"] == key and time.monotonic() - held["at"] < _HOST_PREVIEW_TTL_S:
+        current = lease.get()
+        if current.holder == lease.AGENT and current.epoch == held["epoch"]:
+            return held["data_url"]
+    before = lease.get()
+    data_url = _encode(_grab_remote(endpoint), max_size, quality)
+    after = lease.get()
+    if before.holder == lease.AGENT and after.holder == lease.AGENT and after.epoch == before.epoch:
+        _host_frame["frame"] = {"key": key, "at": time.monotonic(), "epoch": before.epoch, "data_url": data_url}
+    else:
+        _host_frame.clear()
+    return data_url
+
+
+def thumbnail_data_url(max_size: tuple[int, int] = THUMB_MAX, quality: int = 72) -> Optional[str]:
+    """``data:image/jpeg;base64,...`` of the running screen, or ``None`` when no screen is up."""
+    endpoint = runtime.remote_endpoint()
+    if endpoint is None:
+        image = _local_grab(max_size, quality)
+        return image if isinstance(image, str) or image is None else _encode(image, max_size, quality)
+    host = runtime.host_display_mode()
+    if host and not runtime.remote_password():
+        return None  # host display without its credential: nothing to grab, and the pane says so
+    if not _remote_preview_lock.acquire(timeout=_PREVIEW_WAIT_S):
+        raise TimeoutError("another remote screen preview is still in progress")
+    try:
+        if host:
+            return _host_preview(endpoint, max_size, quality)
+        return _encode(_grab_remote(endpoint), max_size, quality)
+    finally:
+        _remote_preview_lock.release()

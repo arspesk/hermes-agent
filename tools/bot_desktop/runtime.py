@@ -793,6 +793,10 @@ def _host_display_status(profile: Optional[str]) -> DesktopStatus:
     except ValueError as exc:
         host, port, error = None, None, str(exc)
     is_configured = host_display.configured()
+    try:
+        password_env = host_display.password_env_name()
+    except ValueError as exc:
+        password_env, error = host_display.DEFAULT_PASSWORD_ENV, error or str(exc)
     is_reachable = host is not None and host_display.reachable()
     locked = host_display.console_locked() if is_reachable else None
     return DesktopStatus(
@@ -801,7 +805,7 @@ def _host_display_status(profile: Optional[str]) -> DesktopStatus:
         geometry=geometry(), install_command=None, browser=None, placement=host_display.PLACEMENT,
         remote=f"{host}:{port}" if host is not None else None,
         host_display={"configured": is_configured, "reachable": is_reachable, "locked": locked,
-                      "password_env": host_display.password_env_name(), "error": error})
+                      "password_env": password_env, "error": error})
 
 
 def _sandbox_status(profile: Optional[str], where) -> DesktopStatus:

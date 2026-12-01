@@ -16,6 +16,7 @@ from hermes_cli.web_routers._common import (
     is_redacted_credential_preview, redacted_credential_preview, scoped_to_thread,
 )
 from hermes_cli.config_backend import CONFIG_MUTATION_LOCK, refusing_locked_omissions
+from hermes_cli.config_secret_display import strip_console_secrets
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_config import (
     _denormalize_config_from_web, _normalize_config_for_web, _schema_with_dynamic_provider_options,
@@ -87,7 +88,9 @@ async def get_config(profile: Optional[str] = None, include_defaults: bool = Tru
     # context, so the profile override stays scoped to the worker thread.
     # Opt in to saved values so clients can distinguish user choices from defaults.
     config = await scoped_to_thread(
-        profile, lambda: _normalize_config_for_web(load_config() if include_defaults else read_raw_config())
+        profile,
+        lambda: strip_console_secrets(
+            _normalize_config_for_web(load_config() if include_defaults else read_raw_config())),
     )
     # Strip internal keys that the frontend shouldn't see or send back
     return {k: v for k, v in config.items() if not k.startswith("_")}
@@ -280,6 +283,16 @@ def _catalog_provider_env_metadata() -> dict:
     return meta
 
 
+def _console_secret_env_names() -> set:
+    """The env names that hold the Mac console's VNC password for the active profile scope (the default and
+    the configured alias). They are write-only through the settings API: set and clear, never read back."""
+    from tools.bot_desktop import host_display
+    return host_display.secret_env_names()
+
+
+_CONSOLE_SECRET_MASK = "«redacted-secret»"  # no leading/trailing characters of the value, presence only
+
+
 @router.get("/api/env")
 async def get_env_vars(profile: Optional[str] = None):
     # _profile_scope takes _SKILLS_PROFILE_LOCK and load_env()/catalog
@@ -290,6 +303,7 @@ async def get_env_vars(profile: Optional[str] = None):
 def _get_env_vars_sync(profile: Optional[str] = None):
     with _profile_scope(profile):
         env_on_disk = load_env()
+        console_secrets = _console_secret_env_names()
     channel_keys = _channel_managed_env_keys()
     catalog_meta = _catalog_provider_env_metadata()
 
@@ -300,7 +314,8 @@ def _get_env_vars_sync(profile: Optional[str] = None):
         # gaps (description/url) and always supplies provider grouping hints.
         return {
             "is_set": bool(value),
-            "redacted_value": redacted_credential_preview(value),
+            "redacted_value": (_CONSOLE_SECRET_MASK if value else None) if var_name in console_secrets
+            else redacted_credential_preview(value),
             "description": info.get("description") or cat_meta.get("description", ""),
             "url": info.get("url") if info.get("url") is not None else cat_meta.get("url"),
             "category": info.get("category") or cat_meta.get("category", ""),
@@ -1219,6 +1234,11 @@ async def reveal_env_var(
     the SPA), rate limiting (max 5 reveals per 30s window) and audit logging.
     """
     _require_token(request)
+    if body.key in await scoped_to_thread(body.profile or profile, _console_secret_env_names):
+        # The console credential stays on the gateway: it is presented to Screen Sharing server-side and
+        # never reaches a client, so no settings client may read it back either (write-only).
+        _log.info("env/reveal refused: %s is a console credential", body.key)
+        raise HTTPException(status_code=403, detail=f"{body.key} is write-only: it is used on the gateway and never revealed")
 
     now = time.time()
     cutoff = now - _REVEAL_WINDOW_SECONDS

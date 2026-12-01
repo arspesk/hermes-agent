@@ -1536,6 +1536,7 @@ export interface DisplayLeaseAcquireParams {
   profile?: string | null
   viewer_id: string
   reason?: string | null
+  takeover?: boolean | null
 }
 export interface DisplayLeaseResult {
   lease: DisplayLease

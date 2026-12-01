@@ -17544,6 +17544,18 @@
             ],
             "default": null,
             "title": "Reason"
+          },
+          "takeover": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Takeover"
           }
         },
         "required": [

@@ -396,7 +396,9 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
 
     try {
       const result = await displayRequest<{ lease: DisplayLease }>(bot, 'display.lease.acquire', {
-        viewer_id: viewer.id
+        viewer_id: viewer.id,
+        // This button is the explicit "take over": on the Mac's single console it is what may replace a human holder.
+        takeover: true
       })
 
       setScreenLease(bot, result.lease)
@@ -452,12 +454,13 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
 
   if (hostView && hostView.kind !== 'live') {
     const notConfigured = hostView.kind === 'not-configured'
+    const body = notConfigured ? t.screen.hostNotConfiguredBody(hostView.passwordEnv) : t.screen.hostUnreachableBody
+    // A config problem (a malformed password alias, a refused endpoint) is the reason, not "Screen Sharing is off".
+    const description = hostView.error ? `${body} (${hostView.error})` : body
 
     return (
       <EmptyState
-        description={
-          notConfigured ? t.screen.hostNotConfiguredBody(hostView.passwordEnv) : t.screen.hostUnreachableBody
-        }
+        description={description}
         title={notConfigured ? t.screen.hostNotConfiguredTitle : t.screen.hostUnreachableTitle}
       />
     )

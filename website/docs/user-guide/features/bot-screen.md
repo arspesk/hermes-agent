@@ -156,8 +156,13 @@ when Screen Sharing answers on `127.0.0.1:5900` and the password below is set.
    (Apple's own security types are not spoken; type 2 is).
 2. Store that password in the environment variable
    `HERMES_HOST_VNC_PASSWORD` (for example in `~/.hermes/.env`). To use another
-   name, set `computer_use.host_display.vnc_password_env`. The value is never put
-   in `config.yaml`. Unset or empty reads as *not configured* in the pane.
+   name, set `computer_use.host_display.vnc_password_env` to a plain variable
+   name (no `${...}`, no spaces; anything else is a config error shown in the
+   pane). The value is never put in `config.yaml`. Unset or empty reads as *not
+   configured* in the pane. It is write-only through the settings API: the
+   env listing shows presence only, `env/reveal` refuses it, the child
+   environment of terminal commands never carries it, and the foreign-RFB
+   `bot_desktop.remote_password` is left out of config reads.
 
 How it behaves:
 
@@ -170,9 +175,17 @@ How it behaves:
   server-side; the viewer is offered "no authentication", so neither the password
   nor the challenge response reaches Desktop or the logs.
 - **One host-global lease.** There is one physical console, so the control lease
-  is shared by every profile. While a person holds it, `computer_use` returns
+  is shared by every profile and every Hermes root of the account: one file,
+  `~/.hermes/bot-desktop/host-lease.json` of the OS user, whatever `HERMES_HOME`
+  or the viewer switch say. If it cannot be read, `computer_use` fails closed
+  with `human_has_control`. While a person holds it, `computer_use` returns
   `human_has_control`, and keystrokes or clicks from a viewer that does not hold
-  the lease are dropped.
+  the lease are dropped. Another viewer cannot replace a human holder by simply
+  asking: **Take over** is an explicit action (`display.lease.acquire` with
+  `takeover: true`), and it, like a forced release, is logged.
+- **Previews are cheap.** Every bot's Screen hero polls the same console, so one
+  frame is shared for a few seconds (one VNC login at a time, never more), and a
+  preview that reads more than one framebuffer's worth of data is cut off.
 - **The lease only fences Hermes.** A normal Screen Sharing session (Finder or the
   Screens app) bypasses it; the pane says so.
 - **Locked or asleep console.** The pane shows the lock screen as it is, with a

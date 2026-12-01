@@ -116,7 +116,7 @@ export function setScreenViewer(bot: RosterRow, viewer: ScreenViewer | null): vo
 /** macOS: the pane shows the Mac's real console over its own Screen Sharing. There is nothing to install or
  *  start, so the pane renders these three states instead of the Start/Install flow. `null` = not host display. */
 export type HostDisplayView =
-  | { kind: 'not-configured'; passwordEnv: string }
+  | { kind: 'not-configured'; passwordEnv: string; error: string | null }
   | { kind: 'unreachable'; error: string | null }
   | { kind: 'live'; locked: boolean | null }
 
@@ -128,7 +128,7 @@ export function hostDisplayView(status: DisplayStatus | null | undefined): HostD
   }
 
   if (!host.configured) {
-    return { kind: 'not-configured', passwordEnv: host.password_env }
+    return { kind: 'not-configured', passwordEnv: host.password_env, error: host.error ?? null }
   }
 
   if (!host.reachable || !status?.running) {

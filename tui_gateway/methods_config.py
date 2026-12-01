@@ -9,6 +9,7 @@ import threading
 from .method_ctx import HandlerRegistry, bind_module
 from ._env import env_int
 
+from hermes_cli.config_secret_display import strip_console_secrets as _strip_console_secrets
 from hermes_constants import DEFAULT_INDICATOR_STYLE, INDICATOR_STYLES
 from hermes_constants import display_hermes_home as _display_hermes_home
 
@@ -259,7 +260,7 @@ _CONFIG_GETTERS = {
     "provider": _cfg_get_provider,
     "profile": lambda params: {"home": str(_hermes_home), "display": _display_hermes_home()},
     "project": _cfg_get_project,
-    "full": lambda params: {"config": _load_cfg()},
+    "full": lambda params: {"config": _strip_console_secrets(_load_cfg())},
     "prompt": lambda params: {"prompt": _load_cfg().get("custom_prompt", "")},
     "skin": lambda params: {"value": _display_raw().get("skin", "default")},
     # Normalised like the TUI renders it (frontend falls back to the default for the same inputs).

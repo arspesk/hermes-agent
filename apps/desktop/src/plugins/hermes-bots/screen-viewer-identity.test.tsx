@@ -191,3 +191,18 @@ it('says the screen needs HTTPS where an insecure origin has no crypto.subtle, b
     Reflect.deleteProperty(globalThis.crypto, 'subtle')
   }
 })
+
+it('Take over is the explicit action: it names the minted viewer and asks for a takeover of the console', async () => {
+  const view = render(<BotScreenPane bot={bot} />)
+  await waitFor(() => expect(vi.mocked(displayRequest)).toHaveBeenCalledWith(bot, 'display.observe', expect.anything()))
+  await act(async () => {})
+
+  await act(async () => {
+    view.getByText('Take over').click()
+  })
+  expect(vi.mocked(displayRequest)).toHaveBeenCalledWith(bot, 'display.lease.acquire', {
+    viewer_id: MINTED,
+    takeover: true
+  })
+  view.unmount()
+})

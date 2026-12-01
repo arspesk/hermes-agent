@@ -107,7 +107,8 @@ describe('hostDisplayView (macOS: the pane shows the Mac\u2019s real console)', 
   it('a missing password is "not configured" and names the env var to set', () => {
     expect(hostDisplayView(host({ configured: false }, false))).toEqual({
       kind: 'not-configured',
-      passwordEnv: 'HERMES_HOST_VNC_PASSWORD'
+      passwordEnv: 'HERMES_HOST_VNC_PASSWORD',
+      error: null
     })
   })
 

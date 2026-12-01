@@ -62,7 +62,7 @@ const bot: RosterRow = { name: 'default', connectionId: 'mini', connectionKind: 
 
 const hostStatus = (running: boolean, hostDisplay: Partial<NonNullable<DisplayStatus['host_display']>>): DisplayStatus => ({
   profile: 'default',
-  profile_key: '/Users/clawbro/.hermes',
+  profile_key: '/profiles/test-host-display',
   supported: true,
   installed: true,
   missing: [],
@@ -126,4 +126,17 @@ it('an unlocked live console shows no locked note', async () => {
   expect(view.getByText('Real console')).toBeTruthy()
   expect(view.queryByText(/Console is locked/)).toBeNull()
   view.unmount()
+})
+
+it('a config error is shown as the reason instead of being hidden behind "Screen Sharing is off"', async () => {
+  const error = 'computer_use.host_display.vnc_password_env must be a plain environment variable name'
+  const view = await mount(hostStatus(false, { configured: false, error }))
+
+  expect(view.getByText(new RegExp(error))).toBeTruthy()
+  view.unmount()
+
+  const off = await mount(hostStatus(false, { reachable: false, error: 'refused: not a loopback endpoint' }))
+
+  expect(off.getByText(/refused: not a loopback endpoint/)).toBeTruthy()
+  off.unmount()
 })

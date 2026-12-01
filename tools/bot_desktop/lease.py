@@ -57,14 +57,19 @@ class Lease:
         return asdict(self)
 
 
+def viewer_hash(viewer_id: Optional[str]) -> Optional[str]:
+    """A short, non-reversible name for a viewer id (the id itself is a capability and never leaves the gateway)."""
+    import hashlib
+    return hashlib.sha256(viewer_id.encode()).hexdigest()[:12] if viewer_id else None
+
+
 def public_view(lease: Lease) -> dict[str, object]:
     """The lease as anything outside the gateway may see it (RPC results, the ``display.lease`` broadcast,
     the CLI): the holder's viewer id is a capability — whoever presents it co-drives or releases the lease —
     so it is replaced by a short hash the holder can match against its own id to know it is in control."""
-    import hashlib
     d = lease.as_dict()
     d["viewer_id"] = None
-    d["viewer_hash"] = hashlib.sha256(lease.viewer_id.encode()).hexdigest()[:12] if lease.viewer_id else None
+    d["viewer_hash"] = viewer_hash(lease.viewer_id)
     return d
 
 
@@ -76,9 +81,11 @@ HOST_KEY = "host-display"
 
 
 def _host_global() -> bool:
-    """macOS host-display mode: ONE physical console shared by every profile, so one lease for all of them."""
+    """macOS: ONE physical console shared by every profile and every Hermes root of the account, so one lease
+    for all of them. Keyed on the platform, NOT on the viewer switch: turning the pane off in one process must
+    not make that process's ``computer_use`` blind to a human at the console."""
     from tools.bot_desktop import host_display
-    return host_display.active()
+    return host_display.console_authority()
 
 
 def lease_file(profile_key: Optional[str] = None) -> Path:
@@ -162,7 +169,11 @@ class _locked:
 
 
 def get(profile_key: Optional[str] = None) -> Lease:
-    return _read(_path(profile_key))
+    try:
+        path = _path(profile_key)
+    except Exception:  # no lease authority to read (no account home, ...): fail CLOSED, like a corrupt file
+        return Lease(holder=HUMAN, viewer_id="unreadable-lease", reason="lease location unavailable")
+    return _read(path)
 
 
 def on_change(listener: Callable[[str, Lease], None]) -> Callable[[], None]:
@@ -207,12 +218,21 @@ def _transition(profile_key: Optional[str], mutate: Callable[[Lease], bool]) -> 
     return lease
 
 
-def acquire(viewer_id: str, *, profile_key: Optional[str] = None, reason: str = "") -> Lease:
-    """Human ``viewer_id`` takes control. Last writer wins: a second viewer evicts the first, and the
-    RFB bridge closes the evicted socket so its UI drops to view-only."""
+def acquire(viewer_id: str, *, profile_key: Optional[str] = None, reason: str = "", takeover: bool = False) -> Lease:
+    """Human ``viewer_id`` takes control. On a per-profile (Linux) screen the last writer wins: a second viewer
+    evicts the first, and the RFB bridge closes the evicted socket so its UI drops to view-only. On the
+    machine-global console a plain acquire never replaces ANOTHER human holder (the caller reads the returned
+    lease to see whether it got control): replacing one takes an explicit, logged ``takeover=True``."""
     def _m(lease: Lease) -> bool:
         if lease.holder == HUMAN and lease.viewer_id == viewer_id:
             return False  # already theirs: no epoch bump, `since` and the reason on screen stay put
+        if lease.holder == HUMAN and _host_global():
+            if not takeover:
+                logger.info("bot-desktop host-display lease: acquire by %s refused, %s holds the console "
+                            "(an explicit takeover is required)", viewer_hash(viewer_id), viewer_hash(lease.viewer_id))
+                return False
+            logger.warning("bot-desktop host-display lease: viewer %s took over the console from %s",
+                           viewer_hash(viewer_id), viewer_hash(lease.viewer_id))
         # The agent's ask ("please log in to X") stays as the takeover reason: the human needs it
         # on screen WHILE they act, not only before they clicked Take over.
         lease.holder, lease.viewer_id, lease.since = HUMAN, viewer_id, time.time()
@@ -222,14 +242,14 @@ def acquire(viewer_id: str, *, profile_key: Optional[str] = None, reason: str = 
 
 
 def release(viewer_id: Optional[str] = None, *, profile_key: Optional[str] = None,
-            unless_human: bool = False, epoch: Optional[int] = None) -> Lease:
+            unless_human: bool = False, epoch: Optional[int] = None, forced: bool = False) -> Lease:
     """Return control to the agent. With ``viewer_id`` only that holder may release (a stale viewer
     closing its window must not yank control from the one who took over after it). ``unless_human``
     makes a bare release a no-op while any human holds: the decision is taken under the file lock,
     so a takeover racing a check-then-release cannot be silently revoked. ``epoch`` releases only the
     lease generation the caller judged: any transition since (a takeover, a hand-back and re-take by the
-    same viewer) keeps the lease. Callers read the returned lease's holder to learn whether anything
-    happened."""
+    same viewer) keeps the lease. ``forced`` marks an explicit operator override of a human holder: it is
+    logged. Callers read the returned lease's holder to learn whether anything happened."""
     def _m(lease: Lease) -> bool:
         if epoch is not None and lease.epoch != epoch:
             logger.info("bot-desktop lease: release of epoch %d ignored, the lease changed since", epoch)
@@ -246,6 +266,9 @@ def release(viewer_id: Optional[str] = None, *, profile_key: Optional[str] = Non
             # Already the agent's. Bumping the epoch here would make a legitimately admitted in-flight
             # agent action (a double-clicked Hand back, a stray CLI stop) look overtaken and get voided.
             return False
+        if forced and lease.holder == HUMAN and lease.viewer_id != viewer_id:
+            logger.warning("bot-desktop lease: forced release of the human lease held by %s",
+                           viewer_hash(lease.viewer_id))
         lease.holder, lease.viewer_id, lease.since, lease.reason = AGENT, None, time.time(), ""
         return True
     return _transition(profile_key, _m)
@@ -263,7 +286,7 @@ def viewer_may_send_input(viewer_id: str, *, profile_key: Optional[str] = None) 
 def assert_agent_may_act(profile_key: Optional[str] = None) -> Lease:
     """The lease as of now, or ``HumanHasControl``. Callers keep the returned ``epoch`` and compare it
     with ``get().epoch`` after an admitted action: a change means a human took over mid-flight."""
-    lease = get(profile_key)
+    lease = get(profile_key)  # fails closed itself when the lease cannot be read
     if lease.holder == HUMAN:
         raise HumanHasControl(
             "A human has taken over this desktop (they may be entering a credential). Screen actions and "

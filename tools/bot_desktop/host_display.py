@@ -12,8 +12,10 @@ nothing:
   ``computer_use.host_display.vnc_password_env`` (default ``HERMES_HOST_VNC_PASSWORD``), never from a config
   value, and it is used only gateway-side by :mod:`tools.bot_desktop.rfb_auth`: the viewer is offered security
   type None, so the password and the DES challenge response never reach the client.
-* **Lease** is host-global (:mod:`tools.bot_desktop.lease`): one physical console is shared by every profile.
-  The lease fences the pane and built-in ``computer_use``; a normal Screen Sharing session bypasses it.
+* **Lease** is machine-global (:mod:`tools.bot_desktop.lease`): one physical console is shared by every profile
+  and every Hermes root of this account, so it lives at ONE fixed per-account path (independent of
+  ``HERMES_HOME`` and of the viewer switch) and fails closed when it cannot be read. The lease fences the pane
+  and built-in ``computer_use``; a normal Screen Sharing session bypasses it.
 
 ``active()`` is the single gate; tests monkeypatch ``sys.platform``.
 """
@@ -22,7 +24,9 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import plistlib
+import re
 import socket
 import subprocess
 import sys
@@ -54,9 +58,32 @@ def _cfg() -> dict[str, Any]:
     return block if isinstance(block, dict) else {}
 
 
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
 def password_env_name() -> str:
+    """The env var holding the password: ``vnc_password_env``, a LITERAL variable name (no ``${...}``
+    interpolation, no path or shell syntax), else the default. ``ValueError`` for anything else, so a
+    config value can never steer the lookup at an unrelated secret."""
     name = _cfg().get("vnc_password_env")
-    return name.strip() if isinstance(name, str) and name.strip() else DEFAULT_PASSWORD_ENV
+    if not isinstance(name, str) or not name.strip():
+        return DEFAULT_PASSWORD_ENV
+    name = name.strip()
+    if _ENV_NAME.fullmatch(name) is None:
+        raise ValueError("computer_use.host_display.vnc_password_env must be a plain environment variable name")
+    return name
+
+
+def secret_env_names() -> set[str]:
+    """Every env name that may hold the console password for this profile: the default and the configured
+    alias. Settings reads and the reveal endpoint refuse these; it never raises (a malformed alias is
+    simply not a name)."""
+    names = {DEFAULT_PASSWORD_ENV}
+    try:
+        names.add(password_env_name())
+    except Exception:
+        pass
+    return names
 
 
 def password() -> str:
@@ -74,7 +101,10 @@ def password() -> str:
 
 
 def configured() -> bool:
-    return bool(password())
+    try:
+        return bool(password())
+    except ValueError:  # a malformed alias: nothing is configured (status reports why)
+        return False
 
 
 def endpoint() -> tuple[str, int]:
@@ -120,10 +150,23 @@ def validate_peer(address: str) -> None:
         raise ValueError("host display only dials a loopback peer")
 
 
+# Test seam, never set in production: lets the Linux-semantics suite run per-profile leases (also in child
+# processes) on a Mac dev machine. The viewer switch above deliberately does NOT reach the fence.
+NO_CONSOLE_FENCE_ENV = "HERMES_BOT_DESKTOP_NO_CONSOLE_FENCE"
+
+
+def console_authority() -> bool:
+    """This machine's console is the Mac's own, whatever ``HERMES_BOT_DESKTOP_HOST_DISPLAY`` says: the viewer
+    switch turns the pane off, never the fence that protects a human at the console."""
+    return sys.platform == "darwin" and os.environ.get(NO_CONSOLE_FENCE_ENV) != "1"
+
+
 def lease_path() -> Path:
-    """One lease file for the whole machine, beside the profiles rather than inside one."""
-    from hermes_constants import get_default_hermes_root
-    return get_default_hermes_root() / "bot-desktop" / "host-lease.json"
+    """The ONE lease file for the console: the OS account's default Hermes home (``~/.hermes`` by the
+    password database, not ``$HOME`` and not ``HERMES_HOME``), so every profile, worker root and process of this
+    account reads the same file."""
+    from hermes_constants import account_default_hermes_home
+    return account_default_hermes_home() / "bot-desktop" / "host-lease.json"
 
 
 def reachable(timeout: float = _PROBE_TIMEOUT_S) -> bool:

@@ -266,7 +266,7 @@ def test_viewer_without_the_lease_cannot_inject_input_but_the_holder_can(tmp_pat
                 await asyncio.sleep(0.3)
                 ws.send(_KEY + _UPDATE)
                 assert await _next(received) == _UPDATE
-                lease.acquire("watcher", profile_key=str(tmp_path / "profiles" / "third"))
+                lease.acquire("watcher", profile_key=str(tmp_path / "profiles" / "third"), takeover=True)
                 await asyncio.sleep(0.3)
                 ws.send(_KEY + _POINTER)
                 assert await _next(received) == _KEY + _POINTER

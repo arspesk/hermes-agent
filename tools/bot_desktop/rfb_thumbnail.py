@@ -7,6 +7,29 @@ import struct
 
 from tools.bot_desktop.rfb_auth import authenticate
 
+# One preview is one framebuffer, so its WHOLE work is bounded by that framebuffer: the bytes read, the pixels
+# decoded and the messages handled, summed over the grab (the per-field caps below only bound a single read).
+_MAX_MESSAGES = 256       # bells, clipboard notices and empty updates tolerated before the first full update
+_SLACK_BYTES = 1 << 20    # server-name, clipboard and message headers on top of the pixels
+
+
+class _Budget:
+    def __init__(self, width: int, height: int):
+        self.pixels = width * height
+        self.bytes = self.pixels * 4 + _SLACK_BYTES
+        self.messages = _MAX_MESSAGES
+
+    def message(self) -> None:
+        self.messages -= 1
+        if self.messages < 0:
+            raise ValueError("remote preview exceeds its work budget (too many messages)")
+
+    def spend(self, size: int, pixels: int = 0) -> None:
+        self.bytes -= size
+        self.pixels -= pixels
+        if self.bytes < 0 or self.pixels < 0:
+            raise ValueError("remote preview exceeds its work budget")
+
 
 async def grab(endpoint: tuple[str, int], password: str):
     from PIL import Image
@@ -24,6 +47,7 @@ async def grab(endpoint: tuple[str, int], password: str):
             if not width or not height or width * height > 16_777_216 or name_size > 65536:
                 raise ValueError("remote framebuffer exceeds thumbnail limits")
             await reader.readexactly(name_size)
+            budget = _Budget(width, height)
             # Request a known true-color format and mandatory Raw encoding only.
             pixel_format = struct.pack(">BBBBHHHBBB3x", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
             writer.write(b"\x00\0\0\0" + pixel_format)
@@ -33,6 +57,7 @@ async def grab(endpoint: tuple[str, int], password: str):
             image = Image.new("RGB", (width, height))
             while True:
                 kind = (await reader.readexactly(1))[0]
+                budget.message()
                 if kind == 2:  # Bell has no body.
                     continue
                 if kind == 3:
@@ -40,6 +65,7 @@ async def grab(endpoint: tuple[str, int], password: str):
                     size = int.from_bytes(header[3:], "big")
                     if size > 256 * 1024:
                         raise ValueError("remote clipboard exceeds thumbnail limits")
+                    budget.spend(size)
                     await reader.readexactly(size)
                     continue
                 if kind != 0:
@@ -54,6 +80,7 @@ async def grab(endpoint: tuple[str, int], password: str):
                     x, y, w, h, encoding = struct.unpack(">HHHHi", await reader.readexactly(12))
                     if encoding != 0 or not w or not h or x + w > width or y + h > height:
                         raise ValueError("invalid remote framebuffer rectangle")
+                    budget.spend(w * h * 4, w * h)  # before the body is read: an over-budget rectangle costs nothing
                     pixels = await reader.readexactly(w * h * 4)
                     image.paste(Image.frombytes("RGB", (w, h), pixels, "raw", "BGRX"), (x, y))
                 return image

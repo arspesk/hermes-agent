@@ -105,7 +105,7 @@ def _(rid, params: dict) -> dict:
     force = bool(params.get("force"))
     # Refusal and release are ONE lease transition: a takeover landing between a separate human_holds()
     # check and the release would be acknowledged to the human and then silently revoked here.
-    if _bd_lease.release(unless_human=not force).holder == _bd_lease.HUMAN:
+    if _bd_lease.release(unless_human=not force, forced=force).holder == _bd_lease.HUMAN:
         return _err(rid, _DISPLAY_ERR, "a human holds this screen; pass force: true to stop it anyway",
                     data={"code": "viewer_mismatch"})
     try:
@@ -261,7 +261,11 @@ def _(rid, params: dict) -> dict:
     # that reads the new lease against the old stamp takes it for an abandoned one and stops the screen under
     # the human who just took it.
     _bd_runtime.touch_activity()
-    lease = _bd_lease.acquire(viewer_id, reason=str(params.get("reason") or ""))
+    lease = _bd_lease.acquire(viewer_id, reason=str(params.get("reason") or ""), takeover=bool(params.get("takeover")))
+    if lease.holder == _bd_lease.HUMAN and lease.viewer_id != viewer_id:
+        # Machine-global console held by another viewer: not replaced unless the caller says takeover.
+        return _err(rid, _DISPLAY_ERR, "another viewer controls this console; pass takeover: true to take it over",
+                    data={"code": "lease_held", "lease": _bd_lease.public_view(lease)})
     return _ok(rid, {"lease": _bd_lease.public_view(lease)})
 
 
@@ -275,7 +279,8 @@ def _(rid, params: dict) -> dict:
     if viewer_id is not None and not params.get("force") and (refused := _foreign_viewer_id(rid, viewer_id)) is not None:
         return refused
     # Same atomicity as display.stop: the "is a human holding?" decision happens inside the transition.
-    lease = _bd_lease.release(viewer_id, unless_human=viewer_id is None and not params.get("force"))
+    lease = _bd_lease.release(viewer_id, unless_human=viewer_id is None and not params.get("force"),
+                              forced=bool(params.get("force")))
     if viewer_id is None and lease.holder == _bd_lease.HUMAN:
         return _err(rid, _DISPLAY_ERR, "viewer_id required to release another viewer's lease (or pass force: true)",
                     data={"code": "viewer_mismatch"})
