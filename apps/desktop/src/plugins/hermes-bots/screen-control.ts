@@ -35,6 +35,13 @@ export type ControlEffects = {
   virtualLogin: () => void
   /** ...and it proved it was THIS viewer's own connection. */
   consoleTookOver: () => void
+  /**
+   * The bridge re-encodes this connection, so the two text capabilities exist here: `pause`
+   * (stop the picture while the pane is hidden) and `flowControl` (acknowledge each frame).
+   * A raw/passthrough route never sends this frame; sending either message there is a protocol
+   * error (close 1003), so the pane must not speak before it is told it may.
+   */
+  capabilities: (next: { pause: boolean; flowControl: boolean }) => void
 }
 
 /**
@@ -46,12 +53,22 @@ export type ControlEffects = {
  *   later false or unknown poll proves nothing about this connection and must not retract it.
  * * `host_session.console` is a claim about this attach (the bridge checked sole membership), so it
  *   answers the hint instead.
+ * * `capabilities` is what the bridge will accept from this connection at all.
  */
 export function applyControlFrame(payload: Record<string, unknown>, effects: ControlEffects): void {
   if (payload.op === 'input_capability') {
     effects.input({
       input: payload.input !== false,
       reason: typeof payload.reason === 'string' ? payload.reason : null
+    })
+
+    return
+  }
+
+  if (payload.op === 'capabilities') {
+    effects.capabilities({
+      pause: payload.pause === true,
+      flowControl: payload.flow_control === true
     })
 
     return
@@ -69,11 +86,28 @@ export function applyControlFrame(payload: Record<string, unknown>, effects: Con
 }
 
 /**
+ * The pane's delivery acknowledgement: one text frame per binary frame the socket received.
+ *
+ * The bridge allows at most `MAX_FRAMES_IN_FLIGHT` unacknowledged frames once it has seen one of
+ * these, which is what bounds how old a picture can be when it reaches the canvas: an ASGI send
+ * completes when the bytes enter the transport, not when the browser reads them, so without this
+ * a slow reader could be handed seconds of stale frames. Only sent after the `capabilities` frame
+ * advertised `flow_control`.
+ */
+export function frameAckFrame(): string {
+  return JSON.stringify({ op: 'frame_ack' })
+}
+
+/**
  * Watch the document's visibility for one attach and tell the bridge each time it changes.
  *
  * Returns the teardown for that attach. The socket is dialled before the pane can speak on it, so
  * the first answer is sent on `open`; an already-open socket gets it immediately. A pane that opens
  * in a background tab is paused from its first frame.
+ *
+ * Arm this ONLY after the bridge's `capabilities` frame said `pause: true`. A raw/passthrough
+ * route (Xvnc, another VNC endpoint) rejects text frames with close 1003 `RFB is binary`, and an
+ * ordinary raw viewer that was sent this message before paint disconnected exactly that way.
  */
 export function routeVisibility(
   socket: {
@@ -128,14 +162,18 @@ export function readControlFrame(text: string): Record<string, unknown> | null {
  *
  * noVNC owns the socket: its `Websock` feeds EVERY message through `new Uint8Array(event.data)`,
  * so a text frame becomes a run of zero bytes inside its RFB parser and desynchronises the
- * stream. The bridge's control frames (`input_capability`, `host_state`, `host_session`) are
- * text, so the pane reads them itself. noVNC binds `onmessage` synchronously inside the RFB constructor, so
- * wrapping it immediately afterwards keeps every text frame out of noVNC while binary frames
- * flow into it untouched.
+ * stream. The bridge's control frames (`input_capability`, `host_state`, `host_session`,
+ * `capabilities`) are text, so the pane reads them itself. noVNC binds `onmessage` synchronously
+ * inside the RFB constructor, so wrapping it immediately afterwards keeps every text frame out of
+ * noVNC while binary frames flow into it untouched.
+ *
+ * `onBinary` (optional) sees each binary frame the socket received before noVNC does — that is
+ * where the pane counts the frames it must acknowledge for the bridge's freshness bound.
  */
 export function routeControlFrames(
   socket: { onmessage: ((event: MessageEvent) => void) | null },
-  onControl: (payload: Record<string, unknown>) => void
+  onControl: (payload: Record<string, unknown>) => void,
+  onBinary?: () => void
 ): void {
   const inner = socket.onmessage
 
@@ -150,6 +188,7 @@ export function routeControlFrames(
       return
     }
 
+    onBinary?.()
     inner?.call(socket, event)
   }
 }

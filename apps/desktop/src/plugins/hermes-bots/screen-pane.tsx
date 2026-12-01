@@ -30,7 +30,7 @@ import {
   retainBotScreen,
   viewerHash
 } from './screen-connection'
-import { applyControlFrame, badgeKind, routeControlFrames, routeVisibility } from './screen-control'
+import { applyControlFrame, badgeKind, frameAckFrame, routeControlFrames, routeVisibility } from './screen-control'
 import { ImageSwitchCard } from './screen-image-switch'
 import { ScreenNotInstalled } from './screen-install'
 import {
@@ -335,17 +335,44 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
         client.viewOnly = !leaseHeldBy(observe.lease, minted)
         // The bridge speaks JSON beside the RFB bytes. noVNC would read a text frame as a run of
         // zero bytes, so the pane claims them first (it binds its own handler in the constructor).
-        routeControlFrames(ws, payload => {
-          if (generation !== attachGeneration.current) {
-            return  // a frame from an attach the pane has already replaced
-          }
+        // The two text messages this pane may send (pause, frame_ack) are armed by the bridge's
+        // `capabilities` frame below: a raw/passthrough route answers text with close 1003, so
+        // before that frame arrives the pane stays binary-only, exactly like a plain VNC client.
+        let pauseArmed = false
+        let flowControl = false
+        routeControlFrames(
+          ws,
+          payload => {
+            if (generation !== attachGeneration.current) {
+              return  // a frame from an attach the pane has already replaced
+            }
 
-          applyControlFrame(payload, {
-            input: setInput,
-            virtualLogin: () => setSawVirtualLogin(true),
-            consoleTookOver: () => setConsoleTookOver(true)
-          })
-        })
+            applyControlFrame(payload, {
+              input: setInput,
+              virtualLogin: () => setSawVirtualLogin(true),
+              consoleTookOver: () => setConsoleTookOver(true),
+              capabilities: next => {
+                flowControl = next.flowControl
+
+                if (next.pause && !pauseArmed) {
+                  pauseArmed = true
+                  // Load budget: a hidden pane tells the bridge to stop the picture. Armed only
+                  // now, because the bridge just confirmed it re-encodes this connection and
+                  // accepts the message; sent immediately so a pane opened hidden pauses at once.
+                  visibilityCleanup.current = routeVisibility(ws)
+                }
+              }
+            })
+          },
+          () => {
+            // One ack per binary frame the socket received: the bridge's delivery credit stops at
+            // MAX_FRAMES_IN_FLIGHT unacknowledged frames, which is what keeps a slow reader from
+            // being handed seconds of stale picture.
+            if (flowControl && ws.readyState === 1 /* WebSocket.OPEN */) {
+              ws.send(frameAckFrame())
+            }
+          }
+        )
         client.addEventListener('connect', () => {
           if (generation === attachGeneration.current) {
             setConn('live')
@@ -390,8 +417,9 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
           void refresh()
         })
         rfb.current = client
-        // Load budget: a hidden pane tells the bridge to stop the picture; see routeVisibility.
-        visibilityCleanup.current = routeVisibility(ws)
+        // Load budget: a hidden pane tells the bridge to stop the picture — but only once the
+        // bridge's `capabilities` frame has confirmed this connection accepts the message (armed
+        // in the control handler above). Until then the pane is a plain binary RFB client.
         // Explicit user paste only: a native `paste` event on the canvas (never polling, never
         // logged) forwarded as noVNC ClientCutText. `viewOnly` is read live off `client`, so a
         // paste after control changes hands mid-session is silently dropped, same as the gateway's
