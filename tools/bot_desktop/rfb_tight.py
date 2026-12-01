@@ -1495,6 +1495,15 @@ class HostScreenPipeline:
             return
         self._frames_written += 1
 
+    def note_shared_frame_sent(self) -> None:
+        """A frame from a shared capture was written to this viewer's socket.
+
+        Same monotonic written/acked bookkeeping as :meth:`frame_sent`, for frames this pipeline did
+        not cut: the bridge writes them and the pane acknowledges them exactly the same way, so the
+        delivery credit still bounds how much picture can sit in the transport unread.
+        """
+        self._frames_written += 1
+
     def frame_ack(self, count: int = 1) -> None:
         """The viewer received (and will decode) ``count`` frames: its delivery credit is on.
 

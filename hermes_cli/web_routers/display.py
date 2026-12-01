@@ -753,11 +753,19 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                     # A sibling owns this display's capture: forward the frames it publishes,
                     # whole messages only. The 100 ms wait is the worst-case delay before this
                     # viewer notices it has been promoted and starts capturing itself.
+                    if (active.delivery_credit
+                            and active.frames_in_flight >= MAX_FRAMES_IN_FLIGHT):
+                        # The pane has not acknowledged what it already has: handing it more would
+                        # put frames it will read seconds from now into the transport, which is
+                        # exactly the staleness the credit exists to prevent.
+                        await asyncio.sleep(0.01)
+                        continue
                     try:
                         frame = await asyncio.wait_for(member.queue.get(), 0.1)
                     except TimeoutError:
                         continue
                     await send_bytes(frame)
+                    active.note_shared_frame_sent()
                     stats["frames"] += 1
                     stats["first_frame_at"] = stats["first_frame_at"] or loop.time()
                     stats["last_frame_at"] = loop.time()
