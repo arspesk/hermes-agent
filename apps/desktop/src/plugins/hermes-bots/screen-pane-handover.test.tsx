@@ -161,6 +161,8 @@ beforeEach(() => {
         sockets.push(this as unknown as FakeSocket)
       }
       addEventListener() {}
+      removeEventListener() {}
+      send() {}
       deliver(data: string | ArrayBuffer) {
         this.onmessage?.({ data })
       }
