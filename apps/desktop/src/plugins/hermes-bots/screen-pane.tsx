@@ -63,9 +63,6 @@ type ConnState = 'idle' | 'attaching' | 'live' | 'error'
 /** What the bridge says about this connection's input, per connection (`input_capability`). */
 type InputCapability = { input: boolean; reason: string | null }
 
-/** What the console itself is doing (`host_state`): locked, and whether this is a virtual login. */
-type HostConsoleState = { locked: boolean | null; virtualLogin: boolean | null }
-
 /** Bridge close code when another viewer took the lease (mirrors tui_gateway display bridge). */
 const CLOSE_CONTROL_TAKEN = 4000
 /** Evictions arriving this soon after dialing count toward the loop budget; slower ones reset it. */
@@ -160,13 +157,15 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
   // The bridge's per-connection answers, both delivered as text frames beside the RFB bytes:
   // whether THIS connection can forward input at all (and why not), and what the console is doing.
   const [input, setInput] = useState<InputCapability | null>(null)
-  // Per-connection console-session state. `host_state` is HOST-GLOBAL — another viewer can be the
-  // one sitting in a login window — so it may raise the banner, but only THIS connection's own
-  // evidence (`host_session`, sent by its bridge when pixels from this socket prove the console
-  // took over) may clear it. Once cleared it stays cleared for this connection: re-showing it was
-  // what made the pane redial into a fresh login-window session (#903).
-  const [hostConsole, setHostConsole] = useState<HostConsoleState>({ locked: null, virtualLogin: null })
+  // The login hint is latched per ATTACH, not mirrored from the host. `host_state.virtual_login` is
+  // HOST-GLOBAL — another viewer can be the one in a login window — so a positive answer is the
+  // only thing that frame may do here: a later `false` or unknown poll alone never dismisses a
+  // banner this attach already showed (#913). Only `host_session` from THIS attach's bridge (the
+  // gateway saw the host edge while this was the only viewer, so no virtual login session exists
+  // anywhere) or the reader's dismiss hides it. A genuinely new connection starts neutral.
+  const [sawVirtualLogin, setSawVirtualLogin] = useState(false)
   const [consoleTookOver, setConsoleTookOver] = useState(false)
+  const [loginBannerDismissed, setLoginBannerDismissed] = useState(false)
   const attachGeneration = useRef(0)
   const dialedAt = useRef(0)
   const rapidEvictions = useRef(0)
@@ -262,8 +261,11 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
       setError(null)
       // Whatever the last connection negotiated does not describe this one.
       setInput(null)
-      // Nor does its console session: a new socket has no switch evidence of its own yet.
+      // Nor does its console session: a new socket has no switch evidence of its own yet, so the
+      // latch and the reader's dismissal belong to the old attach and start over here.
+      setSawVirtualLogin(false)
       setConsoleTookOver(false)
+      setLoginBannerDismissed(false)
 
       try {
         // Load the client BEFORE dialing: noVNC's Websock installs its own `onopen`, so a socket that
@@ -345,18 +347,21 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
           }
 
           if (payload.op === 'host_state') {
-            const locked = typeof payload.locked === 'boolean' ? payload.locked : null
-            const virtualLogin = typeof payload.virtual_login === 'boolean' ? payload.virtual_login : null
-            setHostConsole({ locked, virtualLogin })
+            // Host-global, so a positive answer is the only thing it can do here: it latches the
+            // hint for THIS attach. A later false or unknown answer proves nothing about this
+            // connection and must not retract what the reader has already been shown.
+            if (payload.virtual_login === true) {
+              setSawVirtualLogin(true)
+            }
 
             return
           }
 
           if (payload.op === 'host_session') {
-            // This connection's own bridge saw the console take over ITS upstream (pixels / a new
-            // framebuffer geometry after the host reported the switch). Clear the banner and keep
-            // the RFB connection: a redial would land in a fresh login window (#903).
-            if (payload.switch === true) {
+            // This attach's own bridge saw the host's login window become the console while this
+            // was the ONLY viewer attached: no virtual login session exists anywhere, so the hint
+            // is answered. Keep the RFB connection — a redial would land in a fresh login window.
+            if (payload.console === true) {
               setConsoleTookOver(true)
             }
 
@@ -777,13 +782,23 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
           </div>
         ) : null}
         <div className="pointer-events-none absolute inset-x-0 top-0 flex flex-col">
-          {hostConsole.virtualLogin && !consoleTookOver ? (
-            // A locked Mac gives a password-only viewer its OWN login-window session. It is not
-            // the console, and it will not start showing it by itself once the console unlocks —
-            // but the SAME connection becomes the console when the human logs in there, so the
-            // banner clears on this connection's own evidence and the socket is kept.
-            <div className="bg-amber-950/85 px-3 py-1.5 text-center text-xs text-amber-100">
-              {t.screen.virtualLoginBanner}
+          {sawVirtualLogin && !consoleTookOver && !loginBannerDismissed ? (
+            // A locked Mac gives a password-only viewer its OWN login-window session. It is not the
+            // console, and the host-global flag alone cannot tell this viewer whether it is still
+            // in one: with a second viewer attached the gateway never claims a takeover, so the
+            // hint stays up (unconfirmed) and can be dismissed for this attach. The same
+            // connection becomes the console when the human logs in there, and its own bridge then
+            // clears the hint without a redial (a redial lands in a fresh login window, #903).
+            <div className="pointer-events-auto flex items-center justify-center gap-2 bg-amber-950/85 px-3 py-1.5 text-center text-xs text-amber-100">
+              <span>{t.screen.virtualLoginBanner}</span>
+              <Button
+                aria-label={t.screen.virtualLoginDismiss}
+                onClick={() => setLoginBannerDismissed(true)}
+                size="icon-xs"
+                variant="ghost"
+              >
+                <Codicon name="close" />
+              </Button>
             </div>
           ) : null}
           {evicted ? (

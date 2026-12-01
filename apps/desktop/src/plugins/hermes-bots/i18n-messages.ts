@@ -398,8 +398,12 @@ export type BotsMessages = {
     viewOnly: string
     viewOnlyNegotiating: string
     viewOnlyHostDisplay: string
-    /** Every password-only connection lands in a login-window session until someone logs in. */
+    /** A password-only connection may be in its own login-window session rather than the console.
+     *  The wording is a hint, not a claim: with several viewers the pane cannot know whose
+     *  session a host-wide login-window report belongs to. */
     virtualLoginBanner: string
+    /** Accessible name for the hint's dismiss control (local to this attach, sends nothing). */
+    virtualLoginDismiss: string
     /** The gateway's existing read-only live view of headless test Chromes. */
     workerScreens: string
     workerScreensFailed: string

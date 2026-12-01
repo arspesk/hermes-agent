@@ -75,6 +75,30 @@ _CLOSE_REENCODE_FAILED = 1011
 
 _UNREADABLE_LEASE = object()
 
+#: Display viewers currently attached to each host console, keyed by the RFB endpoint they dial
+#: (the profile home when the screen lives inside the terminal backend instead). The gateway may
+#: only claim "the console took over" for a viewer when it is the ONLY one attached: with a second
+#: viewer the host-global ``virtual_login`` edge says nothing about any single connection, so the
+#: honest answer there is "unconfirmed" rather than either viewer's banner being cleared.
+_attached_viewers: dict = {}
+
+
+def _attach_viewer(key) -> None:
+    _attached_viewers[key] = _attached_viewers.get(key, 0) + 1
+
+
+def _detach_viewer(key) -> None:
+    remaining = _attached_viewers.get(key, 0) - 1
+    if remaining > 0:
+        _attached_viewers[key] = remaining
+    else:
+        _attached_viewers.pop(key, None)
+
+
+def _sole_viewer(key) -> bool:
+    """True when THIS host console has exactly one display viewer attached."""
+    return _attached_viewers.get(key, 0) == 1
+
 
 def _lease_stamp(path: Optional[Path]):
     """A cheap fingerprint of the authoritative lease file the input gate is verified against.
@@ -287,6 +311,9 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         await ws.close(code=_CLOSE_DESKTOP_GONE, reason="Bot Desktop is not running")
         return
 
+    # Every viewer attached to the same console shares this key, whichever profile opened it: the
+    # sole-viewer test is about the HOST's viewers, not this pane's.
+    viewers_key = endpoint if endpoint is not None else profile_home
     loop = asyncio.get_running_loop()
     evicted = asyncio.Event()
     # One lock around every viewer-bound write: the painter, the raw pumps and the control frames
@@ -520,22 +547,19 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
     # The upstream socket has two writers — the reader draining the pipeline and the painter's
     # watchdog — and both run on this loop, so a plain dict is enough.
     upstream: dict = {"writer": None}
-    # Per-connection console-session evidence. ``virtual_login`` from ``host_state`` is HOST-GLOBAL:
-    # a second viewer can sit in a login window while this one is on the console, so the flag may
-    # only raise the question for this connection. The answer is what this connection's OWN upstream
-    # shows — pixels (or a DesktopSize) arriving after the flag flipped, i.e. the switch happened
-    # here. Only that answer may clear this viewer's banner.
-    session = {"switch_pending": False, "switch_seen": False}
 
-    async def note_session_switch() -> None:
-        """Tell the pane the console took over THIS connection (once, after upstream proves it)."""
-        if session["switch_seen"] or not session["switch_pending"]:
-            return
-        session["switch_seen"] = True
-        session["switch_pending"] = False
-        _log.info("display ws: console session switched on this connection (viewer=%s display=%s)",
+    async def note_console_takeover() -> None:
+        """Tell the pane the login window became the console while it was the ONLY viewer.
+
+        ``host_state``'s ``virtual_login`` is host-global, so the edge on its own proves nothing
+        about one connection: with a second viewer attached the other one may still be sitting in
+        a login window. Only the sole-viewer edge is real evidence — there is no virtual login
+        session anywhere — and only then does the gateway claim the takeover for this viewer.
+        """
+        _log.info("display ws: console session switched (sole viewer, viewer=%s display=%s)",
                   _viewer_label(viewer_id), _display_summary())
-        await send_control({"op": "host_session", "switch": True})
+        await send_control({"op": "host_session", "console": True})
+
     authenticated = asyncio.Event()
     viewer_handshake = ViewerHandshake() if endpoint else None
 
@@ -579,7 +603,6 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 return
             _stamp_activity()
             if pipeline is not None and pipeline.mode is not Mode.PASSTHROUGH:
-                resizes_before = pipeline.desktop_resizes
                 try:
                     pipeline.feed_server(chunk)
                 except ProtocolError as exc:
@@ -592,7 +615,6 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 # other request the gateway was serving. Framing stays on-loop (cheap, ordered); the
                 # pixels convert in a worker thread and come back for the copy.
                 batch = pipeline.take_paints()
-                applied = False
                 if batch.paints:
                     try:
                         rendered = await asyncio.to_thread(render_paints, batch.paints,
@@ -601,19 +623,13 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                         _log.warning("display ws: cannot convert upstream pixels: %s", exc)
                         await close_viewer(_CLOSE_REENCODE_FAILED, "screen protocol error")
                         return
-                    applied = pipeline.apply_paints(batch, rendered)
+                    pipeline.apply_paints(batch, rendered)
                 # The next request is chosen only once this generation's paints are ON the canvas:
                 # sampling the cover before the deferred conversion marks it asks upstream for a
                 # full frame the viewer already has. A dry answer (nothing left to paint) lands
                 # here too, so it still makes progress instead of waiting for a request that will
                 # never be repeated.
                 pipeline.request_next()
-                if applied or pipeline.desktop_resizes != resizes_before:
-                    # THIS socket produced pixels (or a new framebuffer geometry) after the host
-                    # said the login window became the console: the handover happened here, which
-                    # is the only evidence that may clear this viewer's banner. A host-global flag
-                    # alone would clear the banner of a viewer that is still in a login window.
-                    await note_session_switch()
                 if not announced_proxy["done"] and pipeline.mode is Mode.PROXY:
                     announced_proxy["done"] = True
                     _log.info("display ws proxy: viewer=%s display=%s desktop=%r",
@@ -704,6 +720,10 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         frozen at that moment (Arsenii's "froze after password"). The bridge cannot undo that — it
         can only say so, so the pane can tell the human what it is looking at, and reconnect itself
         once the console is unlocked.
+
+        The true→false edge is host-global, so it only becomes a claim about THIS viewer when the
+        viewer is the only one attached: then no virtual login session exists anywhere, which is
+        the one case where the edge really means this connection is on the console now.
         """
         from tools.bot_desktop import host_display
 
@@ -718,15 +738,13 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 "locked": None if state is None else state["locked"],
                 "virtual_login": None if state is None else state["virtual_login"],
             }
-            if (last is not None and last.get("virtual_login") is True
-                    and payload["virtual_login"] is False):
-                # The host says the login window became the console. That is not proof for THIS
-                # viewer — another connection may still be the one in a login window — so it only
-                # arms the question; the reader clears it on this upstream's own evidence.
-                session["switch_pending"] = True
+            takeover = (last is not None and last.get("virtual_login") is True
+                        and payload["virtual_login"] is False and _sole_viewer(viewers_key))
             if payload != last:
                 last = payload
                 await send_control(payload)
+            if takeover:
+                await note_console_takeover()
             await asyncio.sleep(_HOST_STATE_INTERVAL_S)
 
     tasks = [asyncio.create_task(rfb_to_ws()), asyncio.create_task(ws_to_rfb()),
@@ -736,6 +754,9 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
     painter = asyncio.create_task(paint_frames()) if pipeline is not None else None
     # Console state only means anything for this Mac's real console.
     watchers = [asyncio.create_task(host_state_poll())] if host_mode else []
+    # From here until teardown this viewer counts toward the host's attached viewers; the poll
+    # above reads that count to decide whether an edge is evidence for this connection.
+    _attach_viewer(viewers_key)
     _log.info("display ws connect: viewer=%s profile=%s transport=%s",
               _viewer_label(viewer_id), profile_home, "remote" if endpoint is not None else "local")
     try:
@@ -759,6 +780,7 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             if exc and not isinstance(exc, (WebSocketDisconnect, ConnectionError)):
                 _log.debug("display ws ended: %r", exc)
     finally:
+        _detach_viewer(viewers_key)
         _log.info("display ws close: viewer=%s mode=%s display=%s frames=%d bytes=%d code=%s reason=%s",
                   _viewer_label(viewer_id), _mode_name(), _display_summary(),
                   pipeline.frames_sent if pipeline is not None else 0,
