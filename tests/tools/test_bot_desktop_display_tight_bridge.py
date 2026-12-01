@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import struct
 from pathlib import Path
 
@@ -123,10 +124,12 @@ class _ScreenSharing:
         self.silent = False  # a console switch swallows answers while the socket stays open
         self.errors = []
         self.handlers = set()
+        self.connections = 0  # upstream dials this fake has served (a redial would show up here)
 
     async def _serve(self, reader, writer):
         task = asyncio.current_task()
         self.handlers.add(task)
+        self.connections += 1
         self.stage = "dialed"
         try:
             writer.write(b"RFB 003.889\n")
@@ -417,8 +420,6 @@ async def _next_message(ws, predicate, timeout=5.0):
 
 
 async def _next_control(ws, op, timeout=5.0):
-    import json
-
     while True:
         payload = json.loads(await asyncio.wait_for(ws.text_events.get(), timeout))
         if payload.get("op") == op:
@@ -525,6 +526,146 @@ def test_the_bridge_tells_the_pane_the_console_is_locked_and_in_a_virtual_login(
             await asyncio.wait_for(ws.outgoing.get(), 5)
             state = await _next_control(ws, "host_state")
             assert state == {"op": "host_state", "locked": True, "virtual_login": True}
+        finally:
+            ws.disconnect(1000)
+            await asyncio.wait_for(task, 5)
+            running.close()
+            await running.wait_closed()
+            if server.handlers:
+                await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
+
+    asyncio.run(run())
+    _assert_no_errors(server)
+
+
+def test_a_sole_viewer_gets_the_console_claim_on_the_host_edge(tmp_path, monkeypatch):
+    """One viewer, true→false: the gateway says the console is here, once, on the same socket.
+
+    The pane latches the hint on `host_state`; only this frame may clear it. With a single viewer
+    the host-global edge is real evidence — no virtual login session exists anywhere — so the
+    bridge claims the takeover for this connection and the RFB stream is never redialled.
+    """
+    state = {"locked": True, "virtual_login": True, "console_user": None}
+    monkeypatch.setattr(host_display, "host_state", lambda: dict(state))
+    monkeypatch.setattr(display, "_HOST_STATE_INTERVAL_S", 0.01)
+    server = _ScreenSharing()
+    server.frames[3] = _frame(3, np.full((RECTS[3].h, RECTS[3].w, 3), (10, 20, 30), np.uint8))
+
+    async def run():
+        running = await asyncio.start_server(server._serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        ws = _Ws()
+        task = asyncio.create_task(display._bridge(ws, {"hermes_home": str(tmp_path), "viewer_id": "v"}))
+        try:
+            await ws.handshake()
+            await asyncio.wait_for(ws.outgoing.get(), 5)  # ServerInit
+            hint = await _next_control(ws, "host_state")
+            assert hint == {"op": "host_state", "locked": True, "virtual_login": True}
+
+            state.update({"locked": False, "virtual_login": False})
+            changed = await _next_control(ws, "host_state")
+            assert changed == {"op": "host_state", "locked": False, "virtual_login": False}
+
+            claim = await _next_control(ws, "host_session")
+            assert claim == {"op": "host_session", "console": True}
+            assert set(claim) == {"op", "console"}, "fixed server→viewer JSON: the op plus one boolean"
+
+            # Already false on the next polls: the claim is not repeated, and nothing redialled.
+            await asyncio.sleep(0.05)
+            claims = [p for p in map(json.loads, ws.texts) if p.get("op") == "host_session"]
+            assert claims == [claim]
+            assert server.connections == 1
+        finally:
+            ws.disconnect(1000)
+            await asyncio.wait_for(task, 5)
+            running.close()
+            await running.wait_closed()
+            if server.handlers:
+                await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
+
+    asyncio.run(run())
+    _assert_no_errors(server)
+
+
+def test_two_viewers_never_get_a_takeover_claim_for_a_host_wide_edge(tmp_path, monkeypatch):
+    """Two viewers, one global edge: neither connection is told the console is its own.
+
+    The host flag says a login window became the console, but with a second viewer attached it
+    cannot say WHICH session changed — so the gateway claims nothing and both panes keep the
+    unconfirmed hint their latched `host_state` raised.
+    """
+    state = {"locked": True, "virtual_login": True, "console_user": None}
+    monkeypatch.setattr(host_display, "host_state", lambda: dict(state))
+    monkeypatch.setattr(display, "_HOST_STATE_INTERVAL_S", 0.02)
+    server = _ScreenSharing()
+    server.frames[3] = _frame(3, np.full((RECTS[3].h, RECTS[3].w, 3), (10, 20, 30), np.uint8))
+
+    async def run():
+        running = await asyncio.start_server(server._serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        first, second = _Ws(), _Ws()
+        task_a = asyncio.create_task(display._bridge(first, {"hermes_home": str(tmp_path), "viewer_id": "a"}))
+        task_b = asyncio.create_task(display._bridge(second, {"hermes_home": str(tmp_path), "viewer_id": "b"}))
+        try:
+            await first.handshake()
+            await second.handshake()
+            await asyncio.wait_for(first.outgoing.get(), 5)   # ServerInit
+            await asyncio.wait_for(second.outgoing.get(), 5)
+            assert (await _next_control(first, "host_state"))["virtual_login"] is True
+            assert (await _next_control(second, "host_state"))["virtual_login"] is True
+
+            state.update({"locked": False, "virtual_login": False})
+            for ws in (first, second):
+                changed = await _next_control(ws, "host_state")
+                assert changed["virtual_login"] is False
+            # Both bridges have seen the edge, and a claim would already sit behind the host_state
+            # each one just sent: neither may carry one while both viewers are attached.
+            await asyncio.sleep(0.05)
+            for ws in (first, second):
+                assert not [p for p in map(json.loads, ws.texts) if p.get("op") == "host_session"]
+            assert server.connections == 2, "zero redials"
+        finally:
+            first.disconnect(1000)
+            second.disconnect(1000)
+            await asyncio.wait_for(asyncio.gather(task_a, task_b), 5)
+            running.close()
+            await running.wait_closed()
+            if server.handlers:
+                await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
+
+    asyncio.run(run())
+    _assert_no_errors(server)
+
+
+def test_a_viewer_cannot_send_host_session_to_the_bridge(tmp_path, monkeypatch):
+    """`host_session` is server→viewer only: the client control allowlist drops it."""
+    server = _ScreenSharing()
+    for info in DISPLAYS:
+        server.frames[info.id] = _frame(info.id, np.full((RECTS[info.id].h, RECTS[info.id].w, 3),
+                                                        (10, 20, 30), np.uint8))
+
+    async def run():
+        running = await asyncio.start_server(server._serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        ws = _Ws()
+        task = asyncio.create_task(display._bridge(ws, {"hermes_home": str(tmp_path), "viewer_id": "v"}))
+        try:
+            await ws.handshake()
+            await asyncio.wait_for(ws.outgoing.get(), 5)  # ServerInit
+            ws.send(struct.pack(">BxH", 2, 2) + struct.pack(">ii", 1, 7)
+                    + struct.pack(">BBHHHH", 3, 0, 0, 0, FB_W, FB_H))
+            await asyncio.wait_for(ws.outgoing.get(), 5)  # DesktopSize for the default display
+            await asyncio.wait_for(ws.outgoing.get(), 5)  # the first Tight frame
+            await _upstream_messages(server, 3)            # its request
+            _drain(server)
+
+            # A viewer may not forge the gateway's own claim; the allowlist drops it like any op
+            # it does not own, and the allowed display selection still goes through afterwards.
+            ws.send_viewer_text('{"op": "host_session", "console": true}')
+            ws.send_viewer_text('{"op": "display", "id": 2}')
+            desktop = await asyncio.wait_for(ws.outgoing.get(), 3)
+            assert struct.unpack(">HHHHi", desktop[4:16]) == (0, 0, 1280, 720, -223)
+            assert not [p for p in map(json.loads, ws.texts) if p.get("op") == "host_session"]
         finally:
             ws.disconnect(1000)
             await asyncio.wait_for(task, 5)

@@ -1,5 +1,5 @@
 /**
- * The login-window handover keeps the RFB connection (round 5).
+ * The login-window hint is latched per attach (round 6, #913).
  *
  * Every password-only connection starts in its OWN login-window session; when the human logs in
  * there, screensharingd switches that SAME TCP connection to the console and never answers the
@@ -7,10 +7,13 @@
  * the pane must not redial: a new connection lands in a fresh login window (#903).
  *
  * `host_state` is host-global (a second viewer can be the one in a login window), so it may only
- * RAISE the banner. The bridge's per-connection `host_session` frame — raised on evidence from
- * this very socket — is what clears it, once and for good.
+ * RAISE the hint for this attach — a later `false` or unknown poll must not retract it, and in
+ * round 5 a host-wide edge hid both viewers' banners while both canvases were still blue. The
+ * gateway now claims the console only for the SOLE attached viewer (`host_session {"console":true}`,
+ * a host-wide true→false edge with no other viewer to explain it); with two viewers the hint stays
+ * up as an unconfirmed hint and each attach can dismiss its own.
  */
-import { act, render, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, waitFor, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
@@ -70,7 +73,8 @@ vi.mock('./i18n', () => ({
       reconnect: 'Reconnect',
       streamLost: 'Stream lost',
       attaching: 'Attaching',
-      virtualLoginBanner: 'Log in on this screen to reach the Mini’s desktop.'
+      virtualLoginBanner: 'If you see a login window, log in on it to reach the Mini’s desktop.',
+      virtualLoginDismiss: 'Dismiss login hint'
     }
   })
 }))
@@ -137,7 +141,8 @@ const status: DisplayStatus = {
   lease: { holder: 'human', viewer_id: null, viewer_hash: 'e0f9a555d558', since: 1, reason: '', epoch: 1 }
 }
 
-const BANNER = 'Log in on this screen to reach the Mini’s desktop.'
+const BANNER = 'If you see a login window, log in on it to reach the Mini’s desktop.'
+const DISMISS = 'Dismiss login hint'
 
 beforeEach(() => {
   $screenState.set({})
@@ -179,38 +184,64 @@ const paint = (index: number) => {
   act(() => sockets[index].deliver(new ArrayBuffer(4)))
 }
 
-it('shows the banner in a login window, then clears it on its own connection and stays cleared', async () => {
+it('clears the hint only on the sole-viewer console edge, and keeps it cleared', async () => {
   const view = render(<BotScreenPane bot={bot} />)
   const pane = within(view.container)
   await waitFor(() => expect(sockets).toHaveLength(1))
   await act(async () => {})
   expect(observes()).toBe(1)
 
+  // First poll of this attach: the host reports a login-window session somewhere.
   control(0, { op: 'host_state', locked: true, virtual_login: true })
   expect(pane.getByText(BANNER)).toBeTruthy()
 
+  // The same socket is also painting: the hint sits over real frames, not a dead stream.
   paint(0)
   expect(paints.count).toBe(1)
 
-  // The bridge saw THIS socket produce console pixels: clear, and keep the RFB connection.
-  control(0, { op: 'host_session', switch: true })
-  expect(pane.queryByText(BANNER)).toBeNull()
-  expect(sockets).toHaveLength(1)
-  expect(observes()).toBe(1)
+  // A later false poll on its own is NOT evidence about this connection.
+  control(0, { op: 'host_state', locked: false, virtual_login: false })
+  expect(pane.getByText(BANNER)).toBeTruthy()
 
-  // The same connection keeps painting, and the host flag alone may not raise the banner again.
+  // The bridge saw the host edge while this was the only viewer: the console is here now.
+  control(0, { op: 'host_session', console: true })
+  expect(pane.queryByText(BANNER)).toBeNull()
+
+  // Later polls cannot raise it again on this attach, and nothing redialled.
+  control(0, { op: 'host_state', locked: false, virtual_login: true })
+  control(0, { op: 'host_state', locked: false, virtual_login: false })
+  expect(pane.queryByText(BANNER)).toBeNull()
+
   paint(0)
   expect(paints.count).toBe(2)
-  control(0, { op: 'host_state', locked: false, virtual_login: false })
-  control(0, { op: 'host_state', locked: true, virtual_login: true })
-  expect(pane.queryByText(BANNER)).toBeNull()
-
   expect(sockets).toHaveLength(1)
   expect(observes()).toBe(1)
   view.unmount()
 })
 
-it('is per connection: a second viewer’s handover neither clears nor redials this one', async () => {
+it('a false or unknown poll alone never clears a latched banner', async () => {
+  const view = render(<BotScreenPane bot={bot} />)
+  const pane = within(view.container)
+  await waitFor(() => expect(sockets).toHaveLength(1))
+  await act(async () => {})
+
+  control(0, { op: 'host_state', locked: true, virtual_login: true })
+  expect(pane.getByText(BANNER)).toBeTruthy()
+
+  control(0, { op: 'host_state', locked: false, virtual_login: false })
+  expect(pane.getByText(BANNER)).toBeTruthy()
+
+  // ioreg unavailable: the answer is unknown, which is no answer at all.
+  control(0, { op: 'host_state', locked: null, virtual_login: null })
+  expect(pane.getByText(BANNER)).toBeTruthy()
+
+  // No host_session was sent for any of it: still the same connection, no redial.
+  expect(sockets).toHaveLength(1)
+  expect(observes()).toBe(1)
+  view.unmount()
+})
+
+it('with two viewers neither claims the takeover and dismiss is per viewer', async () => {
   const first = render(<BotScreenPane bot={bot} />)
   await waitFor(() => expect(sockets).toHaveLength(1))
   await act(async () => {})
@@ -219,29 +250,57 @@ it('is per connection: a second viewer’s handover neither clears nor redials t
   await act(async () => {})
   expect(observes()).toBe(2)
 
-  // Both viewers exist in a host that reports a login window: the host-global hint raises both.
   const a = within(first.container)
   const b = within(second.container)
+
+  // Both viewers exist in a host that reports a login window: the hint raises on both.
   control(0, { op: 'host_state', locked: true, virtual_login: true })
   control(1, { op: 'host_state', locked: true, virtual_login: true })
   expect(a.getAllByText(BANNER)).toHaveLength(1)
   expect(b.getAllByText(BANNER)).toHaveLength(1)
 
-  // The console takes over viewer 0's connection only. The host still reports a login window (it
-  // belongs to viewer 1), so the global flag says true for both — but only viewer 0's own socket
-  // carries evidence for viewer 0, and viewer 1's banner must not move for it.
-  control(0, { op: 'host_session', switch: true })
+  // The host-wide edge arrives at both connections; with two viewers attached the gateway never
+  // claims a takeover, so neither hint is hidden and neither pane invents a switch of its own.
+  control(0, { op: 'host_state', locked: false, virtual_login: false })
+  control(1, { op: 'host_state', locked: false, virtual_login: false })
+  expect(a.getAllByText(BANNER)).toHaveLength(1)
+  expect(b.getAllByText(BANNER)).toHaveLength(1)
+
+  // Dismissing is local to one attach: the other viewer keeps its hint.
+  fireEvent.click(a.getByLabelText(DISMISS))
   expect(a.queryByText(BANNER)).toBeNull()
   expect(b.getAllByText(BANNER)).toHaveLength(1)
+
+  // And a later positive poll does not bring the dismissed hint back on that attach.
   control(0, { op: 'host_state', locked: true, virtual_login: true })
   expect(a.queryByText(BANNER)).toBeNull()
+  expect(b.getAllByText(BANNER)).toHaveLength(1)
 
-  control(1, { op: 'host_session', switch: true })
-  expect(b.queryByText(BANNER)).toBeNull()
-
-  // Zero new dials for either viewer across the whole handover.
   expect(sockets).toHaveLength(2)
   expect(observes()).toBe(2)
   first.unmount()
   second.unmount()
+})
+
+it('resets the latch and the dismissal on a genuinely new attach', async () => {
+  const view = render(<BotScreenPane bot={bot} />)
+  const pane = within(view.container)
+  await waitFor(() => expect(sockets).toHaveLength(1))
+  await act(async () => {})
+
+  control(0, { op: 'host_state', locked: true, virtual_login: true })
+  expect(pane.getByText(BANNER)).toBeTruthy()
+  fireEvent.click(pane.getByLabelText(DISMISS))
+  expect(pane.queryByText(BANNER)).toBeNull()
+
+  // A new attach is a new session: the old connection's dismissal does not carry over.
+  fireEvent.click(pane.getByLabelText('Reconnect'))
+  await waitFor(() => expect(sockets).toHaveLength(2))
+  await act(async () => {})
+  expect(pane.queryByText(BANNER)).toBeNull()  // nothing seen on this socket yet
+
+  control(1, { op: 'host_state', locked: true, virtual_login: true })
+  expect(pane.getByText(BANNER)).toBeTruthy()
+  expect(observes()).toBe(2)
+  view.unmount()
 })

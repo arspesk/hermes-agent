@@ -441,4 +441,3 @@ def test_a_retry_is_cut_from_the_current_crop_and_rides_alone(monkeypatch):
     assert request_rect(retry) == (0, 1440, 1280, 720), "the retry follows the selected display"
     assert len(retry) == 10, "only the retry: no queued bytes ride along"
     assert pipeline.take_upstream() == b""
-
