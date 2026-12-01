@@ -715,6 +715,88 @@ def test_two_viewers_on_one_display_share_one_capture_and_one_encode(tmp_path, m
         f"must forward the first viewer's bytes")
 
 
+def test_a_throttled_reader_does_not_drag_the_healthy_viewer_on_its_display(tmp_path, monkeypatch):
+    """The review's item 3, on one display: a slow reader must not cost the fast one its rate.
+
+    Sharing one capture must not couple the viewers: the owner keeps encoding at its own cap, the
+    slow reader's queue holds at most MAX_FRAMES_IN_FLIGHT whole frames (dropping them re-syncs it
+    with a full frame), and the healthy viewer's frames keep arriving at the paint budget.
+    """
+    screen = _Screen("full")
+    fast = _Viewer()
+    slow = _Viewer()
+    result: dict = {}
+
+    async def run() -> None:
+        running = await asyncio.start_server(screen.serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        bridges = [
+            asyncio.create_task(display._bridge(viewer, {"hermes_home": str(tmp_path),
+                                                         "viewer_id": name}))
+            for viewer, name in ((fast, "fast"), (slow, "slow"))
+        ]
+        try:
+            for viewer in (fast, slow):
+                await viewer.handshake()
+            for viewer in (fast, slow):
+                viewer.opening(offer_continuous=True)
+            for viewer in (fast, slow):
+                assert await viewer.negotiate(), "continuous updates must be negotiated"
+            await asyncio.sleep(0.4)
+            consumers = [asyncio.create_task(fast.consume(0.0, ack=True)),
+                         asyncio.create_task(slow.consume(0.25, ack=True))]
+            await asyncio.sleep(0.2)
+            window = asyncio.get_running_loop().time()
+            for viewer in (fast, slow):
+                # Read and acknowledge whatever the settle window left in the transport, exactly as
+                # a browser that has been watching from its first frame would have. Leaving it
+                # there would hand the throttled reader a backlog from before the window, which no
+                # real pane ever starts with.
+                while viewer.buffer:
+                    _at, data = viewer.buffer.pop(0)
+                    if viewer.continuous and _is_frame(data):
+                        viewer.send_control({"op": "frame_ack"})
+                viewer.consumed.clear()
+            await asyncio.sleep(0.05)
+            await asyncio.sleep(2.0)
+            for consumer in consumers:
+                consumer.cancel()
+            await asyncio.gather(*consumers, return_exceptions=True)
+            result["fast"] = [item for item in fast.consumed if _is_frame(item[1])]
+            result["slow"] = [item for item in slow.consumed if _is_frame(item[1])]
+            result["slow_times"] = dict(screen.sent_at)
+            result["window"] = window
+        finally:
+            for viewer in (fast, slow):
+                viewer.disconnect(1000)
+            await asyncio.gather(*bridges, return_exceptions=True)
+            running.close()
+            await running.wait_closed()
+            if screen.handlers:
+                await asyncio.wait_for(asyncio.gather(*screen.handlers, return_exceptions=True), 5)
+
+    asyncio.run(run())
+    _assert_clean(screen, fast)
+    _assert_clean(screen, slow)
+
+    slow_ages = []
+    for consumed_at, frame in result["slow"]:
+        colour = _fill_rgb(frame)
+        assert colour is not None, "the throttled viewer got a frame it cannot decode"
+        slow_ages.append(consumed_at - result["slow_times"][colour])
+    assert slow_ages, "the throttled viewer painted nothing"
+    assert max(slow_ages) <= 1.2, (
+        f"the throttled viewer consumed a frame {max(slow_ages):.3f}s after it was cut "
+        f"(ages={[round(a, 3) for a in slow_ages]})")
+
+    fast_fps = len(result["fast"]) / 2.0
+    assert fast_fps >= 10.0, (
+        f"the healthy viewer on the same display fell to {fast_fps:.1f} fps "
+        f"({len(result['fast'])} frames in 2 s): the slow reader is dragging it")
+    assert len(result["slow"]) >= 3, (
+        f"the throttled viewer painted only {len(result['slow'])} frames in 2 s at 250 ms/read")
+
+
 def test_a_follower_takes_the_capture_over_when_the_owner_leaves(tmp_path, monkeypatch):
     """Closing the tab that owned the picture must not take the other viewer's picture with it."""
     screen = _Screen("full")
