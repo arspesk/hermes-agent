@@ -202,20 +202,37 @@ def _process_env(pid: int) -> dict[str, str]:
         return {}
 
 
+def _user_data_dirs(command: str) -> list[str]:
+    """Every literal ``--user-data-dir=`` value in *command*, in the spelling the process used.
+
+    A substring test is not enough: ``--user-data-dir=/x/chrome-debug`` is a prefix of
+    ``/x/chrome-debug-worker``, so a headless Chrome launched with the longer path made the headed
+    browser that owns the shorter one look like a worker screen.
+    """
+    return [next((part for part in match.groups() if part), "")
+            for match in _USER_DATA_DIR.finditer(command)]
+
+
 def _browser_pid(
     processes: dict[int, Proc], profile_dir: Optional[str], port: int
 ) -> Optional[int]:
     """The browser process (not a renderer helper) owning *profile_dir* or *port*."""
     if profile_dir:
-        named = f"--user-data-dir={profile_dir}"
-        mains = [
-            proc
-            for proc in processes.values()
-            if named in proc.command and "--type=" not in proc.command
-        ]
+        wanted = os.path.realpath(profile_dir)
+        mains = []
+        for proc in processes.values():
+            if "--type=" in proc.command:
+                continue
+            if any(value and os.path.realpath(value) == wanted
+                   for value in _user_data_dirs(proc.command)):
+                mains.append(proc)
+        if len(mains) > 1:
+            # Two main processes claim the same profile directory. Picking either one is a guess,
+            # and a guess is exactly how a lookalike made the wrong browser the owner — so an
+            # ambiguous match fails closed instead of choosing (the old code preferred headless).
+            return None
         if mains:
-            headless = [proc for proc in mains if "--headless" in proc.command]
-            return (headless or mains)[0].pid
+            return mains[0].pid
     # The port is matched as a WHOLE argv token: a substring test let `--remote-debugging-port=9222`
     # match 92220, and matched the flag anywhere inside another argument. Both fail OPEN — the
     # bridge would attach to a browser it merely guessed at — so the token must be exact, and no
