@@ -471,6 +471,25 @@ REQUEST_WATCHDOG_S = 1.0
 #: requests receive the next answer while the previous one is still in flight.
 MAX_VIEWER_REQUESTS_IN_FLIGHT = 2
 
+#: How many frames may be written to the viewer's socket before it has acknowledged delivery.
+#:
+#: "One encode slot, one ``await send``" is not a freshness bound: an ASGI send completes when the
+#: bytes enter the transport's buffer, not when the browser reads them, so a slow reader could
+#: accept a whole queue of frames and then paint them seconds after they were cut (measured: up to
+#: 2.884 s old on a 250 ms reader). The pane acknowledges each binary frame it receives
+#: (``{"op":"frame_ack"}``) once the bridge has advertised the flow-control capability, and the
+#: pipeline stops taking frames past this many unacknowledged ones. Damage that arrives meanwhile
+#: coalesces into the dirty rects, so what finally goes out is the NEWEST picture, never a replay.
+#: The credit engages on the first ack: a viewer that never acknowledges (an older pane) keeps the
+#: previous behaviour instead of stalling.
+MAX_FRAMES_IN_FLIGHT = 2
+
+#: How long a frame may wait between being cut from the framebuffer and reaching the socket.
+#: A frame older than this is dropped back into the damage set rather than sent: it would arrive
+#: as a stale picture, and the next pass cuts a newer one from the same damage. Dropping a whole
+#: FramebufferUpdate (never part of one) leaves the decoder's state intact.
+FRAME_MAX_AGE_S = 1.0
+
 
 def upstream_set_encodings() -> bytes:
     """What the bridge asks screensharingd for: Raw + CopyRect, nothing else."""
@@ -485,8 +504,15 @@ def end_of_continuous_updates() -> bytes:
     TigerVNC's extension has the server announce support with this message; a viewer that offered
     -313 answers with ``EnableContinuousUpdates`` and then stops asking for frames. It is also what
     the server sends when the mode ends, so a viewer that never offered it is never sent this.
+
+    The message carries NO payload: it is exactly one byte, the type. TigerVNC encodes it that way,
+    and noVNC 1.7.0's ``_normalMsg`` consumes exactly one byte for type 150 — it then reads the next
+    byte as the next message type. Padding it to four bytes (``">B3x"``) left three zero bytes that
+    noVNC parsed as a FramebufferUpdate header, desynchronised the stream, and disconnected the
+    pane at 0 fps ("Unsupported encoding (encoding: -61184)") on the very next cursor rectangle.
     """
-    return struct.pack(">B3x", END_OF_CONTINUOUS_UPDATES)
+    return bytes((END_OF_CONTINUOUS_UPDATES,))
+
 
 
 def enable_continuous_updates(enable: bool, rect: Rect) -> bytes:
@@ -683,12 +709,19 @@ class FramePlan(NamedTuple):
 
     ``generation`` is the display generation the pixels were cut from. Encoding happens off the event
     loop, so a control frame can switch the display while the pixels are in flight: the painter
-    compares this tag with :meth:`HostScreenPipeline.frame_is_current` before sending, and drops a plan
-    whose geometry is stale instead of letting old pixels land after the new DesktopSize.
+    compares this tag with :meth:`HostScreenPipeline.frame_is_current` before sending, and drops a
+    plan whose geometry is stale instead of letting old pixels land after the new DesktopSize.
+
+    ``created_at`` is when the pixels were cut: the painter refuses a frame that has been waiting
+    longer than :data:`FRAME_MAX_AGE_S`, and puts its damage back for the next, newer plan.
+    ``full`` records that this plan covers the whole display, so putting it back restores the
+    whole-frame ask instead of a pile of dirty rects.
     """
 
     rects: list[EncodedRect]
     generation: int
+    created_at: float
+    full: bool = False
 
     def __len__(self) -> int:
         return len(self.rects)
@@ -815,6 +848,10 @@ class HostScreenPipeline:
         self._supports_continuous = False  # the viewer offered -313 in its SetEncodings
         self._continuous = False       # ...and then enabled it with EnableContinuousUpdates
         self._paused = False           # nobody is watching: no requests, no encode, no send
+        self._frames_written = 0       # frames written to this socket, monotonically
+        self._frames_acked = 0         # ...and how many the pane has confirmed receiving
+        self._delivery_credit = False  # the pane acknowledged a frame: bound the in-flight ones
+        self._following = False        # a sibling on this display owns the capture and encodes
 
     # ---- viewer side ---------------------------------------------------------------------
 
@@ -920,7 +957,12 @@ class HostScreenPipeline:
                 # Frame pushes replace requests, so a leftover credit would deliver a stale frame
                 # from before the toggle. The next paint carries whatever is damaged since.
                 self._viewer_credit = 0
-                self._paused = False
+                # Visibility is NOT the extension's business. Enabling the extension used to clear
+                # ``_paused`` here, so a pane that opened hidden — the bridge paused it before the
+                # viewer finished negotiating — started streaming the moment the enable arrived:
+                # an actual noVNC attach decoded 32 frames across a 2.2 s hidden window. The
+                # pause the pane asked for outlives protocol negotiation; only the pane's own
+                # ``{"op":"pause"}`` clears it.
                 self.request_next()
             return True  # never upstream: screensharingd was not offered the extension
         if kind == ClientMessage.FRAMEBUFFER_UPDATE_REQUEST:
@@ -947,7 +989,8 @@ class HostScreenPipeline:
             self._viewer_out.append(end_of_continuous_updates())
         self._queue_cursor()
         self._upstream_out += upstream_set_encodings()
-        self._request_full()
+        if not self._following:
+            self._request_full()
 
     def _queue_cursor(self) -> None:
         """Hand the viewer the bridge's pointer — at most ONE pending, at most a few per viewer.
@@ -1246,6 +1289,8 @@ class HostScreenPipeline:
         is still owed an answer — that single-outstanding rule is what stops a burst of pause or
         display toggles from stacking requests.
         """
+        if self._following:
+            return  # a sibling on this display owns the capture: this connection asks for nothing
         if self.mode is not Mode.PROXY or self.display is None or self.display.rect is None:
             return
         if self._paused or self._requests_in_flight:
@@ -1358,13 +1403,15 @@ class HostScreenPipeline:
         self._viewer_credit = 0
         self._requests_in_flight = 0   # the old crop's requests are not this display's
         self._request_sent_at = None
+        self._frames_written = 0       # ...nor are its unacknowledged frames
+        self._frames_acked = 0
         # A request still sitting in the queue was built from the OLD display's crop. It must never
         # be written: the server would answer a rectangle this viewer is no longer looking at, and
         # the new display's request would follow it upstream in the same write.
         self._upstream_out.clear()
         if announce and self.mode is Mode.PROXY:
             self._viewer_out.append(desktop_size_update(width, height))
-        if self.mode is Mode.PROXY and not self._paused:
+        if self.mode is Mode.PROXY and not self._paused and not self._following:
             # The new crop's request is queued here but written by the PAINT TICK, never by the
             # control path that asked for the switch. While paused nobody is watching, so it waits
             # for the resume (which asks for a whole frame anyway).
@@ -1389,10 +1436,15 @@ class HostScreenPipeline:
     def take_frame(self) -> Optional[FramePlan]:
         """Consume the viewer's credit and hand back the pixels to encode (thread-safe: copies).
 
-        In continuous mode there is no credit to consume: the caller's paint tick is the only
-        throttle, and the frame carries every rect damaged since the previous one (so a slow
+        In continuous mode there is no request credit to consume: the caller's paint tick is the
+        only throttle, and the frame carries every rect damaged since the previous one (so a slow
         viewer loses intermediate frames, never resolution). While paused — nobody is watching the
         pane — nothing is taken at all.
+
+        Once the pane has acknowledged delivery, the pipeline also refuses to cut another frame
+        while :data:`MAX_FRAMES_IN_FLIGHT` written frames are still unacknowledged: that, not the
+        one encode slot, is what bounds how much stale picture can sit in the transport. Damage
+        meanwhile accumulates in the dirty set, so the next frame is the newest one.
         """
         if self._paints:
             # A caller that never drained `take_paints` (the offline pipeline tests do exactly
@@ -1400,18 +1452,27 @@ class HostScreenPipeline:
             self._flush_paints()
         if self.mode is not Mode.PROXY or self.display is None or self._paused:
             return None
+        if self._following:
+            # The shared capture's frames reach this viewer through the bridge; cutting another
+            # one here would encode every frame twice for one display.
+            return None
         if not self._continuous and not self._viewer_credit:
             return None
+        if (self._continuous and self._delivery_credit
+                and self._frames_written - self._frames_acked >= MAX_FRAMES_IN_FLIGHT):
+            return None  # the viewer is behind: hold the damage, send the newest picture later
         if self._want_full and not self._covered():
             return None  # hold the viewer's request until the display has been painted once
         if self._want_full:
             rects = [Rect(0, 0, self.display.rect.w, self.display.rect.h)]
             self._want_full = False
             self._dirty.clear()
+            full = True
         else:
             rects = self._dirty.take()
             if not rects:
                 return None
+            full = False
         if not self._continuous:
             self._viewer_credit -= 1
         self._frames_sent += 1
@@ -1419,7 +1480,47 @@ class HostScreenPipeline:
         for rect in rects:
             pixels = self._fb[rect.y:rect.y + rect.h, rect.x:rect.x + rect.w]
             out.append(EncodedRect(rect.x, rect.y, rect.w, rect.h, pixels.tobytes()))
-        return FramePlan(out, self._generation)
+        return FramePlan(out, self._generation, time.monotonic(), full)
+
+    def frame_sent(self, plan: FramePlan) -> None:
+        """The bridge wrote this frame's bytes to the viewer socket.
+
+        Counted as a monotonic WRITE, never as a decrementable slot: the viewer's ack for a frame
+        can arrive while the painter is still between ``await send_bytes`` and this call (a fast
+        reader acks the moment the bytes land). A ``+= 1`` here after a ``-= 1`` there would leak a
+        permanently unacknowledged frame and stall the stream after two of them. ``written`` and
+        ``acked`` are monotonic; only their difference is bounded.
+        """
+        if plan.generation != self._generation:
+            return
+        self._frames_written += 1
+
+    def frame_ack(self, count: int = 1) -> None:
+        """The viewer received (and will decode) ``count`` frames: its delivery credit is on.
+
+        The first ack is what switches the bound on. An older pane never sends one, so it keeps
+        exactly the behaviour it had — slower to converge, never stalled by a credit it does not
+        speak. An ack can name at most the frames that could have reached the viewer plus the two
+        still allowed in flight, so a glib client cannot buy itself an unbounded queue.
+        """
+        self._delivery_credit = True
+        self._frames_acked = min(self._frames_acked + max(0, int(count)),
+                                 self._frames_written + MAX_FRAMES_IN_FLIGHT)
+
+    def drop_frame(self, plan: FramePlan) -> bool:
+        """Put a frame that waited too long back into the damage set instead of sending it.
+
+        Returns whether it was dropped. The damage (or the whole-frame ask) is restored so the next
+        pass cuts a NEWER plan from it; nothing is sent, so no decoder ever sees a partial message
+        and no old pixels land after a newer DesktopSize.
+        """
+        if plan.generation != self._generation or self.mode is not Mode.PROXY:
+            return False
+        if plan.full:
+            self._want_full = True
+        for item in plan.rects:
+            self._dirty.add(Rect(item.x, item.y, item.w, item.h))
+        return True
 
     def frame_is_current(self, plan: FramePlan) -> bool:
         """Whether the display the plan was cut from is still the one on screen."""
@@ -1430,6 +1531,65 @@ class HostScreenPipeline:
         that replaced it is painted on the next pass instead of waiting for another request."""
         if plan.generation != self._generation and not self._viewer_credit:
             self._viewer_credit = 1
+
+    # ---- one capture per display -----------------------------------------------------------
+
+    @property
+    def following(self) -> bool:
+        """Whether a sibling on this display owns the capture (this viewer only receives frames)."""
+        return self._following
+
+    def follow_shared(self) -> bool:
+        """Stop owning this display's capture: a sibling streams it and this viewer gets its frames.
+
+        Returns whether anything changed. Two viewers on one display used to open two upstream
+        request streams and encode every frame twice (#924). One of them now owns the capture; the
+        other forwards the owner's encoded frames from the bridge. Nothing of the viewer's identity
+        moves: lease, input translation and pause state stay on this pipeline. What must NOT move
+        either is upstream work — a request this pipeline queued but never wrote would answer a
+        rectangle the owner already covers.
+        """
+        if self._following:
+            return False
+        self._following = True
+        self._upstream_out.clear()
+        self._requests_in_flight = 0
+        self._request_sent_at = None
+        self._dirty.clear()
+        return True
+
+    def lead_shared(self) -> bool:
+        """Own this display's capture again (the oldest active viewer on it does).
+
+        The framebuffer is empty when this pipeline was following and stale when it was paused, so
+        the first ask is a whole frame and the first plan covers the crop. Returns whether anything
+        changed, so the caller only restarts the picture on a real handover.
+        """
+        if not self._following:
+            return False
+        self._following = False
+        self._dirty.clear()
+        self._want_full = True
+        self._want_full_refresh = True
+        self._requests_in_flight = 0
+        self._request_sent_at = None
+        self._upstream_out.clear()
+        return True
+
+    def cut_full_frame(self) -> Optional[FramePlan]:
+        """A whole-crop plan for a sibling that must repaint from scratch (join, resume, resync).
+
+        Cut from THIS pipeline's framebuffer without touching its damage set: the frame is for
+        another viewer, and the owner's own next frame must still carry everything it owes itself.
+        """
+        if self.mode is not Mode.PROXY or self.display is None or self.display.rect is None:
+            return None
+        if not self._covered():
+            return None  # nothing has been painted yet: a "full" frame would be black
+        rect = Rect(0, 0, self.display.rect.w, self.display.rect.h)
+        pixels = self._fb[rect.y:rect.y + rect.h, rect.x:rect.x + rect.w]
+        return FramePlan([EncodedRect(rect.x, rect.y, rect.w, rect.h, pixels.tobytes())],
+                         self._generation, time.monotonic(), True)
 
     def set_paused(self, paused: bool) -> bool:
         """Stop or resume the picture because nobody is watching the pane.
@@ -1451,6 +1611,10 @@ class HostScreenPipeline:
         self._upstream_out.clear()
         self._requests_in_flight = 0
         self._request_sent_at = None
+        # Frames written before the edge are not this viewer's debt after it: the resume repaints a
+        # whole frame, and a stale ack from the hidden period must not shrink the credit of it.
+        self._frames_written = 0
+        self._frames_acked = 0
         if not paused and self.mode is Mode.PROXY:
             # The refresh is asked for by the caller's PAINT TICK (request_next), never from here:
             # writing it from the pause/resume path bought a full-display Raw frame, an off-loop
@@ -1488,6 +1652,21 @@ class HostScreenPipeline:
     def pending_rects(self) -> int:
         """Damage rects not yet encoded and sent: the viewer's picture backlog at this instant."""
         return len(self._dirty)
+
+    @property
+    def generation(self) -> int:
+        """The display generation: bumped by every display switch, fences queued upstream work."""
+        return self._generation
+
+    @property
+    def delivery_credit(self) -> bool:
+        """Whether the viewer has acknowledged a frame, so in-flight frames are bounded."""
+        return self._delivery_credit
+
+    @property
+    def frames_in_flight(self) -> int:
+        """Frames written to the socket that the viewer has not acknowledged yet."""
+        return max(0, self._frames_written - self._frames_acked)
 
     @property
     def updates_received(self) -> int:

@@ -243,7 +243,10 @@ class _Viewer:
                 return False
             if _is_frame(data) and not self.continuous:
                 self.request_frame()  # lock-step, exactly as noVNC does it
-            if data[:1] == bytes([END_OF_CONTINUOUS]) and len(data) == 4:
+            # Server message 150 carries no payload: one byte, the type. noVNC consumes exactly
+            # that one byte and reads the next byte as the next message type, so anything after
+            # it corrupts the stream.
+            if data == bytes([END_OF_CONTINUOUS]):
                 self.continuous = True
                 self.enable_continuous(True)
                 return True
@@ -441,7 +444,9 @@ def test_the_bridge_offers_continuous_updates_only_when_the_viewer_did():
     assert asked.supports_continuous is True
     batch = asked.take_viewer()
     announced = [frame for frame in batch if frame[:1] == bytes([END_OF_CONTINUOUS])]
-    assert len(announced) == 1 and announced[0] == struct.pack(">B3x", END_OF_CONTINUOUS)
+    assert len(announced) == 1 and announced[0] == bytes([END_OF_CONTINUOUS]), (
+        "the announcement is exactly one byte: noVNC reads the byte after it as the next "
+        "message type, so padding corrupts the stream")
     # The announcement follows the crop's DesktopSize, so the enable the viewer answers with names
     # the cropped rectangle rather than the merged framebuffer.
     desktop_at = next(i for i, frame in enumerate(batch)
