@@ -571,7 +571,11 @@ def test_a_sole_viewer_gets_the_console_claim_on_the_host_edge(tmp_path, monkeyp
             assert set(claim) == {"op", "console"}, "fixed server→viewer JSON: the op plus one boolean"
 
             # Already false on the next polls: the claim is not repeated, and nothing redialled.
-            await asyncio.sleep(0.05)
+            # Barrier, not a fixed sleep: keep `virtual_login` false, flip `locked`, and await that
+            # frame. A repeat claim from the earlier iteration would already be on the wire.
+            state.update({"locked": True})
+            barrier = await _next_control(ws, "host_state")
+            assert (barrier["locked"], barrier["virtual_login"]) == (True, False)
             claims = [p for p in map(json.loads, ws.texts) if p.get("op") == "host_session"]
             assert claims == [claim]
             assert server.connections == 1
@@ -619,8 +623,13 @@ def test_two_viewers_never_get_a_takeover_claim_for_a_host_wide_edge(tmp_path, m
                 changed = await _next_control(ws, "host_state")
                 assert changed["virtual_login"] is False
             # Both bridges have seen the edge, and a claim would already sit behind the host_state
-            # each one just sent: neither may carry one while both viewers are attached.
-            await asyncio.sleep(0.05)
+            # each one just sent: neither may carry one while both viewers are attached. Barrier,
+            # not a fixed sleep: flip `locked` while `virtual_login` stays false on BOTH sockets;
+            # that frame is only sent after the edge's claim step has finished.
+            state.update({"locked": True})
+            for ws in (first, second):
+                barrier = await _next_control(ws, "host_state")
+                assert (barrier["locked"], barrier["virtual_login"]) == (True, False)
             for ws in (first, second):
                 assert not [p for p in map(json.loads, ws.texts) if p.get("op") == "host_session"]
             assert server.connections == 2, "zero redials"
@@ -628,6 +637,163 @@ def test_two_viewers_never_get_a_takeover_claim_for_a_host_wide_edge(tmp_path, m
             first.disconnect(1000)
             second.disconnect(1000)
             await asyncio.wait_for(asyncio.gather(task_a, task_b), 5)
+            running.close()
+            await running.wait_closed()
+            if server.handlers:
+                await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
+
+    asyncio.run(run())
+    _assert_no_errors(server)
+
+
+def test_a_departing_viewer_cannot_unlock_the_claim_for_the_one_that_stays(tmp_path, monkeypatch):
+    """Departure interleaving, deterministic: the false sample was read with TWO viewers attached,
+    and the other one left before this bridge consumed the already-captured result.
+
+    The edge was never a sole-viewer observation — B may have been the one sitting in a login
+    window — and the membership changed between the two edge observations. The claim must be
+    withheld: the pane keeps its unconfirmed hint. Before the membership generation the bridge
+    re-checked only the count after the await, saw one viewer left, and claimed.
+    """
+    import contextvars
+    import threading
+
+    viewer = contextvars.ContextVar("viewer")
+    state = {"locked": True, "virtual_login": True, "console_user": None}
+    sampled = threading.Event()
+    returned = threading.Event()
+    seen: dict = {}
+
+    def host_state():
+        current = dict(state)
+        if viewer.get() == "a" and current["virtual_login"] is False and not sampled.is_set():
+            seen["viewers"] = display._attached_viewers.get(seen["key"])
+            sampled.set()
+            assert returned.wait(4), "the test never released the captured poll"
+        return current
+
+    monkeypatch.setattr(host_display, "host_state", host_state)
+    monkeypatch.setattr(display, "_HOST_STATE_INTERVAL_S", 0.01)
+    server = _ScreenSharing()
+    server.frames[3] = _frame(3, np.full((RECTS[3].h, RECTS[3].w, 3), (10, 20, 30), np.uint8))
+
+    async def run():
+        running = await asyncio.start_server(server._serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        key = seen["key"] = host_display.endpoint()
+
+        async def serve(tag, ws):
+            viewer.set(tag)
+            await display._bridge(ws, {"hermes_home": str(tmp_path), "viewer_id": tag})
+
+        async def start(tag):
+            ws = _Ws()
+            task = asyncio.create_task(serve(tag, ws))
+            await ws.handshake()
+            await asyncio.wait_for(ws.outgoing.get(), 5)  # ServerInit
+            assert (await _next_control(ws, "host_state"))["virtual_login"] is True
+            return ws, task
+
+        first, task_a = await start("a")
+        second, task_b = await start("b")
+        try:
+            state.update({"locked": False, "virtual_login": False})
+            await asyncio.to_thread(sampled.wait, 4)
+            assert seen["viewers"] == 2, "A's false sample is read with both viewers attached"
+            # The host-wide edge reaches B too; B detaches before A consumes its sample.
+            assert (await _next_control(second, "host_state"))["virtual_login"] is False
+            second.disconnect(1000)
+            await asyncio.wait_for(task_b, 5)
+            assert display._attached_viewers.get(key) == 1
+            returned.set()
+            assert (await _next_control(first, "host_state"))["virtual_login"] is False
+            # Barrier: flip `locked` while `virtual_login` stays false. This frame is sent by the
+            # next poll, so any claim from the edge's iteration would already be on the wire.
+            state.update({"locked": True})
+            barrier = await _next_control(first, "host_state")
+            assert (barrier["locked"], barrier["virtual_login"]) == (True, False)
+            claims = [p for p in map(json.loads, first.texts) if p.get("op") == "host_session"]
+            assert claims == [], "an edge sampled with two viewers must not claim the console"
+            assert server.connections == 2, "zero redials"
+        finally:
+            returned.set()
+            first.disconnect(1000)
+            second.disconnect(1000)
+            await asyncio.wait_for(asyncio.gather(task_a, task_b, return_exceptions=True), 5)
+            running.close()
+            await running.wait_closed()
+            if server.handlers:
+                await asyncio.wait_for(asyncio.gather(*server.handlers, return_exceptions=True), 5)
+
+    asyncio.run(run())
+    _assert_no_errors(server)
+
+
+def test_a_viewer_joining_during_the_edge_write_blocks_the_claim(tmp_path, monkeypatch):
+    """Join interleaving, deterministic: A samples the false edge while sole, then its
+    ``host_state(false)`` write is held until B has completed its attach.
+
+    The edge was sampled as sole, but by the time the claim would be written there are two
+    viewers: the membership is re-validated at send time, under the send lock, so no claim goes
+    out. Without the generation fence the decision was made before the held write and A claimed
+    with two viewers attached.
+    """
+    state = {"locked": True, "virtual_login": True, "console_user": None}
+    monkeypatch.setattr(host_display, "host_state", lambda: dict(state))
+    monkeypatch.setattr(display, "_HOST_STATE_INTERVAL_S", 0.01)
+    server = _ScreenSharing()
+    server.frames[3] = _frame(3, np.full((RECTS[3].h, RECTS[3].w, 3), (10, 20, 30), np.uint8))
+
+    async def run():
+        running = await asyncio.start_server(server._serve, "127.0.0.1", 0)
+        monkeypatch.setattr(host_display, "PORT", running.sockets[0].getsockname()[1])
+        key = host_display.endpoint()
+        write_started = asyncio.Event()
+        allow_write = asyncio.Event()
+
+        class HeldStateWrite(_Ws):
+            async def send_text(self, text):
+                payload = json.loads(text)
+                if payload.get("op") == "host_state" and payload.get("virtual_login") is False:
+                    write_started.set()
+                    await allow_write.wait()
+                await super().send_text(text)
+
+        first, second = HeldStateWrite(), _Ws()
+        task_a = asyncio.create_task(display._bridge(first, {"hermes_home": str(tmp_path),
+                                                             "viewer_id": "a"}))
+        task_b = None
+        try:
+            await first.handshake()
+            await asyncio.wait_for(first.outgoing.get(), 5)  # ServerInit
+            assert (await _next_control(first, "host_state"))["virtual_login"] is True
+
+            state.update({"locked": False, "virtual_login": False})
+            await asyncio.wait_for(write_started.wait(), 5)
+            assert display._attached_viewers.get(key) == 1, "A was sole when it sampled the edge"
+
+            task_b = asyncio.create_task(display._bridge(second, {"hermes_home": str(tmp_path),
+                                                                  "viewer_id": "b"}))
+            await second.handshake()
+            await asyncio.wait_for(second.outgoing.get(), 5)
+            assert (await _next_control(second, "host_state"))["virtual_login"] is False
+            assert display._attached_viewers.get(key) == 2, "B is attached when the write resumes"
+
+            allow_write.set()
+            assert (await _next_control(first, "host_state"))["virtual_login"] is False
+            # Barrier: the next poll cannot overtake the claim step of the released iteration.
+            state.update({"locked": True})
+            barrier = await _next_control(first, "host_state")
+            assert (barrier["locked"], barrier["virtual_login"]) == (True, False)
+            for ws in (first, second):
+                assert not [p for p in map(json.loads, ws.texts) if p.get("op") == "host_session"]
+            assert server.connections == 2, "zero redials"
+        finally:
+            allow_write.set()
+            first.disconnect(1000)
+            second.disconnect(1000)
+            pending = [task_a] if task_b is None else [task_a, task_b]
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 5)
             running.close()
             await running.wait_closed()
             if server.handlers:
