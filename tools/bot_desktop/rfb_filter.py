@@ -16,7 +16,7 @@ negotiation first and only ClientInit remains. ServerInit never crosses this cli
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, NamedTuple
 
 _INPUT_TYPES = {4, 5, 6, 251, 255}  # KeyEvent, PointerEvent, ClientCutText, SetDesktopSize, QEMU Extended KeyEvent
 
@@ -40,11 +40,30 @@ _SET_DESKTOP_SIZE = 251  # u8 type, pad, u16 width, u16 height, u8 nScreens, pad
 _MAX_CUT_TEXT = 256 * 1024
 
 
-class RfbClientFilter:
-    """Feed client bytes with :meth:`feed`; get back the bytes allowed to reach Xvnc.
+class Frame(NamedTuple):
+    """One complete client message, with the lease generation it was received under.
 
-    ``allow_input`` is consulted per message so a lease flip mid-stream applies to the very next
-    key or pointer event.
+    :meth:`RfbClientFilter.feed_frames` frames the stream but does NOT decide whether an input
+    message may reach Xvnc: the caller takes that decision under the lease authority lock, in the
+    same critical section that writes the bytes, so a handoff committed by another process cannot
+    land between the decision and the screen. ``epoch`` is the generation the message's FIRST byte
+    arrived under — a message that started before a handoff keeps that generation even when its
+    remaining bytes arrive after the next one, which is what makes a partly typed keystroke
+    droppable. ``revoked`` records an explicit :meth:`RfbClientFilter.drop_queued_input`.
+    """
+
+    data: bytes
+    is_input: bool
+    epoch: int | None
+    revoked: bool = False
+
+
+class RfbClientFilter:
+    """Feed client bytes with :meth:`feed_frames`; get back the messages they completed.
+
+    ``allow_input`` is consulted per message by the legacy :meth:`feed` path. The RFB bridge does
+    not use it: it forwards the frames it may send under the lease authority lock instead, so its
+    decision and the write are one atomic step against a cross-process handoff.
     """
 
     def __init__(self, allow_input: Callable[[], bool], *, authenticated: bool = False) -> None:
@@ -54,6 +73,10 @@ class RfbClientFilter:
         # Set by :meth:`drop_queued_input`: the message at the head of the buffer began under a lease
         # generation that has since been revoked, so it is consumed but never forwarded.
         self._drop_head = False
+        # The generation the bytes now at the head of the buffer arrived under. Only set when the
+        # buffer is empty: bytes appended to an unfinished message belong to the generation it began
+        # in, whenever they arrive.
+        self._buf_epoch: int | None = None
 
     def drop_queued_input(self) -> None:
         """Forget the input message that is QUEUED (only partially received) when the lease changes.
@@ -67,8 +90,26 @@ class RfbClientFilter:
             self._drop_head = True
 
     def feed(self, chunk: bytes) -> bytes:
+        """The gated view of :meth:`feed_frames`: applies ``allow_input`` as each message is parsed."""
+        return b"".join(
+            frame.data for frame in self.feed_frames(chunk)
+            if not frame.is_input or (not frame.revoked and self._allow_input()))
+
+    def feed_frames(self, chunk: bytes, epoch: int | None = None) -> list[Frame]:
+        """Frame ``chunk`` into complete messages, tagged with the generation ``epoch`` they arrived in.
+
+        A message carries the generation its FIRST byte arrived under: when the rest of a partly
+        received message arrives in a later chunk, it keeps the generation it began in (so a keystroke
+        typed before a handoff stays droppable), while a message that starts in this chunk carries
+        this one. The caller decides per frame: it compares ``frame.epoch`` with the authoritative
+        lease inside the lease authority lock that also writes the frame, and drops an input message
+        whose generation is no longer current.
+        """
+        new_from = len(self._buf)  # where this chunk's bytes begin: everything before is older
+        if not new_from:
+            self._buf_epoch = epoch
         self._buf += chunk
-        out = bytearray()
+        frames: list[Frame] = []
         if self._handshake_left:
             take = min(self._handshake_left, len(self._buf))
             if take:
@@ -77,22 +118,26 @@ class RfbClientFilter:
                 # watcher or another observer (Xvnc also runs -AlwaysShared; belt and braces at zero cost).
                 if self._handshake_left - take == 0 and take >= 1:
                     head = head[:-1] + b"\x01"
-                out += head
+                frames.append(Frame(head, False, None))
                 del self._buf[:take]
                 self._handshake_left -= take
             if self._handshake_left:
-                return bytes(out)
+                return frames
+            # Nothing but this chunk's bytes can follow the handshake.
+            self._buf_epoch, new_from = (epoch if self._buf else None), 0
         while self._buf:
             length = self._message_length()
             if length is None or len(self._buf) < length:
                 break
+            msg_epoch = self._buf_epoch
             msg = bytes(self._buf[:length])
             del self._buf[:length]
-            stale, self._drop_head = self._drop_head, False
-            if msg[0] in _INPUT_TYPES and (stale or not self._allow_input()):
-                continue
-            out += msg
-        return bytes(out)
+            if new_from <= length:  # the next message, if any, starts in this chunk
+                self._buf_epoch = epoch if self._buf else None
+            new_from = max(0, new_from - length)
+            revoked, self._drop_head = self._drop_head, False
+            frames.append(Frame(msg, msg[0] in _INPUT_TYPES, msg_epoch, revoked))
+        return frames
 
     def _message_length(self) -> int | None:
         t = self._buf[0]

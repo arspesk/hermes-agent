@@ -15,9 +15,11 @@ Design notes. The ticket rides in the query string on purpose: noVNC's Websock o
 cannot negotiate a subprotocol or add a header, and the ticket is single-use and expires in 30 s, so
 a logged URL is spent by the time anyone reads it. The bridge's input gate caches the lease decision
 instead of reading ``lease.json`` per pointer move, and verifies it against a stat fingerprint of the
-lease file (inode + mtime + size) before every input message: every transition replaces the file, so
-a takeover by another PROCESS lands on the very next key or pointer event, and the file is re-read
-and parsed only when it actually moved.
+lease file (inode + mtime + size) before every chunk. The decision that actually forwards an input
+message is taken in the same critical section that writes it — the cross-process lease authority lock
+— against the epoch the message's first byte arrived under, so a takeover by another PROCESS can
+neither slip between the check and the screen nor resurrect input that was queued under the
+generation it revoked.
 """
 
 from __future__ import annotations
@@ -25,11 +27,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from hermes_cli.web_server_chat import _ws_request_is_allowed
+
+if TYPE_CHECKING:
+    from tools.bot_desktop.rfb_filter import Frame
 
 _log = logging.getLogger(__name__)
 router = APIRouter()
@@ -79,6 +84,47 @@ def _should_evict(held: dict, lease, viewer_id: str) -> bool:
         held["ever"] = True
         return False
     return bool(held["ever"])
+
+
+def _write_frames(writer, frames: list[Frame], *, profile_key: str, viewer_id: str) -> bool:
+    """Write parsed client frames to the RFB endpoint, deciding input under the lease authority lock.
+
+    An input message is forwarded only when the generation it arrived under is the CURRENT one and
+    this viewer holds the lease — checked under the SAME cross-process lock every lease transition
+    takes, with the (non-awaiting) write inside it. Another process's handoff can therefore no longer
+    commit between the check and the bytes reaching the screen, and a message completed out of a
+    buffer that began under a revoked generation is consumed and dropped. The lock is taken only for
+    chunks that carry input, and never across an await: the caller drains outside it. Returns whether
+    anything was written.
+    """
+    from tools.bot_desktop import lease as _lease
+
+    if not any(frame.is_input for frame in frames):
+        data = b"".join(frame.data for frame in frames)
+        if data:
+            writer.write(data)
+        return bool(data)
+    wrote = False
+    pending = bytearray()
+
+    def _flush() -> None:
+        nonlocal wrote
+        if pending:
+            writer.write(bytes(pending))
+            pending.clear()
+            wrote = True
+
+    with _lease.authority(profile_key, blocking=False) as current:
+        for frame in frames:
+            if frame.is_input and not (current is not None and not frame.revoked
+                                       and frame.epoch is not None and frame.epoch == current.epoch
+                                       and current.holder == _lease.HUMAN
+                                       and current.viewer_id == viewer_id):
+                _flush()  # keep the wire order around a dropped message
+                continue
+            pending += frame.data
+        _flush()
+    return wrote
 
 
 def _consume_display_ticket(ws: WebSocket) -> Optional[dict]:
@@ -315,16 +361,16 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                     reply, data = viewer_handshake.feed(data)
                     if reply:
                         await ws.send_bytes(reply)
-                # Before this chunk is parsed: if the lease moved, forget input queued under the
-                # generation it revoked, so completing it cannot resurrect that keystroke later.
+                # Tag this chunk with the generation the cached decision was taken under. A
+                # transition AFTER this stat cannot slip past the write: the final authoritative
+                # epoch check and the write itself are one critical section in _write_frames.
                 _sync_lease()
-                allowed = rfb_filter.feed(data)
+                frames = rfb_filter.feed_frames(data, allowed["epoch"])
             except ValueError as exc:
                 await ws.close(code=_CLOSE_PROTOCOL, reason=str(exc)[:100])
                 return
-            if allowed:
-                writer.write(allowed)
-                await writer.drain()  # backpressure toward the browser
+            if _write_frames(writer, frames, profile_key=profile_home, viewer_id=viewer_id):
+                await writer.drain()  # backpressure toward the browser, outside the lease lock
 
     async def watch_eviction() -> None:
         await evicted.wait()

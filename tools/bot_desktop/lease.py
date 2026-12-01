@@ -149,16 +149,25 @@ def _write(path: Path, lease: Lease) -> None:
 class _locked:
     """Cross-process critical section over the lease file (fcntl on a sibling lock file)."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, blocking: bool = True):
         self._lockfile = path.with_suffix(".lock")
         self._fh = None
+        self._blocking = blocking
 
     def __enter__(self):
         if fcntl is None:
             return self
-        _private_dir(self._lockfile)
-        self._fh = open(self._lockfile, "a+", encoding="utf-8", opener=_open_private)
-        fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX)
+        try:
+            self._fh = open(self._lockfile, "a+", encoding="utf-8", opener=_open_private)
+        except FileNotFoundError:  # first use of this profile: bot-desktop/ may not exist yet
+            _private_dir(self._lockfile)
+            self._fh = open(self._lockfile, "a+", encoding="utf-8", opener=_open_private)
+        try:
+            fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX if self._blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self._fh.close()
+            self._fh = None
+            raise
         return self
 
     def __exit__(self, *exc):
@@ -166,6 +175,39 @@ class _locked:
             return
         fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
         self._fh.close()
+
+
+class authority:
+    """The lease authority lock, held across one check-then-act on the screen.
+
+    The RFB bridge decides whether an input message may reach Xvnc and writes it to the socket inside
+    this block. A transition committed by ANOTHER process takes the same lock before it replaces the
+    file, so it can no longer land between the epoch the decision was made against and the bytes
+    reaching the screen. Yields the authoritative :class:`Lease`; ``None`` when the lease location is
+    unusable, or — with ``blocking=False`` — another process is mid-transition (the caller must then
+    fail closed rather than wait on the event loop). The block must not await: it is a few writes
+    long, and the event loop is what serves the other viewers.
+    """
+
+    def __init__(self, profile_key: Optional[str] = None, *, blocking: bool = True):
+        self._profile_key = profile_key
+        self._blocking = blocking
+        self._lock: Optional[_locked] = None
+
+    def __enter__(self) -> Optional[Lease]:
+        try:
+            path = _path(self._profile_key)
+            lock = _locked(path, blocking=self._blocking)
+            lock.__enter__()
+        except Exception:  # no usable lease authority, or a transition in progress: fail closed
+            return None
+        self._lock = lock
+        return _read(path)
+
+    def __exit__(self, *exc) -> None:
+        lock, self._lock = self._lock, None
+        if lock is not None:
+            lock.__exit__(*exc)
 
 
 def get(profile_key: Optional[str] = None) -> Lease:
