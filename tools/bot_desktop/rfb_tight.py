@@ -491,6 +491,22 @@ MAX_FRAMES_IN_FLIGHT = 2
 FRAME_MAX_AGE_S = 1.0
 
 
+def _ack_count(value: object) -> int:
+    """How many frames one ``frame_ack`` may retire — a whole number, and never a raise.
+
+    The pane sends ``{"op":"frame_ack","frames":N}``, but ``N`` is whatever the socket carried.
+    ``json.loads`` accepts ``Infinity`` and ``1e999`` (both ``float('inf')``, where ``int()``
+    raises OverflowError and used to end the bridge), ``NaN`` is another float, and a string,
+    list or object arrives as itself. Only a real integer is a count; everything else
+    acknowledges the one frame the message was about, and a negative count acknowledges none.
+    """
+    if isinstance(value, bool):
+        return int(value)
+    if type(value) is not int:
+        return 1
+    return max(0, value)
+
+
 def upstream_set_encodings() -> bytes:
     """What the bridge asks screensharingd for: Raw + CopyRect, nothing else."""
     encodings = (ENCODING_RAW, ENCODING_COPY_RECT)
@@ -837,9 +853,18 @@ class HostScreenPipeline:
         self._want_full = True
         self._want_full_refresh = False  # the screen moved while paused: the next ask is a whole frame
         self._last_switch_at: Optional[float] = None  # monotonic time of the last display switch
-        self._requests_in_flight = 0   # request messages on the wire, each still owed one answer
+        # Upstream request accounting. A request message is owed exactly one FramebufferUpdate,
+        # late or never, so the phases are counted apart: ``_queued_copies`` are chosen and still
+        # in ``_upstream_out``, ``_answers_owed`` were handed to the caller (or are on the wire) and
+        # are still owed an answer, and ``_pending_write`` is the part of that which the caller has
+        # not confirmed writing yet. A pause, a resume or a display switch may drop unwritten work
+        # freely; dropping a WRITTEN one makes the next request stack behind a copy nobody is
+        # waiting for, which is how a pause/resume cycle left one surplus request circulating for
+        # ever (L6b).
+        self._queued_copies = 0
+        self._pending_write = 0
+        self._answers_owed = 0
         self._request_sent_at: Optional[float] = None  # when the newest copy was written; None = not yet
-        self._request_seq = 0          # a NEW request bumps it; a retry is a COPY of the same one
         self._request_retries = 0
         self._in_update = False        # inside one update's parse (the caller owns the next request)
         self._frames_sent = 0
@@ -851,7 +876,6 @@ class HostScreenPipeline:
         self._frames_written = 0       # frames written to this socket, monotonically
         self._frames_acked = 0         # ...and how many the pane has confirmed receiving
         self._delivery_credit = False  # the pane acknowledged a frame: bound the in-flight ones
-        self._following = False        # a sibling on this display owns the capture and encodes
 
     # ---- viewer side ---------------------------------------------------------------------
 
@@ -989,8 +1013,7 @@ class HostScreenPipeline:
             self._viewer_out.append(end_of_continuous_updates())
         self._queue_cursor()
         self._upstream_out += upstream_set_encodings()
-        if not self._following:
-            self._request_full()
+        self._request_full()
 
     def _queue_cursor(self) -> None:
         """Hand the viewer the bridge's pointer — at most ONE pending, at most a few per viewer.
@@ -1059,33 +1082,29 @@ class HostScreenPipeline:
 
     def _on_server_message(self, message: ServerMessage) -> None:
         if message.update is not None:
-            # The answer to the request that was outstanding when it started arriving. A
-            # DesktopSize rect inside it re-arms a request of its own (the new crop), and that one
-            # must not be cancelled by the bookkeeping below.
-            answered = self._request_seq
+            # One update is the answer to one request message, late or not, so it retires one
+            # WRITTEN copy — never a queued one, and never below zero. A request a pause or a
+            # display switch abandoned therefore retires its own copy when the answer finally
+            # arrives, instead of being credited to the request that replaced it (which asked for
+            # another frame, and left a surplus request circulating for good).
             self._updates_received += 1
+            retired = self._answers_owed > 0
+            if retired:
+                self._answers_owed -= 1
             self._in_update = True
             try:
                 self._apply_update(message.update)
             finally:
                 self._in_update = False
-            if self._request_seq == answered:
-                # One request message is owed exactly one answer, late or not: retire one copy.
-                # A retry that went out after this request was written is a SECOND copy whose
-                # answer is still owed, so the connection is not idle until both arrive. Without
-                # that accounting every late answer looked like an answer to the retry, asked for
-                # another frame, and left one more request in flight for good (5 late retries ->
-                # 6 requests, and answering them issued 6 new ones).
-                self._requests_in_flight = max(0, self._requests_in_flight - 1)
-                if not self._requests_in_flight:
-                    self._request_sent_at = None
-                    if not self._paints:
-                        # An answer with nothing left to paint (every rect clipped away, ...) still
-                        # consumed the request: choose the next one now, or the stream waits for ever
-                        # on a request nobody will repeat. Paints that ARE queued are chosen from after
-                        # the caller applies them (see ``apply_paints``) — never from here, where
-                        # coverage is still the pre-paint cover.
-                        self.request_next()
+            if retired and not self.requests_in_flight:
+                self._request_sent_at = None
+                if not self._paints:
+                    # An answer with nothing left to paint (every rect clipped away, ...) still
+                    # consumed the request: choose the next one now, or the stream waits for ever
+                    # on a request nobody will repeat. Paints that ARE queued are chosen from after
+                    # the caller applies them (see ``apply_paints``) — never from here, where
+                    # coverage is still the pre-paint cover.
+                    self.request_next()
             return
         if message.kind == 150:
             return
@@ -1253,22 +1272,20 @@ class HostScreenPipeline:
         if self.display is None or self.display.rect is None:
             return
         self._upstream_out += framebuffer_update_request(incremental, self.display.rect)
-        self._requests_in_flight += 1
+        self._queued_copies += 1
         self._request_sent_at = None
-        self._request_seq += 1
 
     def _queue_retry(self) -> None:
         """Queue a second COPY of the request already on the wire (the watchdog's re-ask).
 
-        A retry is not a new request: it does not bump ``_request_seq`` (the answer it is owed
-        belongs to the same request either way) and it adds one copy that is still owed an answer.
-        That is what stops a late answer from buying a fresh request while the retry — or the
-        original — is still unanswered.
+        A retry is not a new request — the answer it is owed belongs to the same request either
+        way — and it adds one copy that is still owed an answer. That is what stops a late answer
+        from buying a fresh request while the retry — or the original — is still unanswered.
         """
         if self.display is None or self.display.rect is None:
             return
         self._upstream_out += framebuffer_update_request(self._covered(), self.display.rect)
-        self._requests_in_flight += 1
+        self._queued_copies += 1
         self._request_sent_at = None
 
     def _request_full(self) -> None:
@@ -1289,26 +1306,25 @@ class HostScreenPipeline:
         is still owed an answer — that single-outstanding rule is what stops a burst of pause or
         display toggles from stacking requests.
         """
-        if self._following:
-            return  # a sibling on this display owns the capture: this connection asks for nothing
         if self.mode is not Mode.PROXY or self.display is None or self.display.rect is None:
             return
-        if self._paused or self._requests_in_flight:
+        if self._paused or (self.requests_in_flight and not self._want_full_refresh):
             return
         incremental = self._covered() and not self._want_full_refresh
         self._want_full_refresh = False
         self._queue_request(incremental)
 
     def request_sent(self) -> None:
-        """The bridge has written the outstanding request (or its newest retry copy): its clock
-        starts now."""
-        if self._requests_in_flight and self._request_sent_at is None:
+        """The caller has written what it drained: those copies are on the wire now, and the
+        watchdog clock starts."""
+        self._pending_write = 0
+        if self._answers_owed and self._request_sent_at is None:
             self._request_sent_at = time.monotonic()
 
     @property
     def requests_in_flight(self) -> int:
-        """Request messages on the wire and still owed an answer (a retry is another copy)."""
-        return self._requests_in_flight
+        """Request messages still owed an answer: queued plus drained or written."""
+        return self._queued_copies + self._answers_owed
 
     @property
     def request_retries(self) -> int:
@@ -1322,7 +1338,7 @@ class HostScreenPipeline:
         nothing is outstanding). ``elapsed`` is for tests; production passes ``None``, and then a
         request that has not been written yet (``_request_sent_at is None``) is never re-sent.
         """
-        if self.mode is not Mode.PROXY or not self._requests_in_flight or self._paused:
+        if self.mode is not Mode.PROXY or not self.requests_in_flight or self._paused:
             return b""
         if self.display is None or self.display.rect is None:
             return b""
@@ -1334,12 +1350,19 @@ class HostScreenPipeline:
             waited = elapsed
         if waited < REQUEST_WATCHDOG_S:
             return b""
+        if self._request_retries:
+            # A retry has itself gone a full watchdog period unanswered: screensharingd swallowed
+            # the answer (a console-session switch does exactly that, and so does a request the
+            # server never reads). Its copy would otherwise stay owed for ever, pinning the stream
+            # at one request per watchdog period. Credit the lost answer and let this retry be the
+            # only copy owed.
+            self._answers_owed = 0
         self._request_retries += 1
         # The retry is cut from the display that is selected NOW and it is the only thing this
         # call may return: a request still sitting in the queue was built for whatever crop was
         # selected when it was queued, and writing it here would ask the server for a rectangle
         # the viewer is no longer looking at.
-        self._upstream_out.clear()
+        self._drop_unwritten()
         self._queue_retry()
         return self.take_upstream()
 
@@ -1401,17 +1424,16 @@ class HostScreenPipeline:
         self._dirty.clear()
         self._want_full = True
         self._viewer_credit = 0
-        self._requests_in_flight = 0   # the old crop's requests are not this display's
+        # The old crop's requests are not this display's: their answers carry the old geometry and
+        # the new crop's request is queued below without waiting for them.
+        self._drop_unwritten()
+        self._answers_owed = 0
         self._request_sent_at = None
         self._frames_written = 0       # ...nor are its unacknowledged frames
         self._frames_acked = 0
-        # A request still sitting in the queue was built from the OLD display's crop. It must never
-        # be written: the server would answer a rectangle this viewer is no longer looking at, and
-        # the new display's request would follow it upstream in the same write.
-        self._upstream_out.clear()
         if announce and self.mode is Mode.PROXY:
             self._viewer_out.append(desktop_size_update(width, height))
-        if self.mode is Mode.PROXY and not self._paused and not self._following:
+        if self.mode is Mode.PROXY and not self._paused:
             # The new crop's request is queued here but written by the PAINT TICK, never by the
             # control path that asked for the switch. While paused nobody is watching, so it waits
             # for the resume (which asks for a whole frame anyway).
@@ -1429,9 +1451,25 @@ class HostScreenPipeline:
         return out
 
     def take_upstream(self) -> bytes:
+        """The bytes the caller must write upstream, in order.
+
+        A request drained here is owed an answer from this moment — the caller writes what it
+        drains — but part of the tally is marked unwritten until :meth:`request_sent` confirms the
+        write: those copies are the only ones a pause or a display switch may forget (L6b).
+        """
         out = bytes(self._upstream_out)
         self._upstream_out.clear()
+        self._answers_owed += self._queued_copies
+        self._pending_write += self._queued_copies
+        self._queued_copies = 0
         return out
+
+    def _drop_unwritten(self) -> None:
+        """Forget every request the caller has not written: queued, or drained and unconfirmed."""
+        self._upstream_out.clear()
+        self._queued_copies = 0
+        self._answers_owed = max(0, self._answers_owed - self._pending_write)
+        self._pending_write = 0
 
     def take_frame(self) -> Optional[FramePlan]:
         """Consume the viewer's credit and hand back the pixels to encode (thread-safe: copies).
@@ -1451,10 +1489,6 @@ class HostScreenPipeline:
             # that) still gets correct pixels: settle them here, on this thread, before framing.
             self._flush_paints()
         if self.mode is not Mode.PROXY or self.display is None or self._paused:
-            return None
-        if self._following:
-            # The shared capture's frames reach this viewer through the bridge; cutting another
-            # one here would encode every frame twice for one display.
             return None
         if not self._continuous and not self._viewer_credit:
             return None
@@ -1495,25 +1529,21 @@ class HostScreenPipeline:
             return
         self._frames_written += 1
 
-    def note_shared_frame_sent(self) -> None:
-        """A frame from a shared capture was written to this viewer's socket.
-
-        Same monotonic written/acked bookkeeping as :meth:`frame_sent`, for frames this pipeline did
-        not cut: the bridge writes them and the pane acknowledges them exactly the same way, so the
-        delivery credit still bounds how much picture can sit in the transport unread.
-        """
-        self._frames_written += 1
-
-    def frame_ack(self, count: int = 1) -> None:
+    def frame_ack(self, count: object = 1) -> None:
         """The viewer received (and will decode) ``count`` frames: its delivery credit is on.
 
         The first ack is what switches the bound on. An older pane never sends one, so it keeps
         exactly the behaviour it had — slower to converge, never stalled by a credit it does not
         speak. An ack can name at most the frames that could have reached the viewer plus the two
         still allowed in flight, so a glib client cannot buy itself an unbounded queue.
+
+        ``count`` is whatever the socket carried: the pane sends a number, but ``Infinity`` and
+        ``1e999`` parse to a float (``int()`` raised OverflowError, which ended the bridge), NaN
+        to another float, and a string, list or object arrives as itself. Only a real integer is a
+        count; anything else acknowledges the one frame the message was about (L10).
         """
         self._delivery_credit = True
-        self._frames_acked = min(self._frames_acked + max(0, int(count)),
+        self._frames_acked = min(self._frames_acked + _ack_count(count),
                                  self._frames_written + MAX_FRAMES_IN_FLIGHT)
 
     def drop_frame(self, plan: FramePlan) -> bool:
@@ -1541,73 +1571,20 @@ class HostScreenPipeline:
         if plan.generation != self._generation and not self._viewer_credit:
             self._viewer_credit = 1
 
-    # ---- one capture per display -----------------------------------------------------------
-
-    @property
-    def following(self) -> bool:
-        """Whether a sibling on this display owns the capture (this viewer only receives frames)."""
-        return self._following
-
-    def follow_shared(self) -> bool:
-        """Stop owning this display's capture: a sibling streams it and this viewer gets its frames.
-
-        Returns whether anything changed. Two viewers on one display used to open two upstream
-        request streams and encode every frame twice (#924). One of them now owns the capture; the
-        other forwards the owner's encoded frames from the bridge. Nothing of the viewer's identity
-        moves: lease, input translation and pause state stay on this pipeline. What must NOT move
-        either is upstream work — a request this pipeline queued but never wrote would answer a
-        rectangle the owner already covers.
-        """
-        if self._following:
-            return False
-        self._following = True
-        self._upstream_out.clear()
-        self._requests_in_flight = 0
-        self._request_sent_at = None
-        self._dirty.clear()
-        return True
-
-    def lead_shared(self) -> bool:
-        """Own this display's capture again (the oldest active viewer on it does).
-
-        The framebuffer is empty when this pipeline was following and stale when it was paused, so
-        the first ask is a whole frame and the first plan covers the crop. Returns whether anything
-        changed, so the caller only restarts the picture on a real handover.
-        """
-        if not self._following:
-            return False
-        self._following = False
-        self._dirty.clear()
-        self._want_full = True
-        self._want_full_refresh = True
-        self._requests_in_flight = 0
-        self._request_sent_at = None
-        self._upstream_out.clear()
-        return True
-
-    def cut_full_frame(self) -> Optional[FramePlan]:
-        """A whole-crop plan for a sibling that must repaint from scratch (join, resume, resync).
-
-        Cut from THIS pipeline's framebuffer without touching its damage set: the frame is for
-        another viewer, and the owner's own next frame must still carry everything it owes itself.
-        """
-        if self.mode is not Mode.PROXY or self.display is None or self.display.rect is None:
-            return None
-        if not self._covered():
-            return None  # nothing has been painted yet: a "full" frame would be black
-        rect = Rect(0, 0, self.display.rect.w, self.display.rect.h)
-        pixels = self._fb[rect.y:rect.y + rect.h, rect.x:rect.x + rect.w]
-        return FramePlan([EncodedRect(rect.x, rect.y, rect.w, rect.h, pixels.tobytes())],
-                         self._generation, time.monotonic(), True)
-
     def set_paused(self, paused: bool) -> bool:
         """Stop or resume the picture because nobody is watching the pane.
 
         A hidden or minimised pane stays attached (the socket and the lease survive), so without
         this it would keep the console's own RFB server answering one incremental request per
-        paint tick for a screen no human is looking at. Pausing drops the request queued for
-        upstream and forgets the outstanding one; resuming asks for a WHOLE frame first, because
-        the screen moved while nobody was watching and the crop's pixels are stale.
+        paint tick for a screen no human is looking at. Pausing drops work that has not been
+        written and forgets the watchdog; resuming asks for a WHOLE frame at once, because the
+        screen moved while nobody was watching and the crop's pixels are stale.
+
+        A request that was ALREADY on the wire stays owed: its answer is coming either way, and
+        zeroing the tally here is what made the late answer retire the resumed request's copy —
+        one surplus request, circulating for the life of the connection (L6b). ``_want_full`` and
+        the queued full request are what make the resume paint immediately instead of waiting for
+        that answer, which a static screen may hold until something moves.
 
         Returns whether the state actually changed, so the caller can flush only on a real edge.
         """
@@ -1615,33 +1592,33 @@ class HostScreenPipeline:
         if paused == self._paused:
             return False
         self._paused = paused
-        # A request sitting in the queue was built for a crop that is not being looked at; it must
-        # not reach the wire when the picture resumes.
-        self._upstream_out.clear()
-        self._requests_in_flight = 0
+        # Nothing that has not reached the wire may reach it after the edge. A written request
+        # keeps its place in the tally (see above); only the watchdog clock restarts on resume.
+        self._drop_unwritten()
         self._request_sent_at = None
         # Frames written before the edge are not this viewer's debt after it: the resume repaints a
         # whole frame, and a stale ack from the hidden period must not shrink the credit of it.
         self._frames_written = 0
         self._frames_acked = 0
         if not paused and self.mode is Mode.PROXY:
-            # The refresh is asked for by the caller's PAINT TICK (request_next), never from here:
-            # writing it from the pause/resume path bought a full-display Raw frame, an off-loop
-            # conversion and a log line per edge, off the tick's budget, for any viewer that could
-            # send the frame. ``_want_full_refresh`` makes that first ask a whole frame.
+            # The whole-frame refresh is ASKED for by the paint tick, not queued here: the control
+            # path never writes upstream, and ten toggles inside one tick buy one request, not ten
+            # (L9). ``_want_full_refresh`` lets that one ask through the single-outstanding gate:
+            # the request the hidden period abandoned may still be owed an answer that a static
+            # screen will hold until something moves, and the pane must not wait for it to paint.
             self._want_full = True
             self._want_full_refresh = True
         return True
 
     def forget_pending_request(self) -> None:
-        """Drop the request the pipeline has chosen but the caller has not written.
+        """Drop every request the pipeline has chosen but the caller has not written.
 
-        The paint tick calls this while paused: it discards whatever was queued for upstream, and
-        without this the pipeline would still believe a request is in flight and refuse to ask
-        again when the picture resumes.
+        The paint tick calls this while paused: it discards whatever was queued for upstream (and
+        whatever the bridge was holding for it), and without this the pipeline would still believe
+        a request is in flight and refuse to ask again when the picture resumes. Written requests
+        stay owed — their answers are already on the way.
         """
-        self._upstream_out.clear()
-        self._requests_in_flight = 0
+        self._drop_unwritten()
         self._request_sent_at = None
 
     @property
