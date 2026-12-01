@@ -90,16 +90,32 @@ def _should_evict(held: dict, lease, viewer_id: str) -> bool:
     return bool(held["ever"])
 
 
-def _write_frames(writer, frames: list[Frame], *, profile_key: str, viewer_id: str, route=None) -> bool:
+def _input_admitted(frame: Frame, current, *, viewer_id: str, view_only: bool) -> bool:
+    """Whether one input message may reach the screen.
+
+    Fail closed on every axis: a view-only connection (host display without a working selected-display
+    transform) forwards none of it, a message whose admission was withdrawn is consumed but dropped,
+    and the generation it arrived under must still be the authoritative one, held by THIS viewer.
+    """
+    from tools.bot_desktop import lease as _lease
+    if view_only or frame.revoked or frame.epoch is None:
+        return False
+    return (current is not None and frame.epoch == current.epoch
+            and current.holder == _lease.HUMAN and current.viewer_id == viewer_id)
+
+
+def _write_frames(writer, frames: list[Frame], *, profile_key: str, viewer_id: str,
+                  view_only: bool = False, route=None) -> bool:
     """Write parsed client frames to the RFB endpoint, deciding input under the lease authority lock.
 
     An input message is forwarded only when the generation it arrived under is the CURRENT one and
     this viewer holds the lease — checked under the SAME cross-process lock every lease transition
     takes, with the (non-awaiting) write inside it. Another process's handoff can therefore no longer
     commit between the check and the bytes reaching the screen, and a message completed out of a
-    buffer that began under a revoked generation is consumed and dropped. The lock is taken only for
-    chunks that carry input, and never across an await: the caller drains outside it. Returns whether
-    anything was written.
+    buffer that began under a revoked generation is consumed and dropped. A ``view_only`` connection
+    (host display without a selected-display transform) forwards no input at all. The lock is taken
+    only for chunks that carry input, and never across an await: the caller drains outside it.
+    Returns whether anything was written.
     """
     import contextlib
 
@@ -121,10 +137,8 @@ def _write_frames(writer, frames: list[Frame], *, profile_key: str, viewer_id: s
     authority = _lease.authority(profile_key, blocking=False) if gated else contextlib.nullcontext(None)
     with authority as current:
         for frame in frames:
-            if frame.is_input and not (current is not None and not frame.revoked
-                                       and frame.epoch is not None and frame.epoch == current.epoch
-                                       and current.holder == _lease.HUMAN
-                                       and current.viewer_id == viewer_id):
+            if frame.is_input and not _input_admitted(frame, current, viewer_id=viewer_id,
+                                                      view_only=view_only):
                 _flush()  # keep the wire order around a dropped message
                 continue
             pending += route(frame) if route is not None else frame.data
@@ -233,7 +247,8 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
     except (ValueError, RuntimeError):
         await ws.close(code=_CLOSE_DESKTOP_GONE, reason="invalid remote screen configuration")
         return
-    if endpoint is not None and runtime.host_display_mode() and not password:
+    host_mode = endpoint is not None and runtime.host_display_mode()
+    if host_mode and not password:
         await ws.close(code=_CLOSE_DESKTOP_GONE, reason="host display not configured: store the VNC password")
         return
     relay = None
@@ -311,7 +326,7 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
     # encodings and unmappable geometry keep today's raw passthrough: the pipeline releases the
     # stream the moment the viewer's SetEncodings says it has no Tight.
     pipeline = None
-    if endpoint is not None and runtime.host_display_mode():
+    if host_mode:
         from tools.bot_desktop import display_layout
         try:
             requested = int(ws.query_params.get("display", ""))
@@ -323,6 +338,15 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             found = []
         if found:
             pipeline = HostScreenPipeline(found, requested)
+
+    def _view_only() -> bool:
+        """Host display with no working selected-display transform: the pane may WATCH the raw merged
+        framebuffer, but nothing it types or clicks reaches the console. Without the pipeline there is
+        no selected rect to translate a pointer against and no Tight crop to bound it, and a
+        SetDesktopSize would resize the real Mac — so the connection is view-only instead of raw
+        input. The pipeline's own PENDING phase is view-only for the same reason (and never retains
+        input it would have to release after a fallback)."""
+        return host_mode and (pipeline is None or pipeline.mode is not Mode.PROXY)
 
     def _route(data_frame) -> bytes:
         """Where one authorized client frame goes: the pre-message handshake bytes (ClientInit)
@@ -363,6 +387,13 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             except Exception as exc:  # a broken JPEG encoder must not wedge the bridge
                 _log.warning("display ws: Tight re-encode failed: %s", exc)
                 return
+            if pipeline is None or not pipeline.frame_is_current(plan):
+                # A display switch landed while these pixels were being encoded: they carry the OLD
+                # geometry and the new DesktopSize is already on the wire. Drop them, and hand the
+                # viewer's outstanding request to the display that replaced it.
+                if pipeline is not None:
+                    pipeline.reclaim_frame(plan)
+                continue
             await ws.send_bytes(encoded)
 
     authenticated = asyncio.Event()
@@ -466,7 +497,7 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 return
             try:
                 wrote = _write_frames(writer, frames, profile_key=profile_home, viewer_id=viewer_id,
-                                      route=_route)
+                                      view_only=_view_only(), route=_route)
             except ValueError as exc:  # the host-display pipeline could not frame a client message
                 await ws.close(code=_CLOSE_PROTOCOL, reason=str(exc)[:100])
                 return

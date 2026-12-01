@@ -25,7 +25,7 @@ import io
 import struct
 from dataclasses import dataclass
 from enum import Enum
-from typing import Iterable, Optional
+from typing import Iterable, NamedTuple, Optional
 
 ENCODING_RAW = 0
 ENCODING_COPY_RECT = 1
@@ -314,6 +314,12 @@ class ClientMessage:
     SET_DESKTOP_SIZE = 251
 
 
+#: Messages that reach the human's real console: keyboard, pointer, clipboard, a framebuffer resize and
+#: QEMU's extended key event. They are never RETAINED while the pipeline has not chosen a display —
+#: bytes typed during negotiation cannot be replayed from a queue later, after the lease moved.
+_INPUT_KINDS = frozenset({4, 5, 6, 251, 255})
+
+
 def parse_set_encodings(msg: bytes) -> list[int]:
     if len(msg) < 4 or msg[0] != ClientMessage.SET_ENCODINGS:
         raise ProtocolError("not a SetEncodings message")
@@ -509,6 +515,28 @@ class _Dirty:
         return bool(self._rects)
 
 
+class FramePlan(NamedTuple):
+    """One viewer frame that was taken (and encoded) against a snapshot of the selected display.
+
+    ``generation`` is the display generation the pixels were cut from. Encoding happens off the event
+    loop, so a control frame can switch the display while the pixels are in flight: the painter
+    compares this tag with :meth:`HostScreenPipeline.frame_is_current` before sending, and drops a plan
+    whose geometry is stale instead of letting old pixels land after the new DesktopSize.
+    """
+
+    rects: list[EncodedRect]
+    generation: int
+
+    def __len__(self) -> int:
+        return len(self.rects)
+
+    def __iter__(self):
+        return iter(self.rects)
+
+    def __getitem__(self, index):
+        return self.rects[index]
+
+
 class Mode(Enum):
     PENDING = "pending"      # ServerInit seen, waiting for the viewer's SetEncodings
     PROXY = "proxy"          # crop + Tight JPEG
@@ -551,6 +579,7 @@ class HostScreenPipeline:
 
         self._fb = None                # numpy (h, w, 3) for the selected display
         self._cover = None             # numpy bool tile grid
+        self._generation = 0           # bumped by every display switch: fences in-flight frames
         self._dirty = _Dirty()
         self._viewer_credit = 0
         self._want_full = True
@@ -581,6 +610,10 @@ class HostScreenPipeline:
                 self.mode = Mode.PASSTHROUGH
                 held, self._held_client = self._held_client, []
                 return b"".join(held + [msg])
+            if kind in _INPUT_KINDS:
+                # Never retained: there is no selected display to translate against yet, and a held
+                # keystroke would be released by a later fallback — after the lease may have moved.
+                return b""
             self._held_client.append(msg)
             return b""
 
@@ -781,6 +814,8 @@ class HostScreenPipeline:
 
     def _select(self, display, *, announce: bool) -> None:
         import numpy as np
+        # Any frame plan taken before this point carries the OLD geometry: the painter drops it.
+        self._generation += 1
         self.display = display
         self._selected_id = display.id
         width, height = display.rect.w, display.rect.h
@@ -806,7 +841,7 @@ class HostScreenPipeline:
         self._upstream_out.clear()
         return out
 
-    def take_frame(self) -> Optional[list[EncodedRect]]:
+    def take_frame(self) -> Optional[FramePlan]:
         """Consume the viewer's credit and hand back the pixels to encode (thread-safe: copies)."""
         if self.mode is not Mode.PROXY or not self._viewer_credit or self.display is None:
             return None
@@ -826,7 +861,17 @@ class HostScreenPipeline:
         for rect in rects:
             pixels = self._fb[rect.y:rect.y + rect.h, rect.x:rect.x + rect.w]
             out.append(EncodedRect(rect.x, rect.y, rect.w, rect.h, pixels.tobytes()))
-        return out
+        return FramePlan(out, self._generation)
+
+    def frame_is_current(self, plan: FramePlan) -> bool:
+        """Whether the display the plan was cut from is still the one on screen."""
+        return plan.generation == self._generation and self.mode is Mode.PROXY
+
+    def reclaim_frame(self, plan: FramePlan) -> None:
+        """Give the viewer's outstanding request back after a stale plan was dropped, so the display
+        that replaced it is painted on the next pass instead of waiting for another request."""
+        if plan.generation != self._generation and not self._viewer_credit:
+            self._viewer_credit = 1
 
     @property
     def frames_sent(self) -> int:
