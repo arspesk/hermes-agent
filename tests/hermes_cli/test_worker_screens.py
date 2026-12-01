@@ -984,3 +984,57 @@ def test_the_browser_is_matched_on_its_whole_port_argument():
     assert _browser_pid({13: suffix}, None, 9222) is None, "the argument must be exactly the flag"
     assert _browser_pid({14: helper}, None, 9222) is None, "a renderer helper is never the browser"
     assert _browser_pid({}, None, 9222) is None, "no match fails closed"
+
+
+def test_the_profile_directory_is_matched_exactly_not_by_prefix(tmp_path):
+    """L4 (inherited): a headless Chrome whose profile dir merely STARTS WITH the real one's path
+    used to win, because the old test was a substring match that preferred headless. That made the
+    headed browser owning the real profile's port look like a worker screen."""
+    real = tmp_path / "chrome-debug"
+    collider_dir = tmp_path / "chrome-debug-worker"
+    real.mkdir()
+    collider_dir.mkdir()
+    owner = discovery.Proc(
+        pid=100, ppid=1,
+        command=f"/Chrome --remote-debugging-port=9222 --user-data-dir={real}")
+    collider = discovery.Proc(
+        pid=200, ppid=1,
+        command=f"/Chrome --headless=new --user-data-dir={collider_dir}")
+
+    assert discovery._browser_pid({100: owner, 200: collider}, str(real), 9222) == 100
+
+    # The collision is also invisible through the listing: the headed owner is never a worker screen.
+    got = discovery._port_targets(
+        9222, str(real),
+        processes={100: owner, 200: collider},
+        http_json=lambda port, path: _pages(port),
+        env_of=lambda pid: {},
+        card_map={},
+    )
+    assert got == []
+
+
+def test_an_ambiguous_profile_match_fails_closed():
+    """Two main Chrome processes naming the same profile directory: do not guess which one owns it."""
+    same = "/Users/x/.hermes/chrome-debug"
+    owner = discovery.Proc(
+        pid=100, ppid=1,
+        command=f"/Chrome --remote-debugging-port=9222 --user-data-dir={same}")
+    twin = discovery.Proc(
+        pid=200, ppid=1,
+        command=f"/Chrome --headless=new --user-data-dir={same}")
+
+    assert discovery._browser_pid({100: owner, 200: twin}, same, 9222) is None
+
+
+def test_a_symlinked_profile_path_still_matches_its_real_directory(tmp_path):
+    """The exact match is on real paths, so /tmp vs /private/tmp (or a symlink) is not a mismatch."""
+    real = tmp_path / "real-profile"
+    real.mkdir()
+    link = tmp_path / "link-profile"
+    link.symlink_to(real)
+    proc = discovery.Proc(
+        pid=100, ppid=1,
+        command=f"/Chrome --headless=new --user-data-dir={real}")
+
+    assert discovery._browser_pid({100: proc}, str(link), 9222) == 100
