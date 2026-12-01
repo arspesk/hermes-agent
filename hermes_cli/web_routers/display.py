@@ -975,7 +975,7 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 await send_bytes(chunk)  # awaiting the send is the backpressure toward Xvnc
 
     async def ws_to_rfb() -> None:
-        nonlocal pipeline
+        nonlocal pipeline, shared, member
         while True:
             message = await ws.receive()
             if message.get("type") == "websocket.disconnect":
@@ -1041,6 +1041,12 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                     writer.write(release)
                     await writer.drain()
                 pipeline = None
+                if shared is not None and member is not None:
+                    # This connection is a plain raw viewer from here: it neither captures nor
+                    # follows, and leaving it as the shared display's owner would freeze every
+                    # sibling on that display behind a stream nobody is encoding.
+                    shared.detach(member)
+                    shared, member = None, None
             # The viewer's SetEncodings is what decides whether this connection can carry input at
             # all: tell the pane the new answer (and the reason) as soon as it changes.
             await announce_input()
