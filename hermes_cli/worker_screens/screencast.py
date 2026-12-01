@@ -44,6 +44,10 @@ QUALITY = 50
 _CALL_TIMEOUT_S = 5.0
 _OPEN_TIMEOUT_S = 5.0
 _CLOSE_TIMEOUT_S = 2.0
+#: A CDP message is bounded: the only large one this client receives is ``Page.screencastFrame`` with
+#: one base64 JPEG (1280x800 at most), so anything past this is a misbehaving peer, not a frame. The
+#: page socket is local, which must not be allowed to mean "unbounded".
+MAX_CDP_MESSAGE_BYTES = 8 * 1024 * 1024
 
 
 class CdpError(RuntimeError):
@@ -81,7 +85,7 @@ class CdpSession:
                 ws_url,
                 sock=sock,
                 proxy=None,
-                max_size=None,
+                max_size=MAX_CDP_MESSAGE_BYTES,
                 open_timeout=open_timeout,
                 close_timeout=_CLOSE_TIMEOUT_S,
             )

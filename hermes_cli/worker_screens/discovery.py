@@ -321,7 +321,13 @@ def _port_targets(
         return []
     browser_pid = _browser_pid(processes, profile_dir, port)
     proc = processes.get(browser_pid) if browser_pid is not None else None
-    if proc is not None and "--headless" not in proc.command:
+    if proc is None:
+        # No process we can read owns this port: without it we cannot tell a worker's headless Chrome
+        # from someone's headed debug browser (an unreadable ``ps`` is exactly that case), so the row
+        # is not listed at all. Fail closed.
+        _log.debug("worker screens: no owning process for port %s; not listing it", port)
+        return []
+    if "--headless" not in proc.command:
         # A headed browser with a DevTools port (someone's debugging Chrome) is not a worker's
         # screen: never list it, and never attach to it.
         _log.debug("worker screens: skipping headed browser pid %s", browser_pid)

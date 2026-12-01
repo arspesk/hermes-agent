@@ -12,19 +12,23 @@ path, like the dashboard's own ``/``) carries the loopback session token when th
 one and relies on the login cookie when it does not. The WS upgrade additionally runs the
 dashboard's host/origin/peer boundary and consumes a ticket minted for one discovered browser.
 
+The ticket is a watch capability, never a login: it names its own socket
+(``web_session_sockets.WORKER_SCREENS_SOCKET``) under the shared socket contract, so every other
+dashboard socket refuses it, and this socket opens only with a ticket minted for it.
+
 A viewer a browser tab opened signs out with that tab, exactly like a screen viewer: the ticket
-records the browser credential generation the mint request was admitted under (the session token,
-or the Webapp login's binding behind the sign-in gate), a ticket minted under a replaced credential
-opens nothing, and the socket is tracked under that generation so ``hermes webapp --sign-out``
-closes it (``hermes_cli.browser_credential`` / ``hermes_cli.web_session_sockets``). A ticket a
-native client mints carries no browser credential and is left alone.
+records the browser credential generation the mint request was admitted under (the session token the
+auth gate verified, or the Webapp login's binding behind the sign-in gate) under the shared contract's
+key, a ticket minted under a replaced credential opens nothing, and the socket is tracked under that
+generation so ``hermes webapp --sign-out`` closes it (``hermes_cli.browser_credential`` /
+``hermes_cli.web_session_sockets``). A ticket a native client mints carries no browser credential and
+is left alone.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import hmac
 import json
 import logging
 from typing import Any, Optional
@@ -107,56 +111,56 @@ def _page_token() -> str:
     return "" if withheld else str(getattr(web_server, "_SESSION_TOKEN", "") or "")
 
 
-def _presented_session_token(request: Request) -> str:
-    """The session token this request presented (the header, or the legacy Bearer), or ``""``.
+def _verified_browser_admission(request: Request) -> dict[str, str]:
+    """The browser credential generation that admitted *request*, under the shared contract's key.
 
-    Both shapes are what ``web_server._has_valid_session_token`` accepts; this returns the value so
-    the *generation* recorded on a ticket is derived from the same one read, not from a second read
-    of the live credential (a sign-out between the two must not hand a tab the new one).
+    ``display``'s viewer tickets record the same fact. The generation is the one the auth gate verified
+    the request against (``web_server.verified_browser_generation``), read from request state and never
+    re-derived from the live credential: this handler awaits discovery before it mints, and a credential
+    replaced in that window must leave the ticket bound to the REPLACED generation (which opens
+    nothing), never unbound (which every socket consumer accepts). A Webapp login's cookie binding
+    (``webapp_sign_in``) carries the same fact behind the sign-in gate; a native client, and a dashboard
+    login that is not bound to the credential, mint no binding at all.
     """
     from hermes_cli import web_server
-
-    presented = request.headers.get(web_server._SESSION_HEADER_NAME, "")
-    if presented:
-        return presented
-    authorization = request.headers.get("authorization", "")
-    prefix = "Bearer "
-    return authorization[len(prefix) :] if authorization.startswith(prefix) else ""
-
-
-def _verified_browser_admission(request: Request) -> dict[str, str]:
-    """The browser credential generation that admitted *request*, when one did.
-
-    ``display``'s viewer tickets carry the same field: a viewer a browser tab opens signs out with
-    that tab. The value is read off the request the auth gate already verified — the loopback
-    session token it presented (compared here, constant-time, with the credential in use) or the
-    binding a Webapp login carries behind the sign-in gate. Nothing a viewer sends can name it: a
-    native client, and a dashboard login that is not bound to the credential, mint no binding at
-    all.
-    """
-    from hermes_cli import browser_credential
     from hermes_cli.webapp_sign_in import sign_in_of
 
     if (signed_in := sign_in_of(request)) is not None:
-        return {"admitted_with": signed_in}
+        return {"sign_in": signed_in}
     if getattr(request.state, "session", None) is not None:
         return {}
     if getattr(request.state, "native_http_principal", None) is not None:
         return {}
-    token = browser_credential.current()
-    presented = _presented_session_token(request)
-    if presented and hmac.compare_digest(presented.encode(), token.encode()):
-        return {"admitted_with": browser_credential.generation_of(token)}
-    return {}
+    generation = web_server.verified_browser_generation(request)
+    return {"session_token": generation} if generation is not None else {}
+
+
+def _view_ticket_refusal(info: dict) -> Optional[str]:
+    """Why the shared socket contract refuses this ticket on this viewer, or None when it may open.
+
+    ``ticket_refusal`` is the one judgement every dashboard socket asks for: the ticket must be named
+    for this socket (nothing unnamed and nothing minted for another socket opens it), its browser
+    credential must still be the one in use, and one minted with the session token opens nothing
+    behind the sign-in gate.
+    """
+    from hermes_cli import web_server
+    from hermes_cli.web_session_sockets import WORKER_SCREENS_SOCKET, ticket_refusal
+
+    return ticket_refusal(
+        info,
+        WORKER_SCREENS_SOCKET,
+        auth_required=bool(getattr(web_server.app.state, "auth_required", False)),
+    )
 
 
 def _signed_out(ws: WebSocket, info: dict) -> bool:
     """True when the tab that minted this ticket has signed out since; otherwise the socket is
-    tracked under that tab's browser credential, so signing out closes it too."""
+    tracked under that tab's browser credential, so signing out closes it too. The binding is the
+    shared one (``admitted_with``), the same key every other consumer tracks a ticket under."""
     from hermes_cli.browser_credential import is_current
-    from hermes_cli.web_session_sockets import track
+    from hermes_cli.web_session_sockets import admitted_with, track
 
-    admitted = info.get("admitted_with")
+    admitted = admitted_with(info)
     if admitted is None:
         return False
     if not is_current(admitted):
@@ -176,6 +180,7 @@ async def list_browsers() -> dict:
 async def mint_view_ticket(request: Request, key: str = "") -> JSONResponse:
     """A single-use ticket for ONE browser key that discovery just confirmed is live."""
     from hermes_cli.dashboard_auth.ws_tickets import TTL_SECONDS, mint_ticket
+    from hermes_cli.web_session_sockets import WORKER_SCREENS_SOCKET
 
     target = await asyncio.to_thread(discovery.resolve_target, (key or "").strip())
     if target is None:
@@ -185,7 +190,11 @@ async def mint_view_ticket(request: Request, key: str = "") -> JSONResponse:
         user_id=identity["user_id"],
         provider="worker-screens",
         issuer=identity["issuer"],
-        extra={"key": target.key, **_verified_browser_admission(request)},
+        extra={
+            "key": target.key,
+            "socket": WORKER_SCREENS_SOCKET,
+            **_verified_browser_admission(request),
+        },
     )
     return JSONResponse(
         {"ticket": ticket, "ttl_seconds": TTL_SECONDS},
@@ -208,9 +217,15 @@ async def view_ws(ws: WebSocket) -> None:
             reason="worker-screens ticket missing, expired or used",
         )
         return
-    # The ticket's browser credential must still be the one in use: a tab that signed out opens
-    # nothing afterwards, and a live socket is tracked so signing out closes it. Checked before the
-    # key is re-resolved, so a signed-out tab never causes a discovery pass or a CDP dial.
+    # The shared socket contract: this ticket opens only this socket, and only while the browser
+    # credential that admitted it is still in use. Judged before the key is re-resolved, so a ticket
+    # minted for another socket, or a signed-out tab's, never causes a discovery pass or a CDP dial.
+    refusal = _view_ticket_refusal(info)
+    if refusal is not None:
+        await ws.close(code=_CLOSE_BAD_TICKET, reason=refusal)
+        return
+    # A tab that signed out afterwards opens nothing either, and a live socket is tracked so signing
+    # out closes it (``hermes webapp --sign-out``).
     if _signed_out(ws, info):
         await ws.close(code=_CLOSE_BAD_TICKET, reason="Signed out")
         return
