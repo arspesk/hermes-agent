@@ -33,9 +33,9 @@ from typing import TYPE_CHECKING, Optional
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from hermes_cli.web_server_chat import _ws_request_is_allowed
-from tools.bot_desktop.rfb_tight import (FRAME_MAX_AGE_S, MAX_FRAMES_IN_FLIGHT, HostScreenPipeline,
-                                          Mode, ProtocolError, REQUEST_WATCHDOG_S, encode_frame,
-                                          jpeg_quality, render_paints)
+from tools.bot_desktop.rfb_tight import (FRAME_MAX_AGE_S, HostScreenPipeline, Mode, ProtocolError,
+                                         REQUEST_WATCHDOG_S, encode_frame, jpeg_quality,
+                                         render_paints)
 
 if TYPE_CHECKING:
     from tools.bot_desktop.rfb_filter import Frame
@@ -161,143 +161,6 @@ def _input_admitted(frame: Frame, current, *, viewer_id: str, view_only: bool) -
         return False
     return (current is not None and frame.epoch == current.epoch
             and current.holder == _lease.HUMAN and current.viewer_id == viewer_id)
-
-
-def _stash_upstream(state: dict, pipeline) -> None:
-    """Keep queued upstream work that no new chunk has replaced.
-
-    The bridge's reader used to assign ``state["queued"] = pipeline.take_upstream()`` on every
-    upstream chunk. A chunk that produced no NEW request (a partial answer, a damage-free update)
-    assigned the empty string over a request the paint tick had not written yet — while the
-    pipeline had already marked that request outstanding, and a request that was never written
-    never starts the watchdog clock either. The request was lost and the stream waited for an
-    answer nobody had asked for. Append instead, and drop the queue only when the display
-    generation changed: bytes cut for a crop the viewer has already left must never be written.
-
-    ``state`` is the bridge's ``{"queued": bytes, "generation": int}`` (plus its writer).
-    """
-    if pipeline is None:
-        return
-    if state["generation"] != pipeline.generation:
-        state["queued"] = b""
-        state["generation"] = pipeline.generation
-    state["queued"] += pipeline.take_upstream()
-
-
-#: One entry per display more than one viewer can stream: ``(profile_home, display id)`` ->
-#: :class:`_SharedDisplay`. The bridge joins as soon as its pipeline proxies that display, and the
-#: entry disappears with its last member (zero viewers means zero upstream work).
-_SHARED_DISPLAYS: dict = {}
-
-
-class _Member:
-    """One viewer's seat at a shared display: a queue of whole frames and nothing else."""
-
-    __slots__ = ("needs_full", "pipeline", "queue")
-
-    def __init__(self, pipeline) -> None:
-        self.pipeline = pipeline
-        # Whole FramebufferUpdate messages only — a partial message would corrupt the decoder —
-        # and no deeper than the freshness budget: two frames in the transport, never a backlog.
-        self.queue: asyncio.Queue = asyncio.Queue(maxsize=MAX_FRAMES_IN_FLIGHT)
-        self.needs_full = True   # a joining viewer has never painted this crop
-
-    @property
-    def active(self) -> bool:
-        """Whether this viewer is watching: proxying and not paused."""
-        return self.pipeline.mode is Mode.PROXY and not self.pipeline.paused
-
-    def offer(self, message: bytes) -> bool:
-        """Hand over one encoded frame; drop the backlog when the viewer cannot keep up.
-
-        Dropping is only safe because ``needs_full`` makes the owner cut a WHOLE frame next: an
-        incremental frame that vanished would leave the decoder missing rectangles for ever.
-        """
-        if self.needs_full:
-            return False
-        try:
-            self.queue.put_nowait(message)
-        except asyncio.QueueFull:
-            self.queue = asyncio.Queue(maxsize=MAX_FRAMES_IN_FLIGHT)
-            self.needs_full = True
-            return False
-        return True
-
-
-class _SharedDisplay:
-    """One display's capture, shared by every viewer showing it (the #924 load budget).
-
-    The oldest ACTIVE viewer owns the capture: its upstream connection asks, its framebuffer holds
-    the damage, and ONE encode per tick is delivered to every other active viewer on the display.
-    Two viewers therefore cost one request stream and one encode instead of two of each.
-
-    A viewer's pipeline keeps its own lease, input gate, pause state and flow control — only the
-    picture is shared, never the viewer's identity. Because the owner is chosen among active
-    members, a hidden pane hands the picture to the sibling still watching instead of stopping it,
-    and a display whose viewers are all hidden asks upstream for nothing.
-    """
-
-    def __init__(self, key: tuple) -> None:
-        self.key = key
-        self.members: list = []
-        self.leader = None
-
-    def attach(self, pipeline) -> _Member:
-        member = _Member(pipeline)
-        self.members.append(member)
-        self.rebalance()
-        return member
-
-    def detach(self, member: _Member) -> None:
-        if member in self.members:
-            self.members.remove(member)
-        self.rebalance()
-        if not self.members and _SHARED_DISPLAYS.get(self.key) is self:
-            _SHARED_DISPLAYS.pop(self.key, None)
-
-    def rebalance(self) -> None:
-        """Elect the oldest active member as the capture owner; everybody else follows it."""
-        active = [item for item in self.members if item.active]
-        chosen = active[0] if active else None
-        self.leader = chosen
-        for member in self.members:
-            pipeline = member.pipeline
-            if member is chosen:
-                if pipeline.lead_shared():
-                    member.needs_full = True    # its own pane repaints from scratch too
-            elif pipeline.follow_shared():
-                member.needs_full = True        # frames now arrive from the owner
-                member.queue = asyncio.Queue(maxsize=MAX_FRAMES_IN_FLIGHT)
-
-    def publish(self, message: bytes) -> None:
-        """Offer the owner's just-sent frame to every other member (whole messages only)."""
-        for member in self.members:
-            if member is self.leader:
-                continue
-            if not member.active:
-                member.needs_full = True
-                member.queue = asyncio.Queue(maxsize=MAX_FRAMES_IN_FLIGHT)
-                continue
-            member.offer(message)
-
-    def waiting_for_full(self) -> list:
-        """Followers that must be repainted with a whole frame before the next incremental one."""
-        return [item for item in self.members
-                if item is not self.leader and item.active and item.needs_full]
-
-    def serve_full(self, member: _Member, message: bytes) -> None:
-        member.needs_full = False
-        member.queue = asyncio.Queue(maxsize=MAX_FRAMES_IN_FLIGHT)
-        member.queue.put_nowait(message)
-
-
-def _shared_for(profile_home: str, display_id: int) -> _SharedDisplay:
-    key = (profile_home, display_id)
-    shared = _SHARED_DISPLAYS.get(key)
-    if shared is None:
-        shared = _SharedDisplay(key)
-        _SHARED_DISPLAYS[key] = shared
-    return shared
 
 
 def _write_frames(writer, frames: list[Frame], *, profile_key: str, viewer_id: str,
@@ -548,28 +411,6 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             # gateway, the cards and the local services.
             pipeline = HostScreenPipeline(found, requested, fps_cap=_host_display.max_fps())
 
-    # One capture per display, shared by every viewer showing it (#924): the oldest active viewer
-    # owns the upstream request stream and the encode, and the others forward its frames. The
-    # pipeline above stays this viewer's own — lease, input, pause and flow control never cross.
-    shared: Optional[_SharedDisplay] = None
-    member: Optional[_Member] = None
-
-    def sync_shared() -> None:
-        """Join the shared capture for the display this viewer proxies now, or move to a new one."""
-        nonlocal shared, member
-        if pipeline is None or pipeline.mode is not Mode.PROXY or pipeline.display is None:
-            return
-        target = _shared_for(profile_home, pipeline.display.id)
-        if shared is target:
-            shared.rebalance()
-            return
-        if shared is not None and member is not None:
-            shared.detach(member)
-        shared, member = target, target.attach(pipeline)
-        # Anything this connection had queued upstream belonged to a capture it no longer owns; a
-        # request written now would answer a rectangle another viewer's stream already covers.
-        upstream["queued"] = b""
-
     def _view_only() -> bool:
         """Host display with no working selected-display transform: the pane may WATCH the raw merged
         framebuffer, but nothing it types or clicks reaches the console. Without the pipeline there is
@@ -686,14 +527,11 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         if payload.get("op") == "frame_ack":
             # The pane received a binary frame. Its first ack switches on the delivery credit that
             # bounds how many frames may sit in the transport unread; an older pane never sends one
-            # and simply keeps the previous behaviour. Clamped by the pipeline, never trusted for
-            # more than it wrote.
+            # and simply keeps the previous behaviour. The pipeline validates the count: the JSON
+            # value is whatever the socket carried (Infinity, NaN, a string, a list), and an ack
+            # must never be able to end the bridge (L10).
             if pipeline is not None:
-                try:
-                    count = int(payload.get("frames", 1))
-                except (TypeError, ValueError):
-                    count = 1
-                pipeline.frame_ack(count)
+                pipeline.frame_ack(payload.get("frames", 1))
             return
         if payload.get("op") == "pause":
             # Nobody is watching the pane (hidden / minimised). The socket and the lease stay; the
@@ -701,15 +539,8 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             # zero upstream requests, and the console's own RFB server goes quiet again.
             paused = payload.get("paused")
             if pipeline is not None and isinstance(paused, bool) and pipeline.set_paused(paused):
-                # Anything already queued for upstream was cut from a picture nobody is looking
-                # at; the resume path queues a whole frame instead.
-                upstream["queued"] = b""
-                if shared is not None and member is not None:
-                    # A hidden owner hands the capture to the sibling still watching; a resumed
-                    # follower needs a whole frame before the next incremental one.
-                    if not paused:
-                        member.needs_full = True
-                    shared.rebalance()
+                # Anything the pipeline had chosen but not written is dropped inside it; a request
+                # already on the wire stays owed, and the resume queues a whole frame at once.
                 _log.info("display ws: picture %s (viewer=%s display=%s)",
                           "paused" if paused else "resumed", _viewer_label(viewer_id),
                           _display_summary())
@@ -720,8 +551,9 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         except (TypeError, ValueError):
             return
         if pipeline is not None:
+            # This viewer's own capture follows the switch: the pipeline re-lays out the crop and
+            # queues a whole-frame request for it, which the paint tick writes.
             pipeline.select_display(display_id)
-            sync_shared()  # a switch moves this viewer to that display's capture
 
     async def paint_frames() -> None:
         """Push the picture on the Mini's own clock instead of the viewer's round trip.
@@ -749,39 +581,16 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             started = loop.time()
             interval = 1.0 / max(1.0, float(active.fps_cap))
             try:
-                if shared is not None and member is not None and shared.leader is not member:
-                    # A sibling owns this display's capture: forward the frames it publishes,
-                    # whole messages only. The 100 ms wait is the worst-case delay before this
-                    # viewer notices it has been promoted and starts capturing itself.
-                    if (active.delivery_credit
-                            and active.frames_in_flight >= MAX_FRAMES_IN_FLIGHT):
-                        # The pane has not acknowledged what it already has: handing it more would
-                        # put frames it will read seconds from now into the transport, which is
-                        # exactly the staleness the credit exists to prevent.
-                        await asyncio.sleep(0.01)
-                        continue
-                    try:
-                        frame = await asyncio.wait_for(member.queue.get(), 0.1)
-                    except TimeoutError:
-                        continue
-                    await send_bytes(frame)
-                    active.note_shared_frame_sent()
-                    stats["frames"] += 1
-                    stats["first_frame_at"] = stats["first_frame_at"] or loop.time()
-                    stats["last_frame_at"] = loop.time()
-                    continue
                 if active.paused:
                     # Nobody is watching: drop anything queued upstream and touch nothing else.
-                    upstream["queued"] = b""
                     active.forget_pending_request()
                 else:
-                    queued, upstream["queued"] = upstream["queued"], b""
-                    if queued and not await send_upstream(queued):
-                        return
-                    # The control path never writes upstream. A resume, or a display switch, is
-                    # asked for HERE at the tick's cadence: N toggles inside one interval buy one
-                    # request, it respects the single-outstanding rule, and it can never stack
-                    # behind a request the tick already wrote.
+                    # The control path and the reader never write upstream: the tick is the only
+                    # writer. A resume or a display switch is asked for HERE at the tick's cadence
+                    # (N toggles inside one interval buy one request), it respects the
+                    # single-outstanding rule, and it can never stack behind a request the tick
+                    # already wrote. A request the reader chose after applying paints is still in
+                    # the pipeline's own queue, so nothing can overwrite it before this drain.
                     active.request_next()
                     fresh = active.take_upstream()
                     if fresh and not await send_upstream(fresh):
@@ -836,23 +645,6 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                         stats["frames"] += 1
                         stats["first_frame_at"] = stats["first_frame_at"] or loop.time()
                         stats["last_frame_at"] = loop.time()
-                        if shared is not None and member is not None:
-                            # One encode, every viewer: the siblings on this display forward
-                            # these exact bytes instead of cutting their own copy of the damage.
-                            shared.publish(encoded)
-                            for waiting in shared.waiting_for_full():
-                                whole = active.cut_full_frame()
-                                if whole is None:
-                                    break
-                                if not active.frame_is_current(whole):
-                                    continue
-                                try:
-                                    payload = await asyncio.to_thread(
-                                        encode_frame, whole, jpeg_quality(active.quality_level))
-                                except Exception as exc:  # same guard as the incremental path
-                                    _log.warning("display ws: Tight re-encode failed: %s", exc)
-                                    return
-                                shared.serve_full(waiting, payload)
             except asyncio.CancelledError:
                 raise
             except (OSError, RuntimeError, WebSocketDisconnect, ProtocolError) as exc:
@@ -867,13 +659,12 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             if delay > 0:
                 await asyncio.sleep(delay)
 
-    # The upstream socket has two writers — the reader draining the pipeline and the painter's
-    # watchdog — and both run on this loop, so a plain dict is enough. ``queued`` is what the
-    # pipeline has chosen to ask upstream for but the paint tick has not written yet (at most one
-    # request: the pipeline never queues a second while one is outstanding). ``generation`` is the
-    # display generation those bytes were cut for: a switch drops them instead of asking the server
-    # for the crop this viewer has already left.
-    upstream: dict = {"writer": None, "queued": b"", "generation": 0}
+    # The upstream socket has two writers — the paint tick and its watchdog — and both run on this
+    # loop, so a plain dict is enough to hold the writer. Request bytes never leave the pipeline
+    # except into ``send_upstream``: the reader chooses the next request after applying paints and
+    # leaves it queued, so a chunk that asks for nothing cannot overwrite what the tick has not
+    # written yet, and a display switch drops the old crop's request inside the pipeline itself.
+    upstream: dict = {"writer": None}
 
     async def note_console_takeover(sampled_generation: int) -> None:
         """Tell the pane the login window became the console, if the sample still proves it.
@@ -975,15 +766,15 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                     await send_control({"op": "capabilities", "pause": True, "flow_control": True})
                 for outgoing in pipeline.take_viewer():
                     await send_bytes(outgoing)
-                # Written by the paint tick, at most once per tick — writing it here would let an
-                # answer that lands inside the same tick start the next request immediately, which
-                # is a busy loop on a static screen.
-                _stash_upstream(upstream, pipeline)
+                # The request ``request_next`` just chose stays in the pipeline's queue: the paint
+                # tick writes it, once per tick. Writing it here would let an answer that lands
+                # inside the same tick start the next request immediately (a busy loop on a static
+                # screen), and draining it here is what used to let a later chunk overwrite it.
             else:
                 await send_bytes(chunk)  # awaiting the send is the backpressure toward Xvnc
 
     async def ws_to_rfb() -> None:
-        nonlocal pipeline, shared, member
+        nonlocal pipeline
         while True:
             message = await ws.receive()
             if message.get("type") == "websocket.disconnect":
@@ -1039,8 +830,6 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 # (``client_message``), which ``_write_frames`` just wrote. Its watchdog starts now:
                 # the request is on the wire, so an answer that never comes is measurable.
                 pipeline.request_sent()
-                if pipeline.mode is Mode.PROXY:
-                    sync_shared()  # the viewer now proxies: join (or follow) its display's capture
             if pipeline is not None and pipeline.mode is Mode.PASSTHROUGH:
                 # No Tight offered (or no usable layout): the pipeline released its held messages and
                 # this connection returns to raw forwarding — VIEW-ONLY, nothing translates its input.
@@ -1049,12 +838,6 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                     writer.write(release)
                     await writer.drain()
                 pipeline = None
-                if shared is not None and member is not None:
-                    # This connection is a plain raw viewer from here: it neither captures nor
-                    # follows, and leaving it as the shared display's owner would freeze every
-                    # sibling on that display behind a stream nobody is encoding.
-                    shared.detach(member)
-                    shared, member = None, None
             # The viewer's SetEncodings is what decides whether this connection can carry input at
             # all: tell the pane the new answer (and the reason) as soon as it changes.
             await announce_input()
@@ -1145,15 +928,11 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 _log.debug("display ws ended: %r", exc)
     finally:
         _detach_viewer(viewers_key)
-        if shared is not None and member is not None:
-            # The picture this viewer owned (or followed) goes to a sibling, or stops with the last
-            # member: zero viewers means zero upstream requests.
-            shared.detach(member)
         span = stats["last_frame_at"] - stats["first_frame_at"]
         fps = (stats["frames"] - 1) / span if stats["frames"] > 1 and span > 0 else 0.0
-        # A follower sends frames it did not cut, so its pipeline's own counter is 0; the socket's
-        # tally is the honest one either way.
-        sent = stats["frames"] if pipeline is None or pipeline.following else pipeline.frames_sent
+        # Frames this viewer's own pipeline cut and sent. ``stats["frames"]`` also counts the
+        # control messages (DesktopSize, cursor) that go out beside them.
+        sent = stats["frames"] if pipeline is None else pipeline.frames_sent
         _log.info("display ws close: viewer=%s mode=%s display=%s frames=%d fps=%.1f backlog=%d "
                   "send_ms=%.1f bytes=%d stale=%d code=%s reason=%s",
                   _viewer_label(viewer_id), _mode_name(), _display_summary(),
