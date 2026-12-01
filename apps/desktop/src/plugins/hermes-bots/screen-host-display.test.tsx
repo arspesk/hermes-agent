@@ -3,7 +3,7 @@
  * Start/Install flow never appears; an unset password and a switched-off Screen Sharing are plain states, and a
  * live console says what it is and that a normal Screen Sharing session bypasses the lease.
  */
-import { act, render } from '@testing-library/react'
+import { act, fireEvent, render } from '@testing-library/react'
 import type { ButtonHTMLAttributes, ReactNode } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
@@ -47,6 +47,9 @@ vi.mock('./i18n', () => ({
       hostUnreachableTitle: 'Screen Sharing is off',
       hostUnreachableBody: 'Turn on Screen Sharing',
       hostRealConsole: 'Real console',
+      displayPicker: 'Display',
+      displayPickerHint: "Which of this Mac's displays the pane streams",
+      displayMain: 'main',
       hostBypassNote: 'A normal Screen Sharing session bypasses the lease',
       hostLockedNote: 'Console is locked'
     }
@@ -89,6 +92,7 @@ async function mount(status: DisplayStatus) {
 
 beforeEach(() => {
   $screenState.set({})
+  globalThis.localStorage?.clear()
   vi.mocked(host.requestProfile).mockReset()
 })
 
@@ -139,4 +143,48 @@ it('a config error is shown as the reason instead of being hidden behind "Screen
 
   expect(off.getByText(/refused: not a loopback endpoint/)).toBeTruthy()
   off.unmount()
+})
+
+it('the picker offers every display, preselects the main one and remembers the choice', async () => {
+  const view = await mount(
+    hostStatus(true, {
+      displays: [
+        { id: 3, name: 'Beyond TV', main: true, width: 2560, height: 1440 },
+        { id: 2, name: 'Wokyis', main: false, width: 1280, height: 720 }
+      ]
+    })
+  )
+  const select = view.getByLabelText('Display') as HTMLSelectElement
+
+  expect(select.value).toBe('3')
+  expect(Array.from(select.options).map(option => option.textContent)).toEqual(['Beyond TV · main', 'Wokyis'])
+  expect(globalThis.localStorage.getItem('hermes.screen.display.default')).toBe('3')
+
+  fireEvent.change(select, { target: { value: '2' } })
+  await act(async () => {})
+
+  expect(select.value).toBe('2')
+  expect(globalThis.localStorage.getItem('hermes.screen.display.default')).toBe('2')
+  view.unmount()
+})
+
+it('a single display has no picker, and a vanished remembered display falls back to main', async () => {
+  const one = await mount(hostStatus(true, { displays: [{ id: 3, name: 'Beyond TV', main: true }] }))
+
+  expect(one.queryByLabelText('Display')).toBeNull()
+  one.unmount()
+
+  globalThis.localStorage.setItem('hermes.screen.display.default', '99')
+  const two = await mount(
+    hostStatus(true, {
+      displays: [
+        { id: 3, name: 'Beyond TV', main: true },
+        { id: 2, name: 'Wokyis', main: false }
+      ]
+    })
+  )
+
+  expect((two.getByLabelText('Display') as HTMLSelectElement).value).toBe('3')
+  expect(globalThis.localStorage.getItem('hermes.screen.display.default')).toBe('3')
+  two.unmount()
 })

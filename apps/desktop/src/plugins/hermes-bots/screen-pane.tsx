@@ -79,6 +79,40 @@ async function loadRfb(): Promise<
   ) => RfbLike
 }
 
+/** One physical display of this Mac's console (gateway `display.status` -> host_display.displays). */
+type ScreenDisplay = { id: number; name: string; main?: boolean; width?: number; height?: number }
+
+/** The picker remembers the last display per bot; the bridge receives it as `?display=<id>`. */
+const DISPLAY_STORAGE_PREFIX = 'hermes.screen.display.'
+
+function storedDisplayId(bot: RosterRow): number | null {
+  try {
+    const raw = globalThis.localStorage?.getItem(DISPLAY_STORAGE_PREFIX + bot.name)
+
+    if (raw === null || raw === undefined) {
+      return null
+    }
+
+    const parsed = Number(raw)
+
+    return Number.isFinite(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function rememberDisplayId(bot: RosterRow, id: number | null): void {
+  try {
+    if (id === null) {
+      globalThis.localStorage?.removeItem(DISPLAY_STORAGE_PREFIX + bot.name)
+    } else {
+      globalThis.localStorage?.setItem(DISPLAY_STORAGE_PREFIX + bot.name, String(id))
+    }
+  } catch {
+    // Private mode / disabled storage: the choice just does not survive a reload.
+  }
+}
+
 /** The viewer hashes its lease id with crypto.subtle and noVNC needs a secure context: over plain
  *  HTTP from another machine there is neither, so the pane says why instead of a stream. */
 function ScreenNeedsHttps({ label }: { label: string }) {
@@ -97,6 +131,9 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
   // names its holder by hash, so a reload can never inherit a stale holder's authority.
   const viewer = state?.viewer ?? null
   const iHold = leaseHeldBy(lease, viewer)
+  // macOS host display: which physical display this pane streams (null = the bridge's default).
+  const displays: ScreenDisplay[] = (status?.host_display?.displays ?? []) as ScreenDisplay[]
+  const [displayId, setDisplayId] = useState<number | null>(() => storedDisplayId(bot))
 
   const canvasHost = useRef<HTMLDivElement | null>(null)
   const rfb = useRef<RfbLike | null>(null)
@@ -182,7 +219,7 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
   }, [])
 
   const attach = useCallback(
-    async (auto = false) => {
+    async (auto = false, displayOverride?: number | null) => {
       if (!canvasHost.current) {
         return
       }
@@ -233,7 +270,11 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
 
         const minted = { id: observe.viewer_id, hash: await viewerHash(observe.viewer_id) }
         setScreenStatus(bot, observe)
-        const url = await resolveScreenWsUrl(bot, observe.ticket)
+        const url = await resolveScreenWsUrl(
+          bot,
+          observe.ticket,
+          displayOverride === undefined ? displayId : displayOverride
+        )
 
         if (generation !== attachGeneration.current || !canvasHost.current) {
           return
@@ -330,8 +371,24 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
         }
       }
     },
-    [bot, detach, refresh, t.screen.controlTaken, t.screen.streamLost]
+    [bot, detach, displayId, refresh, t.screen.controlTaken, t.screen.streamLost]
   )
+
+  // Default to the main display until the user picks one; a display that disappeared (unplugged)
+  // falls back to main instead of leaving the picker on a dead id.
+  useEffect(() => {
+    if (!displays.length) {
+      return
+    }
+
+    if (displayId !== null && displays.some(display => display.id === displayId)) {
+      return
+    }
+
+    const next = displays.find(display => display.main)?.id ?? displays[0].id
+    setDisplayId(next)
+    rememberDisplayId(bot, next)
+  }, [bot, displayId, displays])
 
   // Visibility is not lifecycle: the stream stays attached while the pane is
   // hidden; only unmount tears it down (and hands control back server-side).
@@ -383,6 +440,18 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
       }
     },
     [bot]
+  )
+
+  const pickDisplay = useCallback(
+    (next: number) => {
+      setDisplayId(next)
+      rememberDisplayId(bot, next)
+
+      if (conn === 'live' || conn === 'attaching') {
+        void attach(false, next)  // re-attach streams the same console, cropped to the chosen display
+      }
+    },
+    [attach, bot, conn]
   )
 
   const takeOver = useCallback(async () => {
@@ -530,6 +599,27 @@ export function BotScreenPane({ bot }: { bot: RosterRow }) {
           <span className="rounded bg-(--ui-bg-tertiary) px-1.5 py-0.5 text-muted-foreground">
             {t.screen.hostRealConsole}
           </span>
+        ) : null}
+        {hostView?.kind === 'live' && displays.length > 1 ? (
+          // macOS x2 displays: Screen Sharing merges every display into one framebuffer; the
+          // bridge crops the one picked here and speaks Tight/JPEG instead of ZRLE.
+          <label className="flex items-center gap-1 text-muted-foreground" title={t.screen.displayPickerHint}>
+            <Codicon name="device-desktop" />
+            <select
+              aria-label={t.screen.displayPicker}
+              className="rounded bg-(--ui-bg-tertiary) px-1.5 py-0.5 text-xs"
+              disabled={conn === 'attaching'}
+              onChange={event => pickDisplay(Number(event.target.value))}
+              value={displayId ?? ''}
+            >
+              {displays.map(display => (
+                <option key={display.id} value={display.id}>
+                  {display.name}
+                  {display.main ? ` · ${t.screen.displayMain}` : ''}
+                </option>
+              ))}
+            </select>
+          </label>
         ) : null}
         {hostView?.kind === 'live' && hostView.locked ? (
           <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-600 dark:text-amber-400">

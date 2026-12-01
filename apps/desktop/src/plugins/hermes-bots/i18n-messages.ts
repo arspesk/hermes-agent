@@ -371,6 +371,9 @@ export type BotsMessages = {
     hostUnreachableTitle: string
     hostUnreachableBody: string
     hostRealConsole: string
+    displayPicker: string
+    displayPickerHint: string
+    displayMain: string
     hostBypassNote: string
     hostLockedNote: string
     imageSwitchTitle: string

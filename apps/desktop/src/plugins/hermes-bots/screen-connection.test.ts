@@ -132,4 +132,25 @@ describe('resolveScreenWsUrl', () => {
       { stripGatewayCredential: true }
     )
   })
+
+  it('carries the picked display so the bridge crops that one out of the merged framebuffer', async () => {
+    routeMock.mockReturnValue({ connectionId: 'conn-a', profile: 'home-ops', targetProfile: 'home-ops' })
+    vi.mocked(resolveSiblingWsUrl).mockResolvedValue('wss://gateway.example/api/display/ws')
+
+    await expect(resolveScreenWsUrl(bot, 'ticket-123', 2)).resolves.toBe(
+      'wss://gateway.example/api/display/ws?display_ticket=ticket-123&display=2'
+    )
+  })
+
+  it('omits the display when none is picked and ignores a non-numeric id', async () => {
+    routeMock.mockReturnValue({ connectionId: 'conn-a', profile: 'home-ops', targetProfile: 'home-ops' })
+    vi.mocked(resolveSiblingWsUrl).mockResolvedValue('wss://gateway.example/api/display/ws')
+
+    await expect(resolveScreenWsUrl(bot, 'ticket-123', null)).resolves.toBe(
+      'wss://gateway.example/api/display/ws?display_ticket=ticket-123'
+    )
+    await expect(resolveScreenWsUrl(bot, 'ticket-123', Number.NaN)).resolves.toBe(
+      'wss://gateway.example/api/display/ws?display_ticket=ticket-123'
+    )
+  })
 })

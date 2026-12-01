@@ -151,8 +151,15 @@ export async function retainBotScreen(bot: RosterRow): Promise<() => void> {
  * Resolve the RFB WebSocket URL for `bot`: the bot's gateway `/api/ws` origin
  * (fresh credential for OAuth remotes) with the path swapped for the display
  * bridge and the single-use display ticket attached.
+ *
+ * `displayId` (macOS host display only) tells the bridge WHICH of the Mac's
+ * physical displays to crop out of Screen Sharing's merged framebuffer.
  */
-export async function resolveScreenWsUrl(bot: RosterRow, ticket: string): Promise<string> {
+export async function resolveScreenWsUrl(
+  bot: RosterRow,
+  ticket: string,
+  displayId?: number | null
+): Promise<string> {
   const resolved = resolveBotConnectionRoute(bot)
 
   if (resolved.status === 'owner_removed') {
@@ -175,6 +182,10 @@ export async function resolveScreenWsUrl(bot: RosterRow, ticket: string): Promis
   )
 
   url.searchParams.set('display_ticket', ticket)
+
+  if (typeof displayId === 'number' && Number.isFinite(displayId)) {
+    url.searchParams.set('display', String(displayId))
+  }
 
   return url.toString()
 }
