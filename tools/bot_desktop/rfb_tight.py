@@ -1079,13 +1079,31 @@ class HostScreenPipeline:
         from tools.bot_desktop import display_layout
         laid_out = display_layout.layout(self._displays, width, height)
         if not laid_out:
-            return
+            # The new framebuffer cannot place the displays (one was added or removed, or the
+            # server announced a size the arrangement cannot reproduce). Keeping the OLD crop is
+            # what shipped the stale geometry: its rect no longer sits inside the framebuffer, so
+            # the pointer was translated to coordinates like (1000, 2940) on a 1440x900 canvas.
+            # Fall back deterministically to the whole new framebuffer: identity offset, every
+            # in-range pointer passes through, every out-of-range one is dropped.
+            laid_out = [self._whole_framebuffer_display(width, height)]
         self._displays = laid_out
         chosen = next((d for d in laid_out if d.id == self._selected_id), None)
         if chosen is None:
             chosen = next((d for d in laid_out if d.main), laid_out[0])
         self._desktop_resizes += 1
         self._select(chosen, announce=True)
+
+    def _whole_framebuffer_display(self, width: int, height: int):
+        """A display that IS the merged framebuffer — the crop used when no layout can be trusted."""
+        from tools.bot_desktop.display_layout import DisplayInfo
+        previous = self.display
+        return DisplayInfo(
+            id=previous.id if previous is not None else 0,
+            name=previous.name if previous is not None else "Merged framebuffer",
+            main=True,
+            x=0, y=0, w=width, h=height, pixel_w=width, pixel_h=height,
+            rect=Rect(0, 0, width, height),
+        )
 
     @property
     def desktop_resizes(self) -> int:
