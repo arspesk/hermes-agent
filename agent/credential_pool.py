@@ -1004,6 +1004,13 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         # entries" and the caller's 401 retry loop runs unbounded. Reset when a
         # real entry is identified or an escape path returns None.
         self._unmatched_rotation_streak: int = 0
+        # Ids of entries whose freshly written bench a cached Codex usage-probe verdict must not
+        # lift again (see ``_rotate_past_failed_entry``), mapped to the epoch the hold expires.
+        self._quota_probe_hold_until: dict[str, float] = {}
+        # Ids the Codex quota probe reported "restored" during the current rotation (cleared at
+        # the start of ``mark_exhausted_and_rotate``), so the guard can tell a probe false
+        # positive from an auth-store token adoption even when the probe refreshed the pair.
+        self._probe_restored_ids: set[str] = set()
 
     # ---- read accessors ---------------------------------------------------
 
@@ -2045,6 +2052,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
 
     def _available_entries(
         self, *, clear_expired: bool = False, refresh: bool = False, model: Optional[str] = None,
+        exclude_ids: Optional[set[str]] = None,
     ) -> tuple[list[PooledCredential], list[PooledCredential]]:
         """Return (available, pending_refresh) for entries not in cooldown.
 
@@ -2054,6 +2062,9 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         xai-oauth), which are returned as *pending_refresh* so the caller
         refreshes them outside the lock instead of stalling every pool
         consumer during cross-process flock acquisition + OAuth network I/O.
+        *exclude_ids* omits entries entirely — no token sync, no quota probe,
+        no cooldown clearing — which is how a rotation skips the credential it
+        just benched instead of letting a stale probe re-admit it.
         """
         now = time.time()
         cleared_any = False
@@ -2062,6 +2073,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         pending_refresh: list[PooledCredential] = []
         sole_credential = self._is_sole_credential()
         for entry in self._entries:
+            if exclude_ids and entry.id in exclude_ids:
+                continue
             # Borrowed credentials persist as metadata-only references and are
             # hydrated from their live source on load; never lease an
             # unhydrated duplicate as an empty key.
@@ -2095,11 +2108,12 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             if entry.last_status == STATUS_EXHAUSTED:
                 exhausted_until = _exhausted_until(entry, sole_credential=sole_credential)
                 # Codex quota windows can reopen EARLY; a throttled live probe
-                # lifts a stale cooldown (issue #43747).
+                # lifts a stale cooldown (issue #43747). A live 429 that just
+                # re-benched this entry outranks the probe's cached verdict.
                 if (
                     exhausted_until is not None
                     and now < exhausted_until
-                    and not (clear_expired and self._codex_quota_restored_upstream(entry))
+                    and not (clear_expired and self._quota_probe_restored(entry))
                 ):
                     continue
                 if clear_expired:
@@ -2233,6 +2247,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         model: Optional[str] = None,
     ) -> Optional[PooledCredential]:
         with self._lock:
+            # The probe signal below is scoped to THIS rotation's selection passes.
+            self._probe_restored_ids.clear()
             identity_supplied = bool(credential_id or api_key_hint)
             entry = self._identify_failed_entry(credential_id, api_key_hint)
             if entry is None and identity_supplied:
@@ -2285,37 +2301,17 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             next_entry, _pending = self._select_unlocked(refresh=False)
             if next_entry is not None and next_entry.id == entry.id:
                 # No-recovery guard (#97315): selection handed back the very entry that was
-                # just marked (the auth-store sync adopted fresher tokens, or a quota probe
-                # false-positive lifted the bench mid-selection). Returning it reports a
-                # successful rotation without changing the credential, so the caller retries
-                # the same 429 forever (~2 req/s for hours). Mirror the single-entry guard on
-                # the unmatched-identity branch: surface the failure instead.
-                next_runtime_key = getattr(next_entry, "runtime_api_key", None)
-                if next_runtime_key == failed_runtime_key:
-                    # clawbro-local: an unchanged key means a false-positive quota
-                    # probe (e.g. Codex usage window < 100% right after the inference
-                    # 429) cleared the bench inside ``_select_unlocked``; restore the
-                    # exhausted state it just cleared so the next selection does not
-                    # re-admit it either.
-                    logger.warning(
-                        "credential pool: rotation selected the same failed %s "
-                        "entry %s with an unchanged key — refusing retry loop",
-                        self.provider,
-                        _label,
-                    )
-                    self._mark_exhausted(
-                        next_entry,
-                        status_code,
-                        error_context,
-                        failure_reason=failure_reason,
-                    )
-                else:
-                    logger.warning(
-                        "credential pool: rotation returned the just-marked entry %s — "
-                        "treating as no-recovery so the failure surfaces", _label,
-                    )
-                self._current_id = None
-                return None
+                # just marked. Bench it again and rotate PAST it — returning None here reads
+                # as "pool empty" and falls back off the provider while a healthy sibling
+                # account is still available.
+                return self._rotate_past_failed_entry(
+                    entry, next_entry,
+                    failed_runtime_key=failed_runtime_key,
+                    status_code=status_code,
+                    error_context=error_context,
+                    failure_reason=failure_reason,
+                    label=_label,
+                )
             if next_entry:
                 logger.info("credential pool: rotated to %s", next_entry.label or next_entry.id[:8])
             return next_entry

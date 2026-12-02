@@ -2,12 +2,16 @@
 ``commit`` (the same choice, recorded only once the key is used) and ``peek`` (reads only)."""
 from __future__ import annotations
 
+import logging
 import random
+import time
 from dataclasses import replace
-from typing import Callable, Optional, TYPE_CHECKING
+from typing import Any, Callable, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from agent.credential_pool import PooledCredential
+
+logger = logging.getLogger(__name__)
 
 # Maps a row's stored base URL to the URL a client built from it calls (MiniMax rows store
 # ``/anthropic``; a chat-completions client calls the ``/v1`` sibling).
@@ -60,14 +64,18 @@ class CredentialPoolSelectionMixin:
 
     def _select_unlocked(
         self, *, refresh: bool = True, count: bool = True, model: Optional[str] = None,
-        endpoint_url: Optional[str] = None,
+        endpoint_url: Optional[str] = None, exclude_ids: Optional[set[str]] = None,
     ) -> tuple[Optional[PooledCredential], list[PooledCredential]]:
         """Select the best available entry; returns ``(entry, pending_refresh)``.
 
         ``count=False`` skips the ``request_count`` bump for selections that are
         not going to serve a request (a forced-refresh target lookup).
+        ``exclude_ids`` refuses entries outright (no sync, no probe, no
+        cooldown clearing), used to rotate past a credential that just failed.
         """
-        available, pending_refresh = self._available_entries(clear_expired=True, refresh=refresh, model=model)
+        available, pending_refresh = self._available_entries(
+            clear_expired=True, refresh=refresh, model=model, exclude_ids=exclude_ids,
+        )
         available = _serving(available, endpoint_url)
         # clawbro-local: borrowed Claude Code login only as a last resort.
         available = self._prefer_owned_entries(available)
@@ -80,6 +88,106 @@ class CredentialPoolSelectionMixin:
         # logs immediately.
         self._last_no_entries_log_at = None
         return self._record_pick(self._strategy_pick(available), available, count=count), pending_refresh
+
+    def _rotate_past_failed_entry(
+        self, failed: PooledCredential, re_admitted: PooledCredential, *,
+        failed_runtime_key: Optional[str], status_code: Optional[int],
+        error_context: Optional[dict[str, Any]], failure_reason: Optional[str], label: str,
+    ) -> Optional[PooledCredential]:
+        """Re-bench the entry selection just handed back and rotate PAST it.
+
+        Reaching here means ``_select_unlocked`` returned the entry that was just benched: the
+        auth-store sync adopted fresher tokens, or a Codex quota probe false-positive lifted the
+        bench mid-selection. Returning it reports a rotation without changing the credential, so
+        the caller retries the same 429 forever (#97315); returning ``None`` reads as "pool
+        empty" and falls back to the profile's next provider even when a healthy sibling account
+        is available. So: re-bench when the verdict still applies, then select again with the
+        failed entry excluded. ``None`` only when nothing else is available.
+        """
+        probe_restored = re_admitted.id in self._probe_restored_ids
+        unchanged_key = getattr(re_admitted, "runtime_api_key", None) == failed_runtime_key
+        probe_false_positive = unchanged_key or probe_restored
+        if unchanged_key:
+            logger.warning(
+                "credential pool: rotation selected the same failed %s entry %s with an "
+                "unchanged key — refusing retry loop", self.provider, label,
+            )
+        elif probe_restored:
+            logger.warning(
+                "credential pool: rotation re-admitted %s after the quota probe reported it "
+                "restored — refusing retry loop", label,
+            )
+        else:
+            logger.warning(
+                "credential pool: rotation returned the just-marked entry %s — treating as "
+                "no-recovery so the failure surfaces", label,
+            )
+        # A changed key means a NEWER token generation than the one that failed was adopted: a
+        # terminal auth verdict is scoped to the failed generation and must not kill the adopted
+        # pair (#120815), while a non-terminal account failure (a 429 usage limit) still benches
+        # the account.
+        if probe_false_positive or not self._terminal_auth_verdict(re_admitted, status_code, error_context):
+            self._mark_exhausted(
+                re_admitted, status_code, error_context, failure_reason=failure_reason,
+            )
+            # The bench we just restored must outlive the selection pass: the cached usage-probe
+            # verdict that re-admitted the entry (or the same account's cached window) may not
+            # lift it again for one probe interval.
+            if self.provider == "openai-codex":
+                self._hold_quota_probe(re_admitted)
+        self._current_id = None
+        rotated, _pending = self._select_unlocked(refresh=False, exclude_ids={failed.id})
+        if rotated is not None:
+            logger.info(
+                "credential pool: rotated to %s (excluded %s: %s)",
+                rotated.label or rotated.id[:8],
+                label,
+                "probe false-positive" if probe_false_positive else "key changed after the failure",
+            )
+        return rotated
+
+    def _terminal_auth_verdict(
+        self, entry: PooledCredential, status_code: Optional[int], error_context: Optional[dict[str, Any]],
+    ) -> bool:
+        """Whether this failure would mark *entry* DEAD (a terminal OAuth state)."""
+        from agent.credential_pool import _normalize_error_context
+        normalized = _normalize_error_context(
+            error_context, (entry.access_token, entry.refresh_token, entry.agent_key),
+        )
+        return self._is_terminal_auth_failure(status_code, normalized)
+
+    def _quota_probe_restored(self, entry: PooledCredential) -> bool:
+        """``_codex_quota_restored_upstream``, minus entries a live 429 just re-benched.
+
+        The probe caches its verdict per access token for ``CODEX_QUOTA_PROBE_MIN_INTERVAL_SECONDS``,
+        so a cached "restored" reading taken before (or alongside) the inference 429 would lift
+        the bench that failure just wrote. A live 429 outranks that cached reading for one probe
+        interval; after it a fresh reading is a genuine recovery and is honoured. An elapsed
+        ``last_error_reset_at`` wins first regardless — this only gates the probe.
+        """
+        if self._quota_probe_hold_until.get(entry.id, 0.0) > time.time():
+            return False
+        self._quota_probe_hold_until.pop(entry.id, None)
+        self._probe_restored_ids.discard(entry.id)
+        restored = self._codex_quota_restored_upstream(entry)
+        if restored:
+            self._probe_restored_ids.add(entry.id)
+        return restored
+
+    def _hold_quota_probe(self, entry: PooledCredential) -> None:
+        """Keep a bench this rotation just restored from being lifted by a cached probe verdict.
+
+        ``_probe_codex_quota_restored`` caches its answer per access token for one probe
+        interval; a cached "restored" reading (taken before or alongside the inference 429) is
+        what re-admitted the just-benched entry. Holding the probe off for that interval means
+        the next plain selection skips the entry too, and a fresh reading after it — a genuine
+        recovery — wins again. An elapsed ``last_error_reset_at`` always wins first, and only
+        Codex rate-limit benches consult the probe at all.
+        """
+        from hermes_cli.auth_codex import CODEX_QUOTA_PROBE_MIN_INTERVAL_SECONDS
+        self._quota_probe_hold_until[entry.id] = (
+            time.time() + CODEX_QUOTA_PROBE_MIN_INTERVAL_SECONDS
+        )
 
     def _strategy_pick(self, available: list[PooledCredential]) -> PooledCredential:
         from agent.credential_pool import STRATEGY_LEAST_USED, STRATEGY_RANDOM
