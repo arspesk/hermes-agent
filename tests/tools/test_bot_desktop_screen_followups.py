@@ -532,7 +532,9 @@ def test_a_late_answer_to_the_original_request_does_not_ask_for_another_frame(mo
     pipeline.take_frame()                        # the bridge's paint pass settles the pixels
 
     assert pipeline.take_upstream() == b"", "a late answer is not an excuse to ask again"
-    assert pipeline.request_retries == 1, "an answer never counts as a retry"
+    assert pipeline.request_retries == 0, (
+        "the answer closed that request's retry count: retries are per request now, so the next "
+        "stall starts from zero instead of being forgiven on a lifetime counter (L13)")
 
 
 def test_a_late_answer_keeps_the_retry_on_the_watchdogs_clock(monkeypatch):
@@ -554,7 +556,9 @@ def test_a_late_answer_keeps_the_retry_on_the_watchdogs_clock(monkeypatch):
     clock[0] += 0.5                              # 1.1 s after the retry: its answer never came
     assert pipeline.watch_request()[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST]), \
         "the retry copy is still owed an answer, so its clock keeps running"
-    assert pipeline.request_retries == 2
+    assert pipeline.request_retries == 1, (
+        "the late answer reset the per-request count; this retry, on the copy still owed, is the "
+        "first of a new one")
 
 
 def test_the_retrys_own_answer_returns_to_one_request_in_flight(monkeypatch):

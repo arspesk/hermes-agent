@@ -306,6 +306,7 @@ class _Viewer:
         self.closes: list = []
         self.consumed: list[tuple[float, bytes]] = []
         self.continuous = False
+        self.flow_control = False   # the bridge advertised the capability: ack every binary message
 
     # -- transport ----------------------------------------------------------------------------
     async def receive(self):
@@ -318,6 +319,23 @@ class _Viewer:
 
     async def send_text(self, text: str) -> None:
         self.texts.append(text)
+        # The pane arms its flow control on the bridge's capabilities frame, and from then on sends
+        # ONE `frame_ack` per BINARY MESSAGE it receives — DesktopSize and the continuous-updates
+        # announcement included, not only frames (screen-pane.tsx's `routeControlFrames` acks in
+        # its binary branch). The harness must speak the same protocol or the credit it measures is
+        # not the pane's (round-10 review: this viewer acked frames only, which hid the after-show
+        # drop to 10 fps and, with a message-accurate ledger, would stall it).
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(payload, dict) and payload.get("op") == "capabilities":
+            self.flow_control = payload.get("flow_control") is True
+
+    def _ack_binary(self) -> None:
+        """One ack for one binary message, exactly as the pane does once flow control is armed."""
+        if self.flow_control:
+            self.send_control({"op": "frame_ack"})
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         self.closes.append((code, reason))
@@ -350,7 +368,9 @@ class _Viewer:
             if loop.time() > deadline:
                 raise TimeoutError("no viewer-bound message")
             await asyncio.sleep(0.002)
-        return self.buffer.pop(0)[1]
+        data = self.buffer.pop(0)[1]
+        self._ack_binary()
+        return data
 
     def opening(self, *, offer_continuous: bool = True) -> None:
         set_pf = (b"\x00\x00\x00\x00" + b"\x20\x18\x00\x01"
@@ -380,7 +400,7 @@ class _Viewer:
         return False
 
     async def consume(self, interval: float, *, ack: bool) -> None:
-        """Read like a browser at ``interval`` seconds per message, acknowledging each frame."""
+        """Read like a browser at ``interval`` seconds per message, acking every binary one."""
         loop = asyncio.get_running_loop()
         while True:
             if not self.buffer:
@@ -391,8 +411,8 @@ class _Viewer:
                 # health: allow HX013 -- the slow reader IS the condition under test
                 await asyncio.sleep(interval)
             self.consumed.append((loop.time(), data))
-            if ack and _is_frame(data) and self.continuous:
-                self.send_control({"op": "frame_ack"})
+            if ack:
+                self._ack_binary()
 
 
 def _is_frame(data: bytes) -> bool:
