@@ -313,6 +313,13 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     monkeypatch.setattr(
         hermes_constants, "_get_platform_default_hermes_home", isolated_platform_default
     )
+    # 3a. ``account_default_hermes_home`` reads the account home from the password database
+    #     (``_account_home``), not $HOME, and answers from it whenever the process HOME differs: a
+    #     run under ``HOME=<scratch>`` or a test that sets HOME resolved the developer's REAL
+    #     ~/.hermes, where the macOS console lease lives (a Screen suite run deleted it). Tie the
+    #     account home to the process HOME, which the patch above already sandboxes. Tests of the
+    #     account-vs-HOME split patch ``_account_home`` themselves.
+    monkeypatch.setattr(hermes_constants, "_account_home", lambda: Path.home())
     fake_hermes_home = tmp_path / "hermes_test"
     fake_hermes_home.mkdir()
     (fake_hermes_home / "sessions").mkdir()
@@ -661,7 +668,7 @@ def _block_real_claude_code_credentials_file(monkeypatch):
     try:
         mod = importlib.import_module("agent.anthropic_credentials")
     except Exception:
-        return None
+        return
     real_reader = mod._read_claude_code_credentials_from_file
 
     def _guarded_reader(*args, **kwargs):
@@ -682,7 +689,7 @@ def _block_real_claude_code_credentials_file(monkeypatch):
             _target_mod, "_read_claude_code_credentials_from_file", _guarded_reader,
             raising=False,
         )
-    return None
+    return
 
 
 # ── Kanban write guard (#69283) ─────────────────────────────────────────────
