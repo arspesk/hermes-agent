@@ -517,8 +517,10 @@ def test_cursor_updates_per_viewer_are_capped():
 # ---- security L6: a late answer is accounted for and never ratchets ------------------------------
 
 
-def test_a_late_answer_to_the_original_request_does_not_ask_for_another_frame(monkeypatch):
-    """L6: the retry is a COPY of the same request; one answer retires one copy, never a new ask."""
+def test_one_answer_retires_the_retry_too_and_asks_exactly_once(monkeypatch):
+    """L6, revised 2026-12-01: Screen Sharing merges held requests, so the answer that lands after
+    a retry answers BOTH copies. It retires both and asks for exactly one next frame. Keeping the
+    retry owed made every later frame wait out the watchdog: about 1 fps on the MBP."""
     monkeypatch.setattr(rt, "REQUEST_WATCHDOG_S", 0.0)
     pipeline = ready_pipeline(2)
     pipeline.request_sent()                      # the first request is on the wire
@@ -527,18 +529,22 @@ def test_a_late_answer_to_the_original_request_does_not_ask_for_another_frame(mo
     pipeline.request_sent()                      # and the bridge writes the retry copy
     assert pipeline.request_retries == 1
 
-    # The answer to the ORIGINAL request finally arrives, after the retry went out.
+    # The answer lands after the retry went out: it answers both copies.
     pipeline.feed_server(raw_update(CLOCK_RECT, (10, 20, 30)))
     pipeline.take_frame()                        # the bridge's paint pass settles the pixels
 
-    assert pipeline.take_upstream() == b"", "a late answer is not an excuse to ask again"
+    ask = pipeline.take_upstream()
+    assert len(ask) == 10 and ask[0] == rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST, (
+        "one answer, one next ask")
+    assert pipeline.requests_in_flight == 1, "back to exactly one request, never a ratchet"
     assert pipeline.request_retries == 0, (
         "the answer closed that request's retry count: retries are per request now, so the next "
         "stall starts from zero instead of being forgiven on a lifetime counter (L13)")
 
 
-def test_a_late_answer_keeps_the_retry_on_the_watchdogs_clock(monkeypatch):
-    """L6: clearing the clock on a late answer leaves the retry copy waiting for ever."""
+def test_after_a_merged_answer_the_watchdog_times_only_the_next_request(monkeypatch):
+    """L6, revised: once the late answer retired both copies nothing is owed, so nothing is re-asked;
+    the next request (chosen after the paints settle) runs on its own clock."""
     clock = [1000.0]
     monkeypatch.setattr(rt.time, "monotonic", lambda: clock[0])
     pipeline = ready_pipeline(2)
@@ -549,16 +555,21 @@ def test_a_late_answer_keeps_the_retry_on_the_watchdogs_clock(monkeypatch):
     pipeline.request_sent()                      # the retry copy is written at t=1001.5
 
     clock[0] += 0.1
-    pipeline.feed_server(raw_update(CLOCK_RECT, (10, 20, 30)))   # the original's answer, late
+    pipeline.feed_server(raw_update(CLOCK_RECT, (10, 20, 30)))   # answers both copies
 
-    clock[0] += 0.5                              # 0.6 s after the retry: not timed out yet
-    assert pipeline.watch_request() == b""
-    clock[0] += 0.5                              # 1.1 s after the retry: its answer never came
+    clock[0] += 1.0                              # 1.1 s after the retry
+    assert pipeline.watch_request() == b"", "both copies were answered: there is nothing to re-ask"
+    pipeline.take_frame()                        # the paints settle and the next request is chosen
+    ask = pipeline.take_upstream()
+    assert ask[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST])
+    pipeline.request_sent()                      # written at t=1002.6
+
+    clock[0] += 0.5
+    assert pipeline.watch_request() == b"", "0.5 s after the next request: not timed out yet"
+    clock[0] += 0.6
     assert pipeline.watch_request()[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST]), \
-        "the retry copy is still owed an answer, so its clock keeps running"
-    assert pipeline.request_retries == 1, (
-        "the late answer reset the per-request count; this retry, on the copy still owed, is the "
-        "first of a new one")
+        "the next request runs on its own clock"
+    assert pipeline.request_retries == 1, "the first retry of a new request"
 
 
 def test_the_retrys_own_answer_returns_to_one_request_in_flight(monkeypatch):
