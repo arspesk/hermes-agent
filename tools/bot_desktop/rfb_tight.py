@@ -159,10 +159,17 @@ class PixelFormat:
         if raw.size != width * height * 4:
             raise ProtocolError("raw rect size does not match its dimensions")
         quad = raw.reshape(height, width, 4)
+        out = np.empty((height, width, 3), dtype=np.uint8)
+        shifts = (self.red_shift, self.green_shift, self.blue_shift)
+        if sorted(shifts) == [0, 8, 16]:
+            # Byte-aligned channels (Screen Sharing's BGRX): each one IS a byte of the pixel, so
+            # copy the bytes. A whole-display read converts in a quarter of the shift path's time.
+            for channel, shift in enumerate(shifts):
+                out[:, :, channel] = quad[:, :, shift // 8]
+            return out
         value = (quad[:, :, 0].astype(np.uint32)
                  | (quad[:, :, 1].astype(np.uint32) << 8)
                  | (quad[:, :, 2].astype(np.uint32) << 16))
-        out = np.empty((height, width, 3), dtype=np.uint8)
         out[:, :, 0] = (value >> self.red_shift) & 0xFF
         out[:, :, 1] = (value >> self.green_shift) & 0xFF
         out[:, :, 2] = (value >> self.blue_shift) & 0xFF
@@ -790,10 +797,19 @@ class Paint(NamedTuple):
     source_h: int
     left: int        #: x offset of ``rect`` inside the upstream rect
     top: int         #: y offset of ``rect`` inside the upstream rect
+    #: Diffed pixels (``consistent_frames``): only the tiles that differ from the framebuffer are
+    #: damage (see :meth:`HostScreenPipeline.apply_paints`), not the whole rect that was read.
+    diff: bool = False
 
 
-def render_paint(paint: Paint, pixel_format: PixelFormat) -> tuple[Rect, bytes]:
-    """Convert one :class:`Paint` to ``(destination rect, rgb bytes)``. Safe off the event loop."""
+def render_paint(paint: Paint, pixel_format: PixelFormat, base=None) -> tuple:
+    """Convert one :class:`Paint` to ``(destination rect, rgb bytes)``. Safe off the event loop.
+
+    For a diffed paint (``paint.diff``) with the framebuffer as ``base``, the result carries a
+    third item: the rects (display-local) whose pixels actually changed, measured here so the
+    comparison runs in the worker thread too. Nothing writes the framebuffer while a batch converts:
+    the reader that applies it is the one awaiting this conversion.
+    """
     import numpy as np
 
     pix = pixel_format.bytes_per_pixel
@@ -804,15 +820,112 @@ def render_paint(paint: Paint, pixel_format: PixelFormat) -> tuple[Rect, bytes]:
     pixels = src[paint.top:paint.top + paint.rect.h,
                  paint.left:paint.left + paint.rect.w].tobytes()
     rgb = pixel_format.to_rgb(pixels, paint.rect.w, paint.rect.h)
+    if paint.diff and base is not None:
+        r = paint.rect
+        old = base[r.y:r.y + r.h, r.x:r.x + r.w]
+        if old.shape == (r.h, r.w, 3):
+            new = np.asarray(rgb, dtype=np.uint8).reshape(r.h, r.w, 3)
+            return r, rgb.tobytes(), changed_rects(old, new, r)
     return paint.rect, rgb.tobytes()
 
 
-def render_paints(paints: Iterable[Paint], pixel_format: PixelFormat) -> list[tuple[Rect, bytes]]:
-    """Convert a batch of :class:`Paint` values; the caller runs this in a worker thread."""
-    return [render_paint(paint, pixel_format) for paint in paints]
+def render_paints(paints: Iterable[Paint], pixel_format: PixelFormat, base=None) -> list[tuple]:
+    """Convert a batch of :class:`Paint` values; the caller runs this in a worker thread.
+
+    ``base`` is the framebuffer a diffed paint is compared against (see :func:`render_paint`).
+    """
+    return [render_paint(paint, pixel_format, base) for paint in paints]
 
 
 TILE = 64
+
+
+def changed_rects(old, new, rect: Rect) -> list[Rect]:
+    """The :data:`TILE`-sized cells of ``rect`` where ``new`` differs from ``old``, as rects.
+
+    ``old`` and ``new`` are ``(rect.h, rect.w, 3)`` arrays; the result is in ``rect``'s own frame
+    (display-local), one rect per horizontal run of changed cells, clipped to ``rect``. A whole-
+    display read re-sends every pixel, but only what moved is worth a JPEG: unchanged cells keep
+    the pixels the viewer already has.
+    """
+    import numpy as np
+
+    h, w = rect.h, rect.w
+    if not h or not w:
+        return []
+    a, b = old.reshape(h, w * 3), new.reshape(h, w * 3)
+    step = TILE * 3  # bytes per tile row
+    if w % 8 == 0:
+        # Compare 8 bytes at a time (a whole-display read diffs in ~1 ms instead of ~6): a tile row
+        # is 192 bytes = 24 words, so tile edges stay on word edges.
+        try:
+            a, b = a.view(np.uint64), b.view(np.uint64)
+            step = TILE * 3 // 8
+        except ValueError:  # a strided slice numpy will not reinterpret: compare bytes
+            a, b = old.reshape(h, w * 3), new.reshape(h, w * 3)
+    ne = a != b
+    rows = np.logical_or.reduceat(ne, np.arange(0, h, TILE), axis=0)
+    cells = np.logical_or.reduceat(rows, np.arange(0, ne.shape[1], step), axis=1)
+    out: list[Rect] = []
+    for ty, row in enumerate(cells):
+        if not row.any():
+            continue
+        y0 = ty * TILE
+        hh = min(TILE, h - y0)
+        tx = 0
+        n = len(row)
+        while tx < n:
+            if not row[tx]:
+                tx += 1
+                continue
+            start = tx
+            while tx < n and row[tx]:
+                tx += 1
+            x0 = start * TILE
+            out.append(Rect(rect.x + x0, rect.y + y0, min(tx * TILE, w) - x0, hh))
+    return out
+
+
+#: How many polls in a row must find the display unchanged before motion counts as over and the
+#: bridge goes back to incremental requests (at the 15 fps default, 6 polls = 0.4 s of stillness).
+QUIET_POLLS = 6
+#: An incremental answer starts motion when it changed at least this many pixels (four tiles)...
+MOTION_MIN_AREA = 4 * 64 * 64
+#: ...or when the display already changed this recently (seconds): something is moving.
+MOTION_WINDOW_S = 0.25
+
+
+class StageTimes:
+    """Per-stage latency samples for one viewer, summarised as p50/p90 milliseconds.
+
+    The close log used to carry only fps: a slow session (6 fps on the MBP while the harness on the
+    same code did 10.8) could not say which hop ate the time. Each stage keeps its newest
+    ``keep`` samples, so a long session costs a bounded few kilobytes.
+    """
+
+    ORDER = ("detect", "poll", "full", "convert", "encode", "send")
+
+    def __init__(self, keep: int = 2048) -> None:
+        self._keep = keep
+        self._samples: dict[str, list[float]] = {}
+
+    def add(self, stage: str, ms: float) -> None:
+        samples = self._samples.setdefault(stage, [])
+        samples.append(float(ms))
+        if len(samples) > self._keep:
+            del samples[:len(samples) - self._keep]
+
+    def summary(self) -> str:
+        """``detect=18/40 poll=6/12 ...``: p50/p90 ms per stage that has samples, in hop order."""
+        parts = []
+        for stage in self.ORDER + tuple(s for s in self._samples if s not in self.ORDER):
+            samples = sorted(self._samples.get(stage) or ())
+            if not samples:
+                continue
+            p50 = samples[len(samples) // 2]
+            p90 = samples[min(len(samples) - 1, int(len(samples) * 0.9))]
+            parts.append(f"{stage}={p50:.0f}/{p90:.0f}")
+        return " ".join(parts) or "-"
 
 
 class HostScreenPipeline:
@@ -835,11 +948,39 @@ class HostScreenPipeline:
     """
 
     def __init__(self, displays: list, selected_id: Optional[int] = None, *,
-                 fps_cap: float = DEFAULT_FPS_CAP) -> None:
+                 fps_cap: float = DEFAULT_FPS_CAP, consistent_frames: bool = False) -> None:
         self.mode = Mode.PENDING
         self._displays = list(displays)
         self._selected_id = selected_id
         self.fps_cap = fps_cap
+        # Torn frames (the Dock's icons split in half on hover, a dragged window cut in two).
+        # Measured on the real console (2026-12-01, frame-read-only, approved test pattern):
+        # Screen Sharing answers each incremental request with ONE damaged region, so a moving
+        # window arrives as bands read at different instants, and a band can starve behind
+        # unrelated small changes for 300-500 ms: 10-24% of the bridge's frames showed the panel
+        # in two places (raw pulls: 25% with one moving window, 62% with two). More requests in
+        # flight made it worse (50-63%); any NON-incremental request stops Screen Sharing reporting
+        # the starved band at all (0% of detects, vs 25-55%), so "re-read the damaged box" cannot
+        # work. One non-incremental read of the whole display, though, is one instant: 0 torn of
+        # 417 with the panel verifiably moving. With ``consistent_frames`` the bridge therefore
+        # POLLS while something moves: an incremental answer that changes the display starts
+        # motion, the frame waits for one whole-display read, and every frame after that is one
+        # read (diffed, so only the cells that changed are re-encoded). ``QUIET_POLLS`` unchanged
+        # reads end it, and the bridge goes back to one idle incremental request (no cost).
+        self.consistent_frames = consistent_frames
+        self._polling = False           # motion: every request is a whole-display read
+        self._hold = False              # a frame must wait for the read on the wire (motion start)
+        self._quiet_polls = 0           # reads in a row that changed nothing
+        self._poll_queued = False       # a read is queued, not yet handed to the caller
+        self._poll_on_wire = False      # ...handed out: the next answer IS that read
+        self._read_answered = False     # a whole read's update is framed; its paints come next
+        self._polls = 0                 # whole-display reads applied while moving
+        self._motions = 0               # motion episodes started
+        self._last_change_at: Optional[float] = None  # when an incremental answer last changed it
+        self._wire_kind = "detect"      # what the newest written request asked: detect/poll/full
+        self._wire_at: Optional[float] = None  # when it was written (the stage clock)
+        self._queued_kind = "detect"
+        self.stage_times = StageTimes()
         self.fb_width = 0
         self.fb_height = 0
         self.pixel_format: Optional[PixelFormat] = None
@@ -1111,6 +1252,13 @@ class HostScreenPipeline:
             # separately, that answer simply arrives later as one more frame.
             self._updates_received += 1
             retired = self._answers_owed > 0
+            # The answer to a whole-display read: one request is outstanding at a time, so the
+            # next update that retires the read on the wire IS that read.
+            answering_poll = retired and self._poll_on_wire
+            answered = ("poll" if answering_poll else self._wire_kind) if retired else "detect"
+            if retired and self._wire_at is not None:
+                self.stage_times.add(answered, (time.monotonic() - self._wire_at) * 1000.0)
+                self._wire_at = None
             if retired:
                 # One update answers EVERY request the server holds when it sends it. Screen Sharing
                 # merges held requests: two back-to-back requests got ONE update in 3 of 4 trials on
@@ -1131,6 +1279,13 @@ class HostScreenPipeline:
                 self._apply_update(message.update)
             finally:
                 self._in_update = False
+            if answering_poll:
+                self._poll_on_wire = False
+            self._follow_motion(message.update, answered)
+            if self._read_answered and not self._paints:
+                # A read with nothing to paint (every rect clipped away): nothing changed, and the
+                # held frame must not wait for paints that will never be applied.
+                self._after_read(False)
             if retired and not self.requests_in_flight:
                 self._request_sent_at = None
                 if not self._paints:
@@ -1164,6 +1319,83 @@ class HostScreenPipeline:
                 # this update queued first (rare — screensharingd sends Raw), then copy.
                 self._flush_paints()
                 self._copy_rect(item)
+
+    def _follow_motion(self, update: FramebufferUpdate, answered: str) -> None:
+        """Note, once an update is framed, what it means for motion (``consistent_frames`` only).
+
+        ``answered`` is the kind of request the update answered: ``poll`` or ``full`` (one
+        non-incremental read of the whole display: its paints release a held frame, see
+        :meth:`apply_paints`), or ``detect`` (an incremental answer, or one nobody asked for).
+        Whether a detect starts motion is decided when its pixels are compared with the
+        framebuffer, in :meth:`apply_paints`; a CopyRect is a window moving, so it starts motion
+        here, before any frame can be cut from it.
+        """
+        if (not self.consistent_frames or self.mode is not Mode.PROXY or self.display is None
+                or self.display.rect is None):
+            return
+        if answered in ("poll", "full"):
+            self._read_answered = True
+            return
+        target = self.display.rect
+        if any(isinstance(item, CopyRect) and item.rect.intersect(target) is not None
+               for item in update.rects):
+            self._start_motion()
+
+    def _start_motion(self) -> None:
+        """Something on the display changed under an incremental answer: poll until it is still.
+
+        The frame waits for the first read (:meth:`take_frame`); what the incremental answer
+        brought is already in the framebuffer and marked, and goes out with that read's frame.
+        """
+        if not self._polling:
+            self._motions += 1
+        self._polling = True
+        self._hold = True
+        self._quiet_polls = 0
+
+    def _note_change(self, changed_box: Optional[Rect], changed_area: int) -> None:
+        """Steer motion from what a converted batch actually changed on the display.
+
+        A whole read's batch releases the held frame and counts towards stillness. Any other batch
+        that changed something starts motion when the change can have been cut in two: a big one
+        (``MOTION_MIN_AREA``), or a second change within ``MOTION_WINDOW_S``. A cursor blinking
+        or a clock ticking stays one cheap incremental answer, as before.
+        """
+        if self._read_answered:
+            self._after_read(changed_box is not None)
+            return
+        if changed_box is None:
+            return
+        now = time.monotonic()
+        recent = self._last_change_at is not None and now - self._last_change_at <= MOTION_WINDOW_S
+        self._last_change_at = now
+        if self._polling or recent or changed_area >= MOTION_MIN_AREA:
+            self._start_motion()
+
+    def _after_read(self, changed: bool) -> None:
+        """A whole-display read was applied: release the held frame, and end motion once still."""
+        self._read_answered = False
+        self._hold = False
+        if not self._polling:
+            return
+        self._polls += 1
+        if changed:
+            self._quiet_polls = 0
+            return
+        self._quiet_polls += 1
+        if self._quiet_polls >= QUIET_POLLS:
+            self._polling = False  # still: back to one idle incremental request
+            self._quiet_polls = 0
+
+    def _forget_motion(self) -> None:
+        """A pause, a resume or a display switch: the next request asks for the whole display
+        anyway, and no frame may wait for a read that will never be answered."""
+        self._polling = False
+        self._hold = False
+        self._quiet_polls = 0
+        self._poll_queued = False
+        self._poll_on_wire = False
+        self._read_answered = False
 
     def _on_desktop_size(self, width: int, height: int) -> None:
         """The server resized the framebuffer: re-lay out the displays and tell the viewer.
@@ -1232,7 +1464,8 @@ class HostScreenPipeline:
             raise ProtocolError("raw rect payload does not match its rectangle")
         local = Rect(clipped.x - target.x, clipped.y - target.y, clipped.w, clipped.h)
         self._paints.append(Paint(local, item.data, item.rect.w, item.rect.h,
-                                  clipped.x - item.rect.x, clipped.y - item.rect.y))
+                                  clipped.x - item.rect.x, clipped.y - item.rect.y,
+                                  self.consistent_frames))
 
     def take_paints(self) -> PaintBatch:
         """Hand out the rects awaiting RGB conversion (the caller converts them off-loop)."""
@@ -1256,10 +1489,32 @@ class HostScreenPipeline:
 
         if batch.generation != self._generation or self._fb is None:
             return False
-        for rect, rgb in rendered:
+        rendered = list(rendered)
+        # Diffed paints (``consistent_frames``) mark only the cells that changed. ``rendered``
+        # lines up with the batch's paints whenever it came from ``render_paints``; anything else
+        # is treated as plain damage.
+        diffs = ([paint.diff for paint in batch.paints] if len(batch.paints) == len(rendered)
+                 else [False] * len(rendered))
+        changed_box: Optional[Rect] = None
+        changed_area = 0
+        for item, diff in zip(rendered, diffs):
+            rect, rgb = item[0], item[1]
             band = np.frombuffer(rgb, dtype=np.uint8).reshape(rect.h, rect.w, 3)
+            if diff:
+                changed = item[2] if len(item) > 2 else changed_rects(
+                    self._fb[rect.y:rect.y + rect.h, rect.x:rect.x + rect.w], band, rect)
+                self._fb[rect.y:rect.y + rect.h, rect.x:rect.x + rect.w] = band
+                self._cover[rect.y // TILE:(rect.y + rect.h + TILE - 1) // TILE,
+                            rect.x // TILE:(rect.x + rect.w + TILE - 1) // TILE] = True
+                for cell in changed:
+                    self._dirty.add(cell)
+                    changed_area += cell.w * cell.h
+                    changed_box = cell if changed_box is None else changed_box.union(cell)
+                continue
             self._fb[rect.y:rect.y + rect.h, rect.x:rect.x + rect.w] = band
             self._mark(rect)
+        if self.consistent_frames and self.mode is Mode.PROXY:
+            self._note_change(changed_box, changed_area)
         # Inside one multi-rect update the parse loop owns the choice (a copy rect may still depend
         # on these pixels); paints queued meanwhile belong to the next batch and defer to it.
         if not self._in_update and not self._paints:
@@ -1333,6 +1588,21 @@ class HostScreenPipeline:
         self._upstream_out += framebuffer_update_request(incremental, rect)
         self._queued_copies += 1
         self._request_sent_at = None
+        self._queued_kind = "detect" if incremental else "full"
+
+    def _queue_poll(self) -> None:
+        """Queue one whole-display read: a NON-incremental request for the selected display.
+
+        Screen Sharing answers it at once, from one read of the screen (never in pieces), so the
+        frame it completes shows everything on the display at the same instant.
+        """
+        if self.display is None or self.display.rect is None:
+            return
+        self._upstream_out += framebuffer_update_request(False, self.display.rect)
+        self._queued_copies += 1
+        self._request_sent_at = None
+        self._poll_queued = True
+        self._queued_kind = "poll"
 
     def _queue_retry(self) -> None:
         """Queue a second COPY of the request already on the wire (the watchdog's re-ask).
@@ -1343,11 +1613,15 @@ class HostScreenPipeline:
         """
         if self.display is None or self.display.rect is None:
             return
+        if self._poll_on_wire:
+            self._queue_poll()  # the read went unanswered: ask for the same read again
+            return
         incremental = self._covered()
         rect = self._incremental_rect(self.display.rect) if incremental else self.display.rect
         self._upstream_out += framebuffer_update_request(incremental, rect)
         self._queued_copies += 1
         self._request_sent_at = None
+        self._queued_kind = "detect" if incremental else "full"
 
     def _request_full(self) -> None:
         # This IS the whole-frame ask: the next one can follow the cover again.
@@ -1373,6 +1647,10 @@ class HostScreenPipeline:
             return
         incremental = self._covered() and not self._want_full_refresh
         self._want_full_refresh = False
+        if incremental and self.consistent_frames and self._polling:
+            # Something is moving: read the whole display at once, not one region per answer.
+            self._queue_poll()
+            return
         self._queue_request(incremental)
 
     def request_sent(self) -> None:
@@ -1381,6 +1659,38 @@ class HostScreenPipeline:
         self._pending_write = 0
         if self._answers_owed and self._request_sent_at is None:
             self._request_sent_at = time.monotonic()
+        if self._answers_owed:
+            self._wire_at = time.monotonic()  # the stage clock: how long until the answer lands
+
+    @property
+    def poll_pending(self) -> bool:
+        """The read that completes a held frame is queued, not yet written: write it at once.
+
+        It belongs to the cycle the paced incremental request already started (motion began in
+        its answer); pacing it as well would halve the frame rate for nothing — the frame it
+        completes is still paced. Reads while motion continues are paced like any request.
+        """
+        return self._poll_queued and self._hold
+
+    @property
+    def polls(self) -> int:
+        """Whole-display reads applied while something moved (each one an untorn frame)."""
+        return self._polls
+
+    @property
+    def motions(self) -> int:
+        """Motion episodes: how often an incremental answer switched the bridge to reads."""
+        return self._motions
+
+    @property
+    def framebuffer(self):
+        """The selected display's pixels, for the conversion thread's diff (read only).
+
+        Safe to read off the loop while a batch converts: the reader that would write it is the
+        coroutine awaiting that conversion, and a display switch replaces the array (the batch's
+        generation then makes :meth:`apply_paints` refuse it) instead of writing into it.
+        """
+        return self._fb
 
     @property
     def requests_in_flight(self) -> int:
@@ -1497,6 +1807,7 @@ class HostScreenPipeline:
         self._dirty.clear()
         self._want_full = True
         self._viewer_credit = 0
+        self._forget_motion()  # the old display's motion means nothing on the new one
         # A request already handed to the caller stays owed: its answer is coming either way, and
         # zeroing the tally here made the old crop's late answer retire the NEW crop's copy — one
         # surplus request circulating for the life of the connection (L6b residual). The new
@@ -1539,6 +1850,11 @@ class HostScreenPipeline:
         """
         out = bytes(self._upstream_out)
         self._upstream_out.clear()
+        if self._queued_copies:
+            self._wire_kind = self._queued_kind
+        if self._poll_queued:
+            self._poll_queued = False
+            self._poll_on_wire = True
         self._answers_owed += self._queued_copies
         self._pending_write += self._queued_copies
         self._queued_copies = 0
@@ -1546,6 +1862,9 @@ class HostScreenPipeline:
 
     def _drop_unwritten(self) -> None:
         """Forget every request the caller has not written: queued, or drained and unconfirmed."""
+        if self._pending_write:
+            self._poll_on_wire = False  # drained but never written: no answer is coming
+        self._poll_queued = False
         self._upstream_out.clear()
         self._queued_copies = 0
         self._answers_owed = max(0, self._answers_owed - self._pending_write)
@@ -1569,6 +1888,11 @@ class HostScreenPipeline:
             # that) still gets correct pixels: settle them here, on this thread, before framing.
             self._flush_paints()
         if self.mode is not Mode.PROXY or self.display is None or self._paused:
+            return None
+        if self._hold:
+            # Motion just started in an incremental answer — one region of what moved, read at
+            # its own instant. A frame cut now could show the object in two places (the split
+            # Dock icons); the whole-display read already asked for completes it.
             return None
         if not self._continuous and not self._viewer_credit:
             return None
@@ -1717,6 +2041,8 @@ class HostScreenPipeline:
         # keeps its place in the tally (see above); only the watchdog clock restarts on resume.
         self._drop_unwritten()
         self._request_sent_at = None
+        # Motion is forgotten too: a resume asks for the whole display, which is one read.
+        self._forget_motion()
         # The delivery ledger is NOT reset here. Frames written before the edge were received by the
         # pane and will be acked by it, and the pane acks every binary message; zeroing the counters
         # here is what made the resumed pane's credit exactly 2 while a fresh pane's effective

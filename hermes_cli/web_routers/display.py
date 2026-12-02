@@ -413,7 +413,8 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             from tools.bot_desktop import host_display as _host_display
             # The paint budget lives in config (default 15, ceiling 30): the Mini also runs the
             # gateway, the cards and the local services.
-            pipeline = HostScreenPipeline(found, requested, fps_cap=_host_display.max_fps())
+            pipeline = HostScreenPipeline(found, requested, fps_cap=_host_display.max_fps(),
+                                          consistent_frames=True)
 
     def _view_only() -> bool:
         """Host display with no working selected-display transform: the pane may WATCH the raw merged
@@ -607,13 +608,19 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                     # single-outstanding rule, and it can never stack behind a request this loop
                     # already wrote. A request the reader chose after applying paints is still in
                     # the pipeline's own queue, so nothing can overwrite it before this drain.
-                    if started - paced["request"] >= interval:
-                        active.request_next()
+                    # The read that completes a held frame (``poll_pending``: motion started in
+                    # the last answer) is the second half of the cycle the paced request started:
+                    # it goes out at once, and the frame it completes is still paced.
+                    urgent = active.poll_pending
+                    if urgent or started - paced["request"] >= interval:
+                        if not urgent:
+                            active.request_next()
                         fresh = active.take_upstream()
                         if fresh:
                             if not await send_upstream(fresh):
                                 return
-                            paced["request"] = started
+                            if not urgent:
+                                paced["request"] = started
                     # A console-session switch can swallow the answer to the one outstanding update
                     # request: the pipeline would then wait for ever on a connection that is still
                     # open. Ask again instead — this is the difference between a frozen pane and a
@@ -638,12 +645,14 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                         plan = active.take_frame()
                         if not plan:
                             break
+                        encoding = loop.time()
                         try:
                             encoded = await asyncio.to_thread(encode_frame, plan,
                                                               jpeg_quality(active.quality_level))
                         except Exception as exc:  # a broken JPEG encoder must not wedge the bridge
                             _log.warning("display ws: Tight re-encode failed: %s", exc)
                             return
+                        active.stage_times.add("encode", (loop.time() - encoding) * 1000.0)
                         if pipeline is None or not pipeline.frame_is_current(plan):
                             # A display switch landed while these pixels were being encoded: they
                             # carry the OLD geometry and the new DesktopSize is already on the
@@ -661,7 +670,9 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                             pipeline.drop_frame(plan)
                             stats["stale"] += 1
                             continue
+                        sending = loop.time()
                         await send_bytes(encoded)
+                        active.stage_times.add("send", (loop.time() - sending) * 1000.0)
                         pipeline.frame_sent(plan)
                         paced["frame"] = started
                         stats["frames"] += 1
@@ -792,13 +803,16 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 # pixels convert in a worker thread and come back for the copy.
                 batch = pipeline.take_paints()
                 if batch.paints:
+                    converting = loop.time()
                     try:
                         rendered = await asyncio.to_thread(render_paints, batch.paints,
-                                                           pipeline.pixel_format)
+                                                           pipeline.pixel_format,
+                                                           pipeline.framebuffer)
                     except ProtocolError as exc:
                         _log.warning("display ws: cannot convert upstream pixels: %s", exc)
                         await close_viewer(_CLOSE_REENCODE_FAILED, "screen protocol error")
                         return
+                    pipeline.stage_times.add("convert", (loop.time() - converting) * 1000.0)
                     pipeline.apply_paints(batch, rendered)
                 # The next request is chosen only once this generation's paints are ON the canvas:
                 # sampling the cover before the deferred conversion marks it asks upstream for a
@@ -1008,11 +1022,14 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         # control messages (DesktopSize, cursor) that go out beside them.
         sent = stats["frames"] if pipeline is None else pipeline.frames_sent
         _log.info("display ws close: viewer=%s mode=%s display=%s frames=%d fps=%.1f backlog=%d "
-                  "send_ms=%.1f bytes=%d stale=%d code=%s reason=%s",
+                  "send_ms=%.1f bytes=%d stale=%d polls=%d motions=%d stages=[%s] code=%s reason=%s",
                   _viewer_label(viewer_id), _mode_name(), _display_summary(),
                   sent,
                   fps, pipeline.pending_rects if pipeline is not None else 0, stats["send_ms"],
                   stats["bytes"], stats["stale"],
+                  pipeline.polls if pipeline is not None else 0,
+                  pipeline.motions if pipeline is not None else 0,
+                  pipeline.stage_times.summary() if pipeline is not None else "-",
                   stats["code"] if stats["code"] is not None else "-",
                   stats["reason"] or "-")
         unsubscribe()
