@@ -476,13 +476,26 @@ MAX_VIEWER_REQUESTS_IN_FLIGHT = 2
 #: "One encode slot, one ``await send``" is not a freshness bound: an ASGI send completes when the
 #: bytes enter the transport's buffer, not when the browser reads them, so a slow reader could
 #: accept a whole queue of frames and then paint them seconds after they were cut (measured: up to
-#: 2.884 s old on a 250 ms reader). The pane acknowledges each binary frame it receives
-#: (``{"op":"frame_ack"}``) once the bridge has advertised the flow-control capability, and the
-#: pipeline stops taking frames past this many unacknowledged ones. Damage that arrives meanwhile
-#: coalesces into the dirty rects, so what finally goes out is the NEWEST picture, never a replay.
-#: The credit engages on the first ack: a viewer that never acknowledges (an older pane) keeps the
-#: previous behaviour instead of stalling.
-MAX_FRAMES_IN_FLIGHT = 2
+#: 2.884 s old on a 250 ms reader). The pane acknowledges EVERY binary message it receives
+#: (``{"op":"frame_ack"}``, one per message, no count) once the bridge has advertised the
+#: flow-control capability, and the pipeline stops taking frames past this many unacknowledged
+#: ones. Damage that arrives meanwhile coalesces into the dirty rects, so what finally goes out is
+#: the NEWEST picture, never a replay. The credit engages on the first ack: a viewer that never
+#: acknowledges (an older pane) keeps the previous behaviour instead of stalling.
+#:
+#: Three, not two, and the same number in every state. Because the ack is per binary MESSAGE, the
+#: crop's DesktopSize, the continuous-updates announcement and a Cursor update each buy one too;
+#: crediting those as frames left a fresh pane with an effective credit of 3 while a pane that had
+#: been hidden and shown again (whose counters ``set_paused`` zeroed) had exactly 2 — about 10 fps
+#: at a 150 ms round trip against the cap (round-10 review). The ledger now subtracts the acks that
+#: bought a non-frame message (``note_viewer_message``), so ONE bound covers both states. Measured
+#: with the reviewer's harness (bundled noVNC, delay proxy, 15 fps cap): at a 150 ms round trip
+#: 15.0 fps after a show against 15.0 fresh (was 10.0); at 300 ms, 8.5 against 14.9 (was 6.0). It
+#: does not cost freshness here either: those phantom acks used to widen a FRESH pane's credit to
+#: 4, so the 250 ms slow reader saw median 1.21 s / max 1.25 s of picture; pinned to exactly 3 it
+#: sees median 0.72 s / max 1.09 s. (The 1.46 s quoted in the round-10 report was the same
+#: experiment run frames-only, where the phantom acks still escaped the bound.)
+MAX_FRAMES_IN_FLIGHT = 3
 
 #: How long a frame may wait between being cut from the framebuffer and reaching the socket.
 #: A frame older than this is dropped back into the damage set rather than sent: it would arrive
@@ -865,7 +878,7 @@ class HostScreenPipeline:
         self._pending_write = 0
         self._answers_owed = 0
         self._request_sent_at: Optional[float] = None  # when the newest copy was written; None = not yet
-        self._request_retries = 0
+        self._request_retries = 0      # retries re-sent for the request(s) now owed; reset by an answer
         self._in_update = False        # inside one update's parse (the caller owns the next request)
         self._frames_sent = 0
         self._updates_received = 0
@@ -873,8 +886,19 @@ class HostScreenPipeline:
         self._supports_continuous = False  # the viewer offered -313 in its SetEncodings
         self._continuous = False       # ...and then enabled it with EnableContinuousUpdates
         self._paused = False           # nobody is watching: no requests, no encode, no send
+        # Delivery ledger. The pane acks EVERY binary message it receives once the bridge has
+        # advertised the flow-control capability — one text ``frame_ack`` per message, with no
+        # count — so the bridge must count every binary message it writes to that pane, not only
+        # the frames: a crop's DesktopSize, the continuous-updates announcement and a Cursor
+        # update each buy an ack that is not a frame, and crediting those as frames gave a fresh
+        # pane a bigger credit than a pane that had been hidden and shown again (round-10 review:
+        # 10 fps after a show). The ledger is monotonic for the connection's lifetime: a pause or
+        # a display switch does NOT reset it, because the pane still acks what it already received.
         self._frames_written = 0       # frames written to this socket, monotonically
-        self._frames_acked = 0         # ...and how many the pane has confirmed receiving
+        self._viewer_messages = 0      # binary messages written to the viewer (frames included)
+        self._other_messages = 0       # ...of which these were not frames: their acks buy no frame
+        self._messages_acked = 0       # acks the pane sent back, one per message it received
+        self._delivery_armed = False   # the pane was told to ack: non-frame messages count now
         self._delivery_credit = False  # the pane acknowledged a frame: bound the in-flight ones
 
     # ---- viewer side ---------------------------------------------------------------------
@@ -1091,6 +1115,10 @@ class HostScreenPipeline:
             retired = self._answers_owed > 0
             if retired:
                 self._answers_owed -= 1
+                # Retries are counted PER REQUEST: an answer — late or not — closes the request it
+                # belongs to, so the next stall starts from zero again. A lifetime counter made
+                # every later watchdog firing forgive copies that were merely late (L13).
+                self._request_retries = 0
             self._in_update = True
             try:
                 self._apply_update(message.update)
@@ -1351,11 +1379,13 @@ class HostScreenPipeline:
         if waited < REQUEST_WATCHDOG_S:
             return b""
         if self._request_retries:
-            # A retry has itself gone a full watchdog period unanswered: screensharingd swallowed
-            # the answer (a console-session switch does exactly that, and so does a request the
-            # server never reads). Its copy would otherwise stay owed for ever, pinning the stream
-            # at one request per watchdog period. Credit the lost answer and let this retry be the
-            # only copy owed.
+            # This request has already been re-sent once and the retry has itself gone a full
+            # watchdog period unanswered: screensharingd swallowed the answer (a console-session
+            # switch does exactly that, and so does a request the server never reads). The copies
+            # it holds would otherwise stay owed for ever, pinning the stream at one request per
+            # watchdog period. Credit the lost answer and let this retry be the only copy owed.
+            # The counter is per request (reset by the answer that retires a copy), so a merely
+            # late answer never reaches this branch twice — see ``_on_server_message``.
             self._answers_owed = 0
         self._request_retries += 1
         # The retry is cut from the display that is selected NOW and it is the only thing this
@@ -1424,19 +1454,26 @@ class HostScreenPipeline:
         self._dirty.clear()
         self._want_full = True
         self._viewer_credit = 0
-        # The old crop's requests are not this display's: their answers carry the old geometry and
-        # the new crop's request is queued below without waiting for them.
+        # A request already handed to the caller stays owed: its answer is coming either way, and
+        # zeroing the tally here made the old crop's late answer retire the NEW crop's copy — one
+        # surplus request circulating for the life of the connection (L6b residual). The new
+        # crop's whole-frame ask is queued by ``_request_full`` below, which ignores the
+        # single-outstanding gate the old copy holds (that gate exists to stop control toggles from
+        # stacking, not to make the viewer wait for an answer that may never come); the PAINT TICK
+        # still writes it, never this path.
         self._drop_unwritten()
-        self._answers_owed = 0
         self._request_sent_at = None
-        self._frames_written = 0       # ...nor are its unacknowledged frames
-        self._frames_acked = 0
+        # The delivery ledger is monotonic across a switch too: the pane acks every frame it already
+        # received, wherever the crop moved afterwards.
         if announce and self.mode is Mode.PROXY:
             self._viewer_out.append(desktop_size_update(width, height))
         if self.mode is Mode.PROXY and not self._paused:
             # The new crop's request is queued here but written by the PAINT TICK, never by the
-            # control path that asked for the switch. While paused nobody is watching, so it waits
-            # for the resume (which asks for a whole frame anyway).
+            # control path that asked for the switch. It is queued directly (a whole-frame ask)
+            # because the old crop's copy may still be owed: `request_next` would stop at its
+            # single-outstanding gate, and that gate exists to stop toggles from stacking, not to
+            # make the viewer wait for an answer that may never come. While paused nobody is
+            # watching, so it waits for the resume (which asks for a whole frame anyway).
             self._request_full()
 
     # ---- draining ------------------------------------------------------------------------
@@ -1528,23 +1565,64 @@ class HostScreenPipeline:
         if plan.generation != self._generation:
             return
         self._frames_written += 1
+        self._viewer_messages += 1  # a frame IS one of the binary messages the pane acknowledges
+
+    def arm_delivery_credit(self) -> None:
+        """The bridge just wrote the pane's ``capabilities`` frame (``flow_control: true``).
+
+        From this moment the pane acknowledges every binary message it receives, so a DesktopSize,
+        the continuous-updates announcement or a Cursor update is a message whose ack must not be
+        credited to a frame. Messages written before this point (the ServerInit, the RFB greeting,
+        a remote handshake) are never acknowledged and must not be counted (``note_viewer_message``).
+        """
+        self._delivery_armed = True
+
+    def note_viewer_message(self) -> None:
+        """One non-frame binary message just reached this viewer's socket.
+
+        The pane acks one message with one text frame and never says which, so the bridge keeps
+        the count itself: everything written after :meth:`arm_delivery_credit` that is not a frame
+        (a crop's DesktopSize, the two continuous-updates bytes, a Cursor update, a forwarded bell
+        or fence) spends one ack that buys no frame. NOT calling this for a message the pane does
+        acknowledge would hand that ack to a frame and widen the credit by one — the round-10
+        after-show bug, in reverse.
+        """
+        if self._delivery_armed:
+            self._viewer_messages += 1
+            self._other_messages += 1
 
     def frame_ack(self, count: object = 1) -> None:
-        """The viewer received (and will decode) ``count`` frames: its delivery credit is on.
+        """The pane received ``count`` binary messages: its delivery credit is on.
 
         The first ack is what switches the bound on. An older pane never sends one, so it keeps
         exactly the behaviour it had — slower to converge, never stalled by a credit it does not
-        speak. An ack can name at most the frames that could have reached the viewer plus the two
-        still allowed in flight, so a glib client cannot buy itself an unbounded queue.
+        speak. An ack can retire at most the messages that could have reached the viewer plus the
+        ones still allowed in flight, so a glib client cannot buy itself an unbounded queue.
 
         ``count`` is whatever the socket carried: the pane sends a number, but ``Infinity`` and
         ``1e999`` parse to a float (``int()`` raised OverflowError, which ended the bridge), NaN
         to another float, and a string, list or object arrives as itself. Only a real integer is a
-        count; anything else acknowledges the one frame the message was about (L10).
+        count; anything else acknowledges the one message the ack was about (L10).
+
+        Acks retire the messages in the order they were written, and the non-frame ones are not
+        frames: :attr:`_frames_acked` subtracts them, so one ``MAX_FRAMES_IN_FLIGHT`` bounds the
+        frames a fresh pane and a shown-again pane may have in flight alike.
         """
         self._delivery_credit = True
-        self._frames_acked = min(self._frames_acked + _ack_count(count),
-                                 self._frames_written + MAX_FRAMES_IN_FLIGHT)
+        self._messages_acked = min(self._messages_acked + _ack_count(count),
+                                   self._viewer_messages + MAX_FRAMES_IN_FLIGHT)
+
+    @property
+    def _frames_acked(self) -> int:
+        """How many FRAMES the pane has acknowledged.
+
+        The acks come one per binary message, in write order, and the non-frame messages are the
+        head of the stream (the crop's DesktopSize, the continuous-updates announcement, the
+        cursor), so the acks they earned are the first ones: they are subtracted here and never
+        release a frame slot. A non-frame written later than some still-unacked frames makes this
+        undercount for one round trip, which can only tighten the bound, never widen it.
+        """
+        return max(0, self._messages_acked - self._other_messages)
 
     def drop_frame(self, plan: FramePlan) -> bool:
         """Put a frame that waited too long back into the damage set instead of sending it.
@@ -1596,10 +1674,10 @@ class HostScreenPipeline:
         # keeps its place in the tally (see above); only the watchdog clock restarts on resume.
         self._drop_unwritten()
         self._request_sent_at = None
-        # Frames written before the edge are not this viewer's debt after it: the resume repaints a
-        # whole frame, and a stale ack from the hidden period must not shrink the credit of it.
-        self._frames_written = 0
-        self._frames_acked = 0
+        # The delivery ledger is NOT reset here. Frames written before the edge were received by the
+        # pane and will be acked by it, and the pane acks every binary message; zeroing the counters
+        # here is what made the resumed pane's credit exactly 2 while a fresh pane's effective
+        # credit was 3 — 10 fps after a show at a 150 ms round trip (round-10 review).
         if not paused and self.mode is Mode.PROXY:
             # The whole-frame refresh is ASKED for by the paint tick, not queued here: the control
             # path never writes upstream, and ten toggles inside one tick buy one request, not ten
