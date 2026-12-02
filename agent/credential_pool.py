@@ -1006,6 +1006,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         self._unmatched_rotation_streak: int = 0
         # Ids of entries whose freshly written bench a cached Codex usage-probe verdict must not
         # lift again (see ``_rotate_past_failed_entry``), mapped to the epoch the hold expires.
+        # Per pool instance: a freshly loaded pool (another process) does not see the hold, so it
+        # may re-admit the entry once on its own probe reading before the guard rotates past it.
         self._quota_probe_hold_until: dict[str, float] = {}
         # Ids the Codex quota probe reported "restored" during the current rotation (cleared at
         # the start of ``mark_exhausted_and_rotate``), so the guard can tell a probe false

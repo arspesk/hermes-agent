@@ -14,6 +14,8 @@ import logging
 import time
 from dataclasses import replace
 
+import pytest
+
 
 def _entry(idx: int, *, label: str | None = None, source: str = "device_code") -> dict:
     return {
@@ -48,6 +50,66 @@ def _bench(pool, credential_id: str, *, reset_in: float = 3600.0):
         credential_id=credential_id,
         failure_reason="rate_limit",
     )
+
+
+def _bench_401(pool, credential_id: str, *, reason: str | None):
+    return pool.mark_exhausted_and_rotate(
+        status_code=401,
+        error_context={"reason": reason} if reason else None,
+        credential_id=credential_id,
+        failure_reason="auth_error",
+    )
+
+
+def _adopt_fresher_pair_once(pool, monkeypatch, credential_id: str = "codex-1") -> list[str]:
+    """Simulate one auth-store sync adopting a fresher pair for *credential_id* (bench cleared)."""
+    calls: list[str] = []
+
+    def _sync(entry):
+        if entry.id != credential_id or calls:
+            return entry
+        calls.append(entry.id)
+        revived = replace(
+            entry,
+            access_token=entry.access_token + "-adopted",
+            refresh_token=(entry.refresh_token or "") + "-adopted",
+            last_status=None,
+            last_status_at=None,
+            last_error_code=None,
+            last_error_reason=None,
+            last_error_message=None,
+            last_error_reset_at=None,
+        )
+        pool._replace_entry(entry, revived)
+        return revived
+
+    monkeypatch.setattr(pool, "_sync_entry_from_auth_store", _sync)
+    return calls
+
+
+def _load_custom(tmp_path, monkeypatch):
+    hermes_home = tmp_path / "hermes"
+    hermes_home.mkdir(parents=True, exist_ok=True)
+    row = {
+        "auth_type": "api_key",
+        "source": "manual",
+        "base_url": "https://api.example.com",
+    }
+    (hermes_home / "auth.json").write_text(
+        json.dumps({
+            "version": 1,
+            "credential_pool": {
+                "custom": [
+                    {"id": "key-a", "label": "key-a", "priority": 0, "access_token": "key-material-a", **row},
+                    {"id": "key-b", "label": "key-b", "priority": 1, "access_token": "key-material-b", **row},
+                ]
+            },
+        })
+    )
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    from agent.credential_pool import load_pool
+
+    return load_pool("custom")
 
 
 def test_false_positive_probe_rotates_to_healthy_sibling(tmp_path, monkeypatch, caplog):
@@ -187,44 +249,84 @@ def test_changed_key_branch_rotates_to_sibling(tmp_path, monkeypatch):
     assert following is not None and following.id == "codex-2"
 
 
+@pytest.mark.parametrize("reason", ["token_expired", None], ids=["token_expired", "no-reason"])
+def test_changed_key_401_sole_entry_keeps_a_usable(tmp_path, monkeypatch, reason):
+    """A 401 belongs to the failed token generation: with no sibling, A must stay usable.
+
+    The auth-store sync adopted a fresher pair for A; benching that pair on the old token's 401
+    locks the only Codex account out for the whole 401 TTL for no reason (#120815, review round 1).
+    """
+    pool = _load(tmp_path, monkeypatch, [_entry(1, label="account-a")])
+    monkeypatch.setattr(pool, "_codex_quota_restored_upstream", lambda entry: False)
+    _adopt_fresher_pair_once(pool, monkeypatch)
+
+    assert _bench_401(pool, "codex-1", reason=reason) is None  # nothing else to rotate to
+
+    a = pool.entries()[0]
+    assert a.access_token.endswith("-adopted")
+    assert a.last_status is None, "the adopted pair must not inherit the failed generation's 401"
+
+    # The adopted pair serves the next request instead of the profile falling back off Codex.
+    following = pool.select()
+    assert following is not None and following.id == "codex-1"
+
+
+@pytest.mark.parametrize("reason", ["token_expired", None], ids=["token_expired", "no-reason"])
+def test_changed_key_401_rotates_to_sibling_without_benching_a(tmp_path, monkeypatch, reason):
+    """With a sibling, the 401 still rotates to B — and leaves the adopted pair of A usable."""
+    pool = _load(
+        tmp_path, monkeypatch,
+        [
+            _entry(1, label="account-a"),
+            _entry(2, label="account-b"),
+        ],
+    )
+    monkeypatch.setattr(pool, "_codex_quota_restored_upstream", lambda entry: False)
+    _adopt_fresher_pair_once(pool, monkeypatch)
+
+    nxt = _bench_401(pool, "codex-1", reason=reason)
+
+    assert nxt is not None and nxt.id == "codex-2"
+    a = next(entry for entry in pool.entries() if entry.id == "codex-1")
+    assert a.access_token.endswith("-adopted")
+    assert a.last_status is None, "the adopted pair must not inherit the failed generation's 401"
+
+    # A was only rotated past for this request; it is not benched.
+    following = pool.select()
+    assert following is not None and following.id == "codex-1"
+
+
 def test_non_codex_rotation_still_reaches_sibling(tmp_path, monkeypatch):
     """A plain API-key provider keeps rotating A -> B; the guard changes nothing there."""
-    hermes_home = tmp_path / "hermes"
-    hermes_home.mkdir(parents=True, exist_ok=True)
-    (hermes_home / "auth.json").write_text(
-        json.dumps({
-            "version": 1,
-            "credential_pool": {
-                "custom": [
-                    {
-                        "id": "key-a",
-                        "label": "key-a",
-                        "auth_type": "api_key",
-                        "priority": 0,
-                        "source": "manual",
-                        "access_token": "sk-a-1234567890",
-                        "base_url": "https://api.example.com",
-                    },
-                    {
-                        "id": "key-b",
-                        "label": "key-b",
-                        "auth_type": "api_key",
-                        "priority": 1,
-                        "source": "manual",
-                        "access_token": "sk-b-1234567890",
-                        "base_url": "https://api.example.com",
-                    },
-                ]
-            },
-        })
-    )
-    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
-    from agent.credential_pool import load_pool, STATUS_EXHAUSTED
+    from agent.credential_pool import STATUS_EXHAUSTED
 
-    pool = load_pool("custom")
+    pool = _load_custom(tmp_path, monkeypatch)
 
     nxt = pool.mark_exhausted_and_rotate(status_code=429, credential_id="key-a")
 
     assert nxt is not None and nxt.id == "key-b"
+    statuses = {entry.id: entry.last_status for entry in pool.entries()}
+    assert statuses["key-a"] == STATUS_EXHAUSTED
+
+
+def test_non_codex_guard_rotates_past_the_returned_entry(tmp_path, monkeypatch):
+    """The no-recovery guard is provider-agnostic: same entry back in -> sibling, not None.
+
+    A retry-after that has already elapsed is cleared by the selection pass, so it hands the
+    just-benched key straight back. The guard must rotate past it instead of reporting the pool
+    empty (review round 1, nit 1).
+    """
+    from agent.credential_pool import STATUS_EXHAUSTED
+
+    pool = _load_custom(tmp_path, monkeypatch)
+
+    nxt = pool.mark_exhausted_and_rotate(
+        status_code=429,
+        error_context={"reset_at": time.time() - 1},
+        credential_id="key-a",
+    )
+
+    assert nxt is not None, "the guard gave up while an API-key sibling was available"
+    assert nxt.id == "key-b"
     statuses = {entry.id: entry.last_status for entry in pool.entries()}
     assert statuses["key-a"] == STATUS_EXHAUSTED

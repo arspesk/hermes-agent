@@ -101,8 +101,10 @@ class CredentialPoolSelectionMixin:
         bench mid-selection. Returning it reports a rotation without changing the credential, so
         the caller retries the same 429 forever (#97315); returning ``None`` reads as "pool
         empty" and falls back to the profile's next provider even when a healthy sibling account
-        is available. So: re-bench when the verdict still applies, then select again with the
-        failed entry excluded. ``None`` only when nothing else is available.
+        is available. So: re-bench when the verdict still applies (an unchanged key, a probe
+        false-positive, or a non-401 account failure), then select again with the failed entry
+        excluded. A 401 never re-benches an adopted pair — it belongs to the failed token
+        generation. ``None`` only when nothing else is available.
         """
         probe_restored = re_admitted.id in self._probe_restored_ids
         unchanged_key = getattr(re_admitted, "runtime_api_key", None) == failed_runtime_key
@@ -122,11 +124,15 @@ class CredentialPoolSelectionMixin:
                 "credential pool: rotation returned the just-marked entry %s — treating as "
                 "no-recovery so the failure surfaces", label,
             )
-        # A changed key means a NEWER token generation than the one that failed was adopted: a
-        # terminal auth verdict is scoped to the failed generation and must not kill the adopted
-        # pair (#120815), while a non-terminal account failure (a 429 usage limit) still benches
-        # the account.
-        if probe_false_positive or not self._terminal_auth_verdict(re_admitted, status_code, error_context):
+        # A changed key means a NEWER token generation than the one that failed was adopted. Any
+        # 401 (terminal or not) belongs to the failed generation and must not kill the adopted
+        # pair (#120815); a non-401 account failure (a 429 usage limit, a 402) still benches the
+        # account. A probe false-positive still re-benches: that reading re-admitted this very
+        # entry on a stale verdict, so the bench it lifted is restored whatever the status code.
+        generation_scoped = status_code == 401 or self._terminal_auth_verdict(
+            re_admitted, status_code, error_context,
+        )
+        if probe_false_positive or not generation_scoped:
             self._mark_exhausted(
                 re_admitted, status_code, error_context, failure_reason=failure_reason,
             )
