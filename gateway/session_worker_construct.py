@@ -201,13 +201,19 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
 
 
 def worker_route(policy, construct):
-    """Child side: the ``api_key`` / ``base_url`` / ``api_mode`` overrides for the worker's agent, resolved
-    as the in-process turn resolves its route (``route_runtime`` with the launch key, if one was bound),
-    from this process's profile home (its HERMES_HOME and ``.env``). The frozen ``model.base_url`` alone
-    is not the route: a per-model api_mode (opencode-go Responses models) and a resolved endpoint
-    (Bedrock's regional URL) come only from resolution. A fallback entry's route belongs to another
-    provider and model, so the primary never carries it; the agent's own fallback chain switches them
-    together (#139155).
+    """Child side: the ``api_key`` / ``base_url`` / ``api_mode`` / ``credential_pool`` overrides for the
+    worker's agent, resolved as the in-process turn resolves its route (``route_runtime`` with the launch
+    key, if one was bound), from this process's profile home (its HERMES_HOME and ``.env``). The frozen
+    ``model.base_url`` alone is not the route: a per-model api_mode (opencode-go Responses models) and a
+    resolved endpoint (Bedrock's regional URL) come only from resolution. A fallback entry's route belongs
+    to another provider and model, so the primary never carries it; the agent's own fallback chain switches
+    them together (#139155).
+
+    The route's credential pool rides along. Without it the worker's agent has ``credential_pool=None``,
+    so a same-provider 429 (a Codex account usage limit) cannot rotate to the pool's next account and
+    goes straight to the fallback model — the in-process turn, which keeps the pool it resolved, rotates.
+    Rotation from a worker is borrowed-safe: ``persist_pool_entries`` writes a pool this profile only
+    borrows from the global root back as an UPDATE of the existing root rows, never as a profile copy.
 
     A primary AuthError walks the chain the agent will actually get: the owner's per-turn
     ``construct_v1`` chain (an ordinary session's refreshed profile fallbacks) when it was sent,
@@ -228,7 +234,7 @@ def worker_route(policy, construct):
             and not (frozen.get('model') or {}).get('api_mode')):
         api_mode = None
     return {'api_key': construct['api_key'] or runtime.get('api_key'), 'base_url': runtime.get('base_url'),
-            'api_mode': api_mode}
+            'api_mode': api_mode, 'credential_pool': runtime.get('credential_pool')}
 
 
 def checkpoint_agent_kwargs(config):
