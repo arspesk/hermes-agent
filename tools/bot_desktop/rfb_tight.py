@@ -1277,6 +1277,11 @@ class HostScreenPipeline:
         shift_y = item.src_y - item.rect.y
         source = dest.translated(shift_x, shift_y)
         overlap = source.intersect(target)
+        if overlap is None or overlap != source:
+            # Part of the source lies off the selected display (a window dragged across from the
+            # other screen): those pixels were never kept, so the destination can't be rebuilt
+            # here. Whole-framebuffer requests make this reachable; ask for the display again.
+            self._want_full_refresh = True
         if overlap is None:
             return
         width = overlap.w
@@ -1297,6 +1302,24 @@ class HostScreenPipeline:
     def _covered(self) -> bool:
         return bool(self._cover is not None and self._cover.all())
 
+    def _incremental_rect(self, crop: Rect) -> Rect:
+        """What an INCREMENTAL request asks for: the whole framebuffer, never the display's crop.
+
+        On the real console Screen Sharing stops answering incremental requests that cover only
+        part of a multi-display framebuffer: asked for the TV's crop under continuous motion it
+        sent 2–11 updates in the first 0.02–0.4 s and then nothing for the rest of an 8 s window,
+        while the same request for the whole framebuffer was answered 20–28 times a second for the
+        full 8 s (MBP-verified, 2026-12-01, real console, drag and scroll). The bridge's watchdog
+        then revived the crop once a second: ~2 fps with a one-second freeze every ~1.3 s. Every
+        rect is clipped to the selected display on arrival (``_paint_raw``/``_copy_rect``), so the
+        other display's damage costs only its bytes on loopback; an update that clips to nothing
+        still re-arms the next request. Full refreshes keep asking for the crop: those are
+        answered either way and the other display's pixels would be thrown away.
+        """
+        if self.fb_width and self.fb_height:
+            return Rect(0, 0, self.fb_width, self.fb_height)
+        return crop
+
     def _queue_request(self, incremental: bool) -> None:
         """Queue one NEW upstream update request and arm its bookkeeping.
 
@@ -1306,7 +1329,8 @@ class HostScreenPipeline:
         """
         if self.display is None or self.display.rect is None:
             return
-        self._upstream_out += framebuffer_update_request(incremental, self.display.rect)
+        rect = self._incremental_rect(self.display.rect) if incremental else self.display.rect
+        self._upstream_out += framebuffer_update_request(incremental, rect)
         self._queued_copies += 1
         self._request_sent_at = None
 
@@ -1319,7 +1343,9 @@ class HostScreenPipeline:
         """
         if self.display is None or self.display.rect is None:
             return
-        self._upstream_out += framebuffer_update_request(self._covered(), self.display.rect)
+        incremental = self._covered()
+        rect = self._incremental_rect(self.display.rect) if incremental else self.display.rect
+        self._upstream_out += framebuffer_update_request(incremental, rect)
         self._queued_copies += 1
         self._request_sent_at = None
 

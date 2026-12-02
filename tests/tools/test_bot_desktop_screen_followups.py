@@ -380,7 +380,9 @@ def test_the_next_request_waits_for_the_paints_it_would_sample(monkeypatch):
     request = pipeline.take_upstream()
     assert request[:1] == bytes([rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST])
     assert request[1] == 1, "the display is covered now, so the next request is incremental"
-    assert request_rect(request) == (0, 1440, 1280, 720)
+    # Incremental requests cover the whole framebuffer: Screen Sharing stops answering a crop's
+    # (see test_bot_desktop_screen_whole_fb_requests.py).
+    assert request_rect(request) == (0, 0, pipeline.fb_width, pipeline.fb_height)
 
 
 def test_an_update_with_nothing_to_paint_still_asks_for_the_next_frame():
