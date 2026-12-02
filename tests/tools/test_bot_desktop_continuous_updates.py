@@ -90,8 +90,11 @@ class _Screen:
       * ``full``   — a full-screen solid colour, a new colour per answer (full-screen motion).
     """
 
-    def __init__(self, mode: str = "damage") -> None:
+    def __init__(self, mode: str = "damage", *, answer_delay: float = 0.0) -> None:
         self.mode = mode
+        # Seconds between a request arriving and its answer. The Mini's real Screen Sharing server
+        # answers an incremental request about 100 ms after it arrives (measured 2026-12-01).
+        self.answer_delay = answer_delay
         self.received: asyncio.Queue = asyncio.Queue()
         self.handlers = set()
         self.errors = []
@@ -142,6 +145,8 @@ class _Screen:
                 if message[0] != 3:
                     continue
                 self.answers += 1
+                if self.answer_delay and not self._first:
+                    await asyncio.sleep(self.answer_delay)
                 writer.write(self._answer())
                 await writer.drain()
         except (BrokenPipeError, ConnectionResetError, asyncio.IncompleteReadError):
@@ -519,6 +524,54 @@ def test_a_static_screen_sends_no_frames_and_asks_upstream_once_per_tick(tmp_pat
     assert 1 <= result["requests"] <= 12, (
         f"{result['requests']} upstream requests in 0.5 s: one per tick expected, "
         "a spin means the request loop is not paced")
+
+
+def _paced_run(tmp_path, monkeypatch, *, answer_delay: float, window: float = 1.5) -> dict:
+    """Frames the viewer got and requests upstream saw over ``window`` s at the 15 fps default."""
+    monkeypatch.setattr(host_display, "max_fps", lambda: 15.0)  # the production default
+    screen = _Screen("damage", answer_delay=answer_delay)
+    viewer = _Viewer()
+    result: dict = {}
+
+    async def body(_task):
+        viewer.opening(offer_continuous=True)
+        assert await viewer.offer_continuous(), "continuous updates must be negotiated here"
+        await _drain_viewer(viewer, 0.4)
+        while not screen.received.empty():
+            screen.received.get_nowait()
+        result["frames"] = await _frames_for(viewer, window)
+        result["requests"] = 0
+        while not screen.received.empty():
+            if screen.received.get_nowait()[0] == rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST:
+                result["requests"] += 1
+
+    asyncio.run(_session(tmp_path, monkeypatch, screen, viewer, body))
+    _assert_clean(screen, viewer)
+    result["fps"] = result["frames"] / window
+    result["requests_per_s"] = result["requests"] / window
+    return result
+
+
+def test_an_answer_slower_than_one_interval_does_not_wait_for_a_second_tick(tmp_path, monkeypatch):
+    """The Mini's Screen Sharing answers ~100 ms after a request: just over one 15 fps interval.
+
+    With a fixed paint tick the next request (and the frame) waited for the tick AFTER the answer,
+    so every answer cost two ticks: 7.5 fps on a LAN where the old pull path did 10 (measured on
+    the real console, 2026-12-01 — the MBP regression). The answer must start the next request
+    and the frame at once, so the stream runs at the server's own pace.
+    """
+    result = _paced_run(tmp_path, monkeypatch, answer_delay=0.100)
+    assert result["fps"] >= 9.0, (
+        f"{result['fps']:.1f} fps against a 100 ms server: the answer is waiting for a paint tick")
+
+
+def test_a_fast_server_still_gets_at_most_the_paint_budget(tmp_path, monkeypatch):
+    """Waking on an answer must not lift the load budget: <= fps_cap frames and requests a second."""
+    result = _paced_run(tmp_path, monkeypatch, answer_delay=0.0)
+    assert result["fps"] <= 15.0 + 1 / 1.5, f"{result['fps']:.1f} fps over the 15 fps budget"
+    assert result["requests_per_s"] <= 15.0 + 2 / 1.5, (
+        f"{result['requests_per_s']:.1f} upstream requests/s over the 15/s budget")
+    assert result["fps"] >= 12.0, f"{result['fps']:.1f} fps: a fast server should reach the cap"
 
 
 def test_a_hidden_pane_stops_the_picture_and_the_upstream_requests(tmp_path, monkeypatch):

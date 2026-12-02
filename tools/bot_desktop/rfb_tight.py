@@ -1359,6 +1359,16 @@ class HostScreenPipeline:
         """How many update requests had to be re-sent because their answer never came."""
         return self._request_retries
 
+    @property
+    def upstream_pending(self) -> bool:
+        """Something is queued for upstream that the paint loop has not written yet.
+
+        The reader checks this right after an answer's paints are applied: a queued request means
+        that answer is complete, so the paint loop can write the next request and cut the frame
+        now instead of waiting for its next scheduled pass.
+        """
+        return bool(self._upstream_out)
+
     def watch_request(self, elapsed: Optional[float] = None) -> bytes:
         """Re-send the outstanding update request when its answer never arrived.
 
