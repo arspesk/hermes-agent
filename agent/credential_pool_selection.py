@@ -153,33 +153,41 @@ class CredentialPoolSelectionMixin:
         return rotated
 
     def _select_after_failure(
-        self, failed: PooledCredential, status_code: Optional[int],
-        error_context: Optional[dict[str, Any]], failure_reason: Optional[str],
+        self, benched: PooledCredential,
     ) -> tuple[Optional[PooledCredential], list[PooledCredential]]:
-        """Select for a rotation, putting back a bench the quota probe lifted for *failed*.
+        """Select for a rotation using the snapshot of the just-benched entry.
 
         ``_available_entries(clear_expired=True)`` asks the Codex quota probe about every
         exhausted row, and a cached "restored" reading clears the bench a live failure just
         wrote. When the strategy then picks a sibling (``round_robin``, ``least_used``, or the
         failed row not top priority under ``fill_first``) the no-recovery guard never sees it:
-        *failed* ends the rotation ``ok`` and the next selection that prefers it spends another
-        request on the same 429. Selection handing *failed* itself back stays
+        the failed row ends the rotation ``ok`` and the next selection that prefers it spends
+        another request on the same 429. Selection handing the failed row itself back stays
         ``_rotate_past_failed_entry``'s job; here the picked sibling is returned after the false
         positive is undone, with the probe held for one interval so the lift cannot recur.
         """
         entry, pending = self._select_unlocked(refresh=False)
-        if entry is None or entry.id == failed.id or failed.id not in self._probe_restored_ids:
+        if entry is None or entry.id == benched.id or benched.id not in self._probe_restored_ids:
             return entry, pending
-        current = self._find(lambda e: e.id == failed.id) or failed
-        self._mark_exhausted(current, status_code, error_context, failure_reason=failure_reason)
+        from agent.credential_pool import _CLEAR_STATUS
+
+        current = self._find(lambda e: e.id == benched.id) or benched
+        # Restore only the failure state on the live row. Reinterpreting the raw error here
+        # would restart relative cooldowns and redact against a potentially different pair.
+        extra = dict(current.extra)
+        extra.pop("failure_reason", None)
+        if "failure_reason" in benched.extra:
+            extra["failure_reason"] = benched.extra["failure_reason"]
+        self._adopt(current, extra=extra, **{field: getattr(benched, field) for field in _CLEAR_STATUS})
         if self.provider == "openai-codex":
             self._hold_quota_probe(current)
         logger.warning(
             "credential pool: quota probe re-admitted failed %s entry %s during rotation — "
             "restored its bench and held the probe",
-            self.provider, failed.label or failed.id[:8],
+            self.provider, benched.label or benched.id[:8],
         )
-        return entry, pending
+        # The re-bench write can adopt a peer's newer pair for the already-picked sibling.
+        return self._find(lambda e: e.id == entry.id) or entry, pending
 
     def _terminal_auth_verdict(
         self, entry: PooledCredential, status_code: Optional[int], error_context: Optional[dict[str, Any]],

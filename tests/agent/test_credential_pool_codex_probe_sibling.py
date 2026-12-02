@@ -160,3 +160,61 @@ def test_a_fresh_probe_reading_after_the_interval_still_recovers_the_entry(tmp_p
         "a fresh reading after the probe interval must recover the entry"
     )
     assert len(readings) >= 2, "the entry was re-admitted without a fresh probe reading"
+
+
+def test_delayed_probe_does_not_restart_relative_retry_deadline(tmp_path, monkeypatch):
+    pool = _load(tmp_path, monkeypatch, [_entry(1, priority=5), _entry(2, priority=2)])
+    _least_used(pool)
+    start = time.time()
+    now = start
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def probe(entry):
+        nonlocal now
+        assert entry.last_error_reset_at == start + 2
+        now = start + 4
+        return True
+
+    monkeypatch.setattr(pool, "_codex_quota_restored_upstream", probe)
+    rotated = pool.mark_exhausted_and_rotate(
+        status_code=429,
+        credential_id="codex-1",
+        error_context={"reason": "usage_limit_reached", "message": "retry after 2 seconds"},
+        failure_reason="rate_limit",
+    )
+
+    assert rotated is not None and rotated.id == "codex-2"
+    failed = next(e for e in pool.entries() if e.id == "codex-1")
+    assert failed.last_error_reset_at == start + 2
+    assert failed.last_status_at == start
+    assert failed.extra["failure_reason"] == "rate_limit"
+    # The actual deadline passed during the probe; the probe hold must not extend it.
+    recovered = pool.select()
+    assert recovered is not None and recovered.id == "codex-1"
+
+
+def test_rotation_returns_siblings_generation_adopted_during_rebench(tmp_path, monkeypatch):
+    from hermes_cli.auth import write_credential_pool
+
+    pool = _load(tmp_path, monkeypatch, [_entry(1, priority=5), _entry(2, priority=2)])
+    _least_used(pool)
+    monkeypatch.setattr(pool, "_codex_quota_restored_upstream", lambda entry: entry.id == "codex-1")
+    record_pick = pool._record_pick
+    fresh_pair = ("peer-new-access", "peer-new-refresh")
+
+    def pick_then_peer_refresh(*args, **kwargs):
+        picked = record_pick(*args, **kwargs)
+        rows = [e.to_dict() for e in pool.entries()]
+        sibling = next(row for row in rows if row["id"] == "codex-2")
+        sibling["access_token"], sibling["refresh_token"] = fresh_pair
+        write_credential_pool("openai-codex", rows)
+        return picked
+
+    monkeypatch.setattr(pool, "_record_pick", pick_then_peer_refresh)
+    rotated = _bench(pool, "codex-1")
+
+    assert rotated is not None and rotated.id == "codex-2"
+    live = next(e for e in pool.entries() if e.id == rotated.id)
+    assert (live.access_token, live.refresh_token) == fresh_pair
+    assert (rotated.runtime_api_key, rotated.refresh_token) == fresh_pair
+    assert rotated.request_count == live.request_count == 1

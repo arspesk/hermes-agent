@@ -2300,7 +2300,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             else:
                 logger.info("credential pool: marking %s exhausted (status=%s), rotating", _label, status_code)
             self._current_id = None
-            next_entry, _pending = self._select_after_failure(entry, status_code, error_context, failure_reason)
+            next_entry, _pending = self._select_after_failure(updated_entry)
             if next_entry is not None and next_entry.id == entry.id:
                 # No-recovery guard (#97315): selection handed back the very entry that was
                 # just marked. Bench it again and rotate PAST it — returning None here reads
