@@ -462,6 +462,7 @@ class _Viewer:
         self.closes: list = []
         self.consumed: list[tuple[float, bytes]] = []
         self.continuous = False
+        self.flow_control = False   # the bridge advertised the capability: ack every binary message
 
     async def receive(self):
         return await self.incoming.get()
@@ -471,6 +472,21 @@ class _Viewer:
 
     async def send_text(self, text: str) -> None:
         self.texts.append(text)
+        # The pane acks EVERY binary message it receives once the bridge's capabilities frame armed
+        # its flow control (screen-pane.tsx's `routeControlFrames` acks in its binary branch), so
+        # this harness must too: a frames-only ack is not the pane's protocol and hides the very
+        # credit the round-10 review measured.
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(payload, dict) and payload.get("op") == "capabilities":
+            self.flow_control = payload.get("flow_control") is True
+
+    def _ack_binary(self) -> None:
+        """One ack for one binary message, exactly as the pane does once flow control is armed."""
+        if self.flow_control:
+            self.send_control({"op": "frame_ack"})
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         self.closes.append((code, reason))
@@ -503,7 +519,9 @@ class _Viewer:
             if loop.time() > deadline:
                 raise TimeoutError("no viewer-bound message")
             await asyncio.sleep(0.002)
-        return self.buffer.pop(0)[1]
+        data = self.buffer.pop(0)[1]
+        self._ack_binary()
+        return data
 
     def opening(self, *, offer_continuous: bool = True) -> None:
         set_pf = (b"\x00\x00\x00\x00" + b"\x20\x18\x00\x01"
@@ -541,8 +559,8 @@ class _Viewer:
             if interval:
                 await asyncio.sleep(interval)
             self.consumed.append((loop.time(), data))
-            if ack and _is_frame(data) and self.continuous:
-                self.send_control({"op": "frame_ack"})
+            if ack:
+                self._ack_binary()
 
     async def next_frame(self, timeout: float = 1.0) -> bytes | None:
         """The next binary frame, or None if none arrives inside ``timeout``."""
