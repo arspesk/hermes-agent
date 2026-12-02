@@ -92,8 +92,10 @@ class _Screen:
 
     def __init__(self, mode: str = "damage", *, answer_delay: float = 0.0) -> None:
         self.mode = mode
-        # Seconds between a request arriving and its answer. The Mini's real Screen Sharing server
-        # answers an incremental request about 100 ms after it arrives (measured 2026-12-01).
+        # Seconds between an INCREMENTAL request arriving and its answer. The Mini's real Screen
+        # Sharing server holds one about 100 ms (measured 2026-12-01); a non-incremental request
+        # is answered at once, from one read of the screen (1-20 ms for the bridge's re-reads,
+        # measured the same day), so the delay never applies to those.
         self.answer_delay = answer_delay
         self.received: asyncio.Queue = asyncio.Queue()
         self.handlers = set()
@@ -109,7 +111,7 @@ class _Screen:
         step = self.answers % 256
         return (step, (step * 7) % 256, (step * 13) % 256)
 
-    def _answer(self) -> bytes:
+    def _answer(self, request: bytes = b"") -> bytes:
         if self._first:
             self._first = False
             return _raw_update(RECT, self._colour())
@@ -117,6 +119,13 @@ class _Screen:
             return _empty_update()
         if self.mode == "full":
             return _raw_update(RECT, self._colour())
+        if len(request) >= 10 and not request[1]:
+            # A non-incremental request in ``damage`` mode is the bridge re-reading a moving box:
+            # the server answers exactly that box, from one read.
+            x, y, w, h = struct.unpack(">HHHH", request[2:10])
+            box = rt.Rect(x, y, w, h).intersect(RECT)
+            if box is not None:
+                return _raw_update(box, self._colour())
         step = self.answers % max(1, W - 32)
         return _raw_update(rt.Rect(step, (step * 3) % max(1, H - 32), 32, 32), self._colour())
 
@@ -145,9 +154,9 @@ class _Screen:
                 if message[0] != 3:
                     continue
                 self.answers += 1
-                if self.answer_delay and not self._first:
+                if self.answer_delay and not self._first and message[1]:
                     await asyncio.sleep(self.answer_delay)
-                writer.write(self._answer())
+                writer.write(self._answer(message))
                 await writer.drain()
         except (BrokenPipeError, ConnectionResetError, asyncio.IncompleteReadError):
             pass  # the bridge closed first: normal at teardown
@@ -606,15 +615,18 @@ def _paced_run(tmp_path, monkeypatch, *, answer_delay: float, window: float = 1.
         while not screen.received.empty():
             screen.received.get_nowait()
         result["frames"] = await _frames_for(viewer, window)
-        result["requests"] = 0
+        result["requests"] = result["detects"] = 0
         while not screen.received.empty():
-            if screen.received.get_nowait()[0] == rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST:
+            message = screen.received.get_nowait()
+            if message[0] == rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST:
                 result["requests"] += 1
+                result["detects"] += bool(message[1])
 
     asyncio.run(_session(tmp_path, monkeypatch, screen, viewer, body))
     _assert_clean(screen, viewer)
     result["fps"] = result["frames"] / window
     result["requests_per_s"] = result["requests"] / window
+    result["detects_per_s"] = result["detects"] / window
     return result
 
 
@@ -632,11 +644,18 @@ def test_an_answer_slower_than_one_interval_does_not_wait_for_a_second_tick(tmp_
 
 
 def test_a_fast_server_still_gets_at_most_the_paint_budget(tmp_path, monkeypatch):
-    """Waking on an answer must not lift the load budget: <= fps_cap frames and requests a second."""
+    """Waking on an answer must not lift the load budget: <= fps_cap frames and cycles a second.
+
+    A cycle is one paced incremental request (the detect) plus, when something moved in pieces,
+    ONE non-incremental re-read of the moving box that completes the same frame. So incremental
+    requests stay within the cap and all requests within twice it.
+    """
     result = _paced_run(tmp_path, monkeypatch, answer_delay=0.0)
     assert result["fps"] <= 15.0 + 1 / 1.5, f"{result['fps']:.1f} fps over the 15 fps budget"
-    assert result["requests_per_s"] <= 15.0 + 2 / 1.5, (
-        f"{result['requests_per_s']:.1f} upstream requests/s over the 15/s budget")
+    assert result["detects_per_s"] <= 15.0 + 2 / 1.5, (
+        f"{result['detects_per_s']:.1f} paced upstream requests/s over the 15/s budget")
+    assert result["requests_per_s"] <= 2 * 15.0 + 2 / 1.5, (
+        f"{result['requests_per_s']:.1f} upstream requests/s: more than one re-read per cycle")
     assert result["fps"] >= 12.0, f"{result['fps']:.1f} fps: a fast server should reach the cap"
 
 

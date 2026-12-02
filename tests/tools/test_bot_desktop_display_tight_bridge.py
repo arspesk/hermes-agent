@@ -853,9 +853,9 @@ def test_the_bridge_converts_pixels_off_the_event_loop(tmp_path, monkeypatch):
     threads: list = []
     real = rt.render_paints
 
-    def _watch(paints, pixel_format):
+    def _watch(paints, pixel_format, *base):
         threads.append(threading.current_thread())
-        return real(paints, pixel_format)
+        return real(paints, pixel_format, *base)
 
     monkeypatch.setattr(display, "render_paints", _watch)
 
@@ -935,6 +935,8 @@ def test_the_bridge_logs_the_connection_lifecycle(tmp_path, monkeypatch, caplog)
     assert "display=3" in proxy and "2560x1440" in proxy and "Beyond TV" in proxy
     assert lease.viewer_hash("viewer-7") in close and "mode=proxy" in close
     assert "frames=" in close and "bytes=" in close and "code=" in close
+    # Where the time went, per hop, and how often motion switched the bridge to whole reads.
+    assert "polls=" in close and "motions=" in close and "stages=[" in close
     assert not any(record.levelno >= logging.WARNING for record in caplog.records
                    if record.name == "gateway.display")
     _assert_no_errors(server)
@@ -960,11 +962,11 @@ def test_a_switch_during_the_off_loop_render_never_sends_the_old_crop(tmp_path, 
     rendering = threading.Event()
     release = threading.Event()
 
-    def _held(paints, pixel_format):
+    def _held(paints, pixel_format, *base):
         rendering.set()
         if not release.wait(5):
             raise AssertionError("the render was never released")
-        return real(paints, pixel_format)
+        return real(paints, pixel_format, *base)
 
     monkeypatch.setattr(display, "render_paints", _held)
 
