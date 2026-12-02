@@ -63,6 +63,10 @@ router = APIRouter()
 
 _ACTIVITY_STAMP_S = 60.0
 _READ_CHUNK = 64 * 1024
+#: Longest text frame the pane may send as a control message. A real one is under 100 bytes; the
+#: JSON parser recurses, so a deeply nested frame is a way to end the sender's own bridge with a
+#: RecursionError (L14). Anything past this is not a control frame.
+MAX_CONTROL_TEXT_BYTES = 4096
 #: How often the bridge re-reads the console's own state (who is logged in, is it locked, is a
 #: leftover virtual login-window session pinning viewers to a frozen frame).
 _HOST_STATE_INTERVAL_S = 5.0
@@ -516,10 +520,19 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
 
     def _control_message(text: str) -> None:
         """A text frame from the pane: ``{"op": "display", "id": <CGDirectDisplayID>}``,
-        ``{"op": "pause", "paused": true|false}``, ``{"op": "frame_ack"}``."""
+        ``{"op": "pause", "paused": true|false}``, ``{"op": "frame_ack"}``.
+
+        A control frame is a handful of bytes. Anything longer is not one of ours, and parsing it
+        is not free: ``json.loads`` recurses, so a deeply nested frame of a few kilobytes raises
+        ``RecursionError`` — which is not a ``ValueError`` — and used to end the sender's own
+        bridge (L14). The length is capped before the parse, and the parser's own recursion error
+        is caught as well: a control frame must never cost the connection, whoever sends it.
+        """
+        if len(text) > MAX_CONTROL_TEXT_BYTES:
+            return
         try:
             payload = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             return
         if not isinstance(payload, dict) or payload.get("op") not in (
                 None, "display", "select_display", "pause", "frame_ack"):
@@ -648,8 +661,15 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             except asyncio.CancelledError:
                 raise
             except (OSError, RuntimeError, WebSocketDisconnect, ProtocolError) as exc:
-                # never leave a viewer attached to a dead painter
-                _log.warning("display ws: painter stopped: %s", exc)
+                # never leave a viewer attached to a dead painter. A clean close is not a fault:
+                # the pane's window went away and the socket with it, so report it as one INFO
+                # line (the empty-message WebSocketDisconnect used to log WARNING "painter
+                # stopped: " on an ordinary client close).
+                if viewer_closed.is_set() or not str(exc):
+                    _log.info("display ws: painter stopped after the viewer closed (viewer=%s)",
+                              _viewer_label(viewer_id))
+                else:
+                    _log.warning("display ws: painter stopped: %s", exc)
                 return
             # Pace against the START of the pass, so the achieved rate is the cap rather than
             # cap-minus-work. A pass that took longer than the interval (a slow viewer) simply runs
@@ -764,7 +784,16 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                     # A raw/passthrough route never gets this frame, and never sends either message
                     # — a text frame there is a protocol error by design (close 1003).
                     await send_control({"op": "capabilities", "pause": True, "flow_control": True})
-                for outgoing in pipeline.take_viewer():
+                    # From here the pane acks EVERY binary message it receives, one text ack each
+                    # and no count — so the non-frame messages below spend acks too and must not be
+                    # credited to frames. Arm before draining: the DesktopSize, the announcement and
+                    # the cursor in this same drain all arrive after the capability and are acked.
+                    pipeline.arm_delivery_credit()
+                active_pipeline = pipeline
+                for outgoing in active_pipeline.take_viewer():
+                    # Count BEFORE the write: the pane's ack can be received during the send, and
+                    # the ledger must already know this message is not a frame.
+                    active_pipeline.note_viewer_message()
                     await send_bytes(outgoing)
                 # The request ``request_next`` just chose stays in the pipeline's queue: the paint
                 # tick writes it, once per tick. Writing it here would let an answer that lands
@@ -793,7 +822,9 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                     # write a full-display FramebufferUpdateRequest from HERE, off the tick's budget
                     # and once per control frame, so a viewer could buy a full Raw frame (about
                     # 14.7 MB over loopback at 2560x1440) per message.
-                    for outgoing in pipeline.take_viewer():
+                    active_pipeline = pipeline
+                    for outgoing in active_pipeline.take_viewer():
+                        active_pipeline.note_viewer_message()
                         await send_bytes(outgoing)
                     continue
                 await close_viewer(_CLOSE_PROTOCOL, "RFB is binary")
