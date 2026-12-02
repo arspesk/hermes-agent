@@ -490,7 +490,7 @@ MAX_VIEWER_REQUESTS_IN_FLIGHT = 2
 #: at a 150 ms round trip against the cap (round-10 review). The ledger now subtracts the acks that
 #: bought a non-frame message (``note_viewer_message``), so ONE bound covers both states. Measured
 #: with the reviewer's harness (bundled noVNC, delay proxy, 15 fps cap): at a 150 ms round trip
-#: 15.0 fps after a show against 15.0 fresh (was 10.0); at 300 ms, 8.5 against 14.9 (was 6.0). It
+#: 15.0 fps after a show against 15.0 fresh (was 10.0); at 300 ms, 8.5-9.0 against 14.9 (was 6.0). It
 #: does not cost freshness here either: those phantom acks used to widen a FRESH pane's credit to
 #: 4, so the 250 ms slow reader saw median 1.21 s / max 1.25 s of picture; pinned to exactly 3 it
 #: sees median 0.72 s / max 1.09 s. (The 1.46 s quoted in the round-10 report was the same
