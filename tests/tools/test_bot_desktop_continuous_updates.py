@@ -158,6 +158,72 @@ class _Screen:
             self.handlers.discard(task)
 
 
+class _HoldingScreen(_Screen):
+    """Screen Sharing as measured on the Mini (2026-12-01): an incremental request is HELD until the
+    screen changes, and ONE update answers every request it holds (two back-to-back requests got
+    one update in 3 of 4 trials). The screen changes every 33 ms unless ``quiet``."""
+
+    def __init__(self) -> None:
+        super().__init__("damage")
+        self.quiet = False
+        self.held = 0
+        self.merged = 0  # requests answered by an update that also answered another
+
+    async def serve(self, reader, writer):
+        task = asyncio.current_task()
+        self.handlers.add(task)
+        self.connections += 1
+        try:
+            writer.write(b"RFB 003.889\n")
+            await writer.drain()
+            assert await reader.readexactly(12) == _VERSION
+            writer.write(bytes([5]) + bytes([30, 33, 36, 2, 35]))
+            await writer.drain()
+            assert await reader.readexactly(1) == b"\x02"
+            writer.write(_CHALLENGE)
+            await writer.drain()
+            await reader.readexactly(16)
+            writer.write(b"\0\0\0\0")
+            await writer.drain()
+            assert await reader.readexactly(1) == b"\x01"  # ClientInit
+            writer.write(_server_init())
+            await writer.drain()
+
+            async def read_requests():
+                while True:
+                    message = await _read_client(reader)
+                    await self.received.put(message)
+                    if message[0] != 3:
+                        continue
+                    if self._first:  # the opening whole frame is answered at once
+                        self.answers += 1
+                        writer.write(self._answer())
+                        await writer.drain()
+                    else:
+                        self.held += 1
+
+            reading = asyncio.create_task(read_requests())
+            try:
+                while not reading.done():
+                    await asyncio.sleep(1 / 30)
+                    if self.held and not self.quiet:
+                        self.merged += self.held - 1
+                        self.held = 0
+                        self.answers += 1
+                        writer.write(self._answer())
+                        await writer.drain()
+                await reading
+            finally:
+                reading.cancel()
+        except (BrokenPipeError, ConnectionResetError, asyncio.IncompleteReadError):
+            pass  # the bridge closed first: normal at teardown
+        except Exception as exc:  # surfaced after teardown
+            self.errors.append(exc)
+        finally:
+            writer.close()
+            self.handlers.discard(task)
+
+
 # ---- a noVNC-shaped viewer ------------------------------------------------------------------------
 
 
@@ -572,6 +638,38 @@ def test_a_fast_server_still_gets_at_most_the_paint_budget(tmp_path, monkeypatch
     assert result["requests_per_s"] <= 15.0 + 2 / 1.5, (
         f"{result['requests_per_s']:.1f} upstream requests/s over the 15/s budget")
     assert result["fps"] >= 12.0, f"{result['fps']:.1f} fps: a fast server should reach the cap"
+
+
+def test_a_quiet_second_does_not_leave_a_merged_answer_owed(tmp_path, monkeypatch):
+    """Screen Sharing holds a request until the screen changes and answers every held request
+    with ONE update. After a quiet second the watchdog's retry is the second held copy, one update
+    answers both — and the stream must go straight back to the paint budget. Counting one answer
+    per copy left the merged copy owed for good, so every later request waited out the watchdog:
+    about one frame a second (the MBP after round 11, 2026-12-01)."""
+    monkeypatch.setattr(host_display, "max_fps", lambda: 15.0)
+    screen = _HoldingScreen()
+    viewer = _Viewer()
+    result: dict = {}
+
+    async def body(_task):
+        viewer.opening(offer_continuous=True)
+        assert await viewer.offer_continuous(), "continuous updates must be negotiated here"
+        await _drain_viewer(viewer, 0.5)
+        screen.quiet = True
+        await _drain_viewer(viewer, rt.REQUEST_WATCHDOG_S + 0.5)  # the retry goes out and is held too
+        result["held"] = screen.held
+        screen.quiet = False
+        await _drain_viewer(viewer, 0.2)
+        result["frames"] = await _frames_for(viewer, 1.5)
+
+    asyncio.run(_session(tmp_path, monkeypatch, screen, viewer, body))
+    _assert_clean(screen, viewer)
+    assert result["held"] >= 2, (
+        f"the fixture held {result['held']} request(s): the retry must be held behind the request")
+    fps = result["frames"] / 1.5
+    assert fps >= 10.0, (
+        f"{fps:.1f} fps after a quiet second: one update answered both held copies, and the "
+        "stream is waiting out the watchdog for an answer the server will never send")
 
 
 def test_a_hidden_pane_stops_the_picture_and_the_upstream_requests(tmp_path, monkeypatch):

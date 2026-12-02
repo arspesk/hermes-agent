@@ -866,14 +866,13 @@ class HostScreenPipeline:
         self._want_full = True
         self._want_full_refresh = False  # the screen moved while paused: the next ask is a whole frame
         self._last_switch_at: Optional[float] = None  # monotonic time of the last display switch
-        # Upstream request accounting. A request message is owed exactly one FramebufferUpdate,
-        # late or never, so the phases are counted apart: ``_queued_copies`` are chosen and still
-        # in ``_upstream_out``, ``_answers_owed`` were handed to the caller (or are on the wire) and
-        # are still owed an answer, and ``_pending_write`` is the part of that which the caller has
-        # not confirmed writing yet. A pause, a resume or a display switch may drop unwritten work
+        # Upstream request accounting. Requests are counted in phases: ``_queued_copies`` are
+        # chosen and still in ``_upstream_out``, ``_answers_owed`` were handed to the caller (or are
+        # on the wire) and are still unanswered, and ``_pending_write`` is the part of that which
+        # the caller has not confirmed writing yet. ONE update answers all of them (the server
+        # merges held requests). A pause, a resume or a display switch may drop unwritten work
         # freely; dropping a WRITTEN one makes the next request stack behind a copy nobody is
-        # waiting for, which is how a pause/resume cycle left one surplus request circulating for
-        # ever (L6b).
+        # waiting for (L6b).
         self._queued_copies = 0
         self._pending_write = 0
         self._answers_owed = 0
@@ -1106,15 +1105,23 @@ class HostScreenPipeline:
 
     def _on_server_message(self, message: ServerMessage) -> None:
         if message.update is not None:
-            # One update is the answer to one request message, late or not, so it retires one
-            # WRITTEN copy — never a queued one, and never below zero. A request a pause or a
-            # display switch abandoned therefore retires its own copy when the answer finally
-            # arrives, instead of being credited to the request that replaced it (which asked for
-            # another frame, and left a surplus request circulating for good).
+            # One update is the answer to every request the server holds, late or not, so it
+            # retires every WRITTEN copy — never a queued one. A request a pause or a display
+            # switch abandoned is retired with the rest; if the server still held the replacement
+            # separately, that answer simply arrives later as one more frame.
             self._updates_received += 1
             retired = self._answers_owed > 0
             if retired:
-                self._answers_owed -= 1
+                # One update answers EVERY request the server holds when it sends it. Screen Sharing
+                # merges held requests: two back-to-back requests got ONE update in 3 of 4 trials on
+                # the Mini (2026-12-01). Retiring one copy per update left the merged copy owed for
+                # ever after any quiet second — the watchdog's retry IS that second copy — and the
+                # single-outstanding rule then held every next request until the watchdog fired:
+                # about one frame a second ("asked again (retry 1)" every ~1.05 s on the MBP).
+                # Undercounting is the safe direction: a copy the server still holds just answers
+                # later, and the paint loop's pacing (one request per interval) bounds the load.
+                self._answers_owed = 0
+                self._pending_write = 0
                 # Retries are counted PER REQUEST: an answer — late or not — closes the request it
                 # belongs to, so the next stall starts from zero again. A lifetime counter made
                 # every later watchdog firing forgive copies that were merely late (L13).

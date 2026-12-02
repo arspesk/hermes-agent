@@ -188,15 +188,14 @@ def test_an_unparseable_ack_does_not_end_the_bridge(tmp_path, monkeypatch):
 # ---- L6b: the request credit stays exact across pause, resume and forget ---------------------------
 
 
-def test_a_resume_does_not_leave_a_surplus_request_in_flight():
+def test_a_resume_returns_to_one_request_in_flight():
     pipeline = _ready_pipeline()
     # The initial request is on the wire and owed an answer.
     assert pipeline.requests_in_flight == 1
 
     assert pipeline.set_paused(True) is True
     assert pipeline.requests_in_flight == 1, (
-        "the pause forgot a request that is already on the wire: its answer would then retire the "
-        "next request's copy")
+        "the pause forgot a request that is already on the wire")
     assert pipeline.take_upstream() == b""
 
     assert pipeline.set_paused(False) is True
@@ -207,15 +206,18 @@ def test_a_resume_does_not_leave_a_surplus_request_in_flight():
     pipeline.request_sent()
     assert pipeline.requests_in_flight == 2, "the resume's ask was stacked, not lost"
 
-    # The pre-pause answer arrives late: it retires ITS OWN copy.
+    # The pre-pause answer arrives late. Screen Sharing merges held requests (measured on the Mini,
+    # 2026-12-01), so it answers the resume's copy too: both are retired and ONE next ask follows.
     pipeline.feed_server(_raw_update(rt.Rect(0, 0, 16, 16), (5, 6, 7)))
     _settle(pipeline)
+    request = pipeline.take_upstream()
+    assert len(request) == 10 and request[0] == rt.ClientMessage.FRAMEBUFFER_UPDATE_REQUEST, (
+        "the merged answer must not leave the stream waiting on a copy the server already answered")
+    pipeline.request_sent()
     assert pipeline.requests_in_flight == 1, (
-        f"{pipeline.requests_in_flight} requests still in flight: the late answer was credited to "
-        "the resumed request")
-    assert pipeline.take_upstream() == b"", "a second request was queued while one was still owed"
+        f"{pipeline.requests_in_flight} requests in flight: back to exactly one, never a ratchet")
 
-    # And its own answer returns the stream to exactly one outstanding request.
+    # And its own answer keeps the stream at exactly one outstanding request.
     pipeline.feed_server(_raw_update(rt.Rect(16, 16, 16, 16), (9, 9, 9)))
     _settle(pipeline)
     assert pipeline.requests_in_flight == 1, "the answered request did not open the next one"

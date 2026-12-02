@@ -206,7 +206,11 @@ def test_a_desktop_size_ack_never_releases_a_frame_slot():
 
 
 class _Wire:
-    """Counts the request messages actually written upstream minus the answers delivered."""
+    """Counts the request messages actually written upstream minus the answers delivered.
+
+    One update answers EVERY request the server holds: Screen Sharing merges held requests (two
+    back-to-back requests got one update in 3 of 4 trials on the Mini, 2026-12-01).
+    """
 
     def __init__(self) -> None:
         self.outstanding = 0
@@ -226,7 +230,7 @@ class _Wire:
 
     def answered(self) -> None:
         assert self.outstanding > 0, "an answer arrived with no request on the wire"
-        self.outstanding -= 1
+        self.outstanding = 0
 
     def tick(self, pipeline: rt.HostScreenPipeline) -> None:
         """The paint tick's upstream half, in the bridge's order."""
@@ -271,11 +275,12 @@ def test_a_display_switch_keeps_the_old_crops_request_owed():
         f"must know both are on the wire (wire={wire.outstanding}, "
         f"tally={pipeline.requests_in_flight})")
 
-    # The OLD crop's answer finally lands: it retires ITS copy, never the new crop's.
+    # The OLD crop's answer finally lands. The server merged both held requests into it, so it
+    # retires both copies, and the next tick asks the new crop's whole frame again: one on the wire.
     _answered(pipeline, wire, rt.Rect(0, 0, W, H))
     wire.tick(pipeline)
     assert wire.outstanding == pipeline.requests_in_flight == 1, (
-        f"the late answer retired the wrong copy (wire={wire.outstanding}, "
+        f"the merged answer left the tally off the wire (wire={wire.outstanding}, "
         f"tally={pipeline.requests_in_flight})")
 
     _answered(pipeline, wire, rt.Rect(W, 0, W + 80, H))
@@ -302,7 +307,7 @@ def test_a_merely_late_answer_never_makes_the_watchdog_forgive_a_live_copy():
             f"period {period}: a mere retry must not forgive the copy it duplicates "
             f"(wire={wire.outstanding}, tally={pipeline.requests_in_flight})")
 
-        # The answer was late, not lost: it lands now and retires one copy.
+        # The answer was late, not lost: it lands now and answers both held copies.
         _answered(pipeline, wire, rt.Rect(0, 0, 8, 8))
         wire.tick(pipeline)
         assert wire.outstanding == pipeline.requests_in_flight, (
