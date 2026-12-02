@@ -591,6 +591,9 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         """
         while pipeline is not None and pipeline.mode is not Mode.PASSTHROUGH:
             active = pipeline
+            # Clear BEFORE the pass: a wake that lands while this pass awaits (an answer applied
+            # during the encode) makes the wait below return at once instead of being lost.
+            painter_wake.clear()
             started = loop.time()
             interval = 1.0 / max(1.0, float(active.fps_cap))
             try:
@@ -598,16 +601,19 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                     # Nobody is watching: drop anything queued upstream and touch nothing else.
                     active.forget_pending_request()
                 else:
-                    # The control path and the reader never write upstream: the tick is the only
-                    # writer. A resume or a display switch is asked for HERE at the tick's cadence
-                    # (N toggles inside one interval buy one request), it respects the
-                    # single-outstanding rule, and it can never stack behind a request the tick
+                    # The control path and the reader never write upstream: this loop is the only
+                    # writer. A resume or a display switch is asked for HERE, at most once per
+                    # interval (N toggles inside one interval buy one request), it respects the
+                    # single-outstanding rule, and it can never stack behind a request this loop
                     # already wrote. A request the reader chose after applying paints is still in
                     # the pipeline's own queue, so nothing can overwrite it before this drain.
-                    active.request_next()
-                    fresh = active.take_upstream()
-                    if fresh and not await send_upstream(fresh):
-                        return
+                    if started - paced["request"] >= interval:
+                        active.request_next()
+                        fresh = active.take_upstream()
+                        if fresh:
+                            if not await send_upstream(fresh):
+                                return
+                            paced["request"] = started
                     # A console-session switch can swallow the answer to the one outstanding update
                     # request: the pipeline would then wait for ever on a connection that is still
                     # open. Ask again instead — this is the difference between a frozen pane and a
@@ -623,9 +629,11 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                         if active.request_retries <= 5:
                             _log.info("display ws: no update within %.1fs, asked again (retry %d, display=%s)",
                                       REQUEST_WATCHDOG_S, active.request_retries, _display_summary())
-                    # Continuous viewers are throttled by this tick alone; request/response ones
-                    # may have two credits to spend at once.
+                    # Continuous viewers are throttled by the frame pacing alone; request/response
+                    # ones may have two credits to spend at once.
                     budget = 1 if active.continuous else 2
+                    if started - paced["frame"] < interval:
+                        budget = 0  # a frame went out less than one interval ago: the cap holds
                     for _ in range(budget):
                         plan = active.take_frame()
                         if not plan:
@@ -655,6 +663,7 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                             continue
                         await send_bytes(encoded)
                         pipeline.frame_sent(plan)
+                        paced["frame"] = started
                         stats["frames"] += 1
                         stats["first_frame_at"] = stats["first_frame_at"] or loop.time()
                         stats["last_frame_at"] = loop.time()
@@ -671,13 +680,37 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 else:
                     _log.warning("display ws: painter stopped: %s", exc)
                 return
-            # Pace against the START of the pass, so the achieved rate is the cap rather than
-            # cap-minus-work. A pass that took longer than the interval (a slow viewer) simply runs
-            # again: its send already awaited for as long as the socket needed, and the next frame
-            # is built from the newest damage, so no backlog forms.
-            delay = started + interval - loop.time()
-            if delay > 0:
-                await asyncio.sleep(delay)
+            # Pacing is per action, against the START of the pass that did it: at most one upstream
+            # request and one frame per interval (the load budget), but no fixed tick between an
+            # answer and the work it unblocks. The tick used to quantize both: macOS Screen Sharing
+            # answers about every 100 ms, which is just over one 66 ms tick, so the next request
+            # waited for the SECOND tick and the stream ran at 7.5 fps on a LAN where the old
+            # pull path did 10.5 (measured against the real console, 2026-12-01). Now the reader
+            # wakes this loop the moment an answer is applied, and the loop sleeps only until the
+            # next paced slot opens — or one interval at most, so the watchdog and a paused
+            # viewer keep exactly the cadence they had. A static screen wakes nobody.
+            now = loop.time()
+            wait = interval
+            for last in paced.values():
+                opens = last + interval - now
+                if 0 < opens < wait:
+                    wait = opens
+            if now - started >= interval:
+                # The pass itself took a whole interval (a slow encode or send): run again at once,
+                # as the fixed tick did — the next frame is cut from the newest damage anyway.
+                await asyncio.sleep(0)
+                continue
+            try:
+                await asyncio.wait_for(painter_wake.wait(), timeout=wait)
+            except TimeoutError:
+                pass
+
+    # The paint loop's pacing: the loop time of its last upstream request and of its last frame.
+    paced = {"request": float("-inf"), "frame": float("-inf")}
+    # Set by the reader once an answer is applied (a request is queued) and by every control frame
+    # (resume, display switch, frame_ack freeing a slot): the paint loop runs its pass now instead
+    # of at its next scheduled one. Only the loop writes upstream; this just tells it when to look.
+    painter_wake = asyncio.Event()
 
     # The upstream socket has two writers — the paint tick and its watchdog — and both run on this
     # loop, so a plain dict is enough to hold the writer. Request bytes never leave the pipeline
@@ -773,6 +806,10 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 # here too, so it still makes progress instead of waiting for a request that will
                 # never be repeated.
                 pipeline.request_next()
+                if pipeline.upstream_pending:
+                    # The answer is complete and applied: let the paint loop write the next request
+                    # and cut the frame now (still paced), not at its next scheduled pass.
+                    painter_wake.set()
                 if not announced_proxy["done"] and pipeline.mode is Mode.PROXY:
                     announced_proxy["done"] = True
                     _log.info("display ws proxy: viewer=%s display=%s desktop=%r",
@@ -817,6 +854,8 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 # a viewer outside that mode gets the historical protocol close.
                 if pipeline is not None:
                     _control_message(text)
+                    # Resume, display switch or a frame_ack freeing a slot: the paint loop looks now.
+                    painter_wake.set()
                     # Viewer-bound messages only (the DesktopSize of a display switch). Upstream is
                     # written by the paint tick alone: a pause/resume or a display toggle used to
                     # write a full-display FramebufferUpdateRequest from HERE, off the tick's budget
@@ -861,6 +900,10 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 # (``client_message``), which ``_write_frames`` just wrote. Its watchdog starts now:
                 # the request is on the wire, so an answer that never comes is measurable.
                 pipeline.request_sent()
+                if not pipeline.continuous:
+                    # A request/response viewer's FramebufferUpdateRequest is frame credit: spend
+                    # it now (still paced) rather than at the paint loop's next scheduled pass.
+                    painter_wake.set()
             if pipeline is not None and pipeline.mode is Mode.PASSTHROUGH:
                 # No Tight offered (or no usable layout): the pipeline released its held messages and
                 # this connection returns to raw forwarding — VIEW-ONLY, nothing translates its input.
