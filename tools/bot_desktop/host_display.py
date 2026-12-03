@@ -89,6 +89,58 @@ def max_fps() -> float:
     return min(value, MAX_FPS_CEILING)
 
 
+#: How long the console stays unlocked after the Screen pane's last viewer leaves. A display switch
+#: or a quick reopen is a close followed by a new attach, so the grace has to cover that gap; a pane
+#: that is really closed leaves the Mini locked, the way macOS's own Screen Sharing leaves it.
+#: ``computer_use.host_display.lock_on_leave_s``; ``0`` turns the lock off.
+DEFAULT_LOCK_ON_LEAVE_S = 20.0
+MAX_LOCK_ON_LEAVE_S = 600.0
+
+
+def lock_on_leave_s() -> float:
+    """Seconds after the last viewer leaves before the console is locked; ``0.0`` = never lock.
+
+    Never raises. A malformed or negative value falls back to the default, so a config typo can't
+    leave the Mini unlocked behind a closed pane.
+    """
+    try:
+        raw = _cfg().get("lock_on_leave_s", DEFAULT_LOCK_ON_LEAVE_S)
+    except Exception:  # unreadable config: keep the safe default
+        logger.warning("computer_use.host_display.lock_on_leave_s unreadable; locking %ss after the "
+                       "last viewer leaves", DEFAULT_LOCK_ON_LEAVE_S, exc_info=True)
+        return DEFAULT_LOCK_ON_LEAVE_S
+    if isinstance(raw, bool):
+        return 0.0 if raw is False else DEFAULT_LOCK_ON_LEAVE_S
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_LOCK_ON_LEAVE_S
+    if value != value or value < 0:  # NaN / negative
+        return DEFAULT_LOCK_ON_LEAVE_S
+    return min(value, MAX_LOCK_ON_LEAVE_S)
+
+
+_LOGIN_FRAMEWORK = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
+
+
+def lock_console() -> bool:
+    """Lock the console the way macOS's own Screen Sharing does when a remote session ends.
+
+    ``SACLockScreenImmediate`` is the call loginwindow logs as "sent by ScreensharingAgent" when a
+    Screen Sharing viewer that logged in disconnects. True when the call ran and returned 0. The
+    caller still checks ``console_locked()`` afterwards, because only that shows the lock took.
+    """
+    import ctypes
+    try:
+        fn = ctypes.CDLL(_LOGIN_FRAMEWORK).SACLockScreenImmediate
+    except (OSError, AttributeError):
+        logger.warning("cannot load SACLockScreenImmediate from %s", _LOGIN_FRAMEWORK, exc_info=True)
+        return False
+    fn.restype = ctypes.c_int
+    fn.argtypes = []
+    return fn() == 0
+
+
 def password_env_name() -> str:
     """The env var holding the password: ``vnc_password_env``, a LITERAL variable name (no ``${...}``
     interpolation, no path or shell syntax), else the default. ``ValueError`` for anything else, so a

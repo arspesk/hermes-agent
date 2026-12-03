@@ -190,6 +190,8 @@ def _darwin(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(runtime, "host_display_mode", lambda: True)
     monkeypatch.setattr(display_layout, "displays", lambda **kw: list(DISPLAYS))
+    # These suites run on the Mini: no test may ever lock the real console.
+    monkeypatch.setattr(host_display, "lock_console", lambda: pytest.fail("a test reached the real console lock"))
     reset_lease()
     yield
     reset_lease()

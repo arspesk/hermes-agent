@@ -118,6 +118,59 @@ def _viewer_generation(key) -> int:
     return _viewer_generations.get(key, 0)
 
 
+#: The pending "lock the console" timer per host console. The last viewer's detach arms it, and the
+#: next attach cancels it: a display switch or a quick reopen is a detach followed by an attach, and
+#: neither may lock the Mini under the human who is still using it.
+_leave_locks: dict = {}
+#: How long after asking for the lock the bridge reads the console's state to confirm it took.
+_LOCK_CONFIRM_S = 1.0
+
+
+def _cancel_leave_lock(key) -> None:
+    task = _leave_locks.pop(key, None)
+    if task is not None and not task.done():
+        task.cancel()
+
+
+def _arm_leave_lock(key, delay: float) -> None:
+    _cancel_leave_lock(key)
+    task = asyncio.get_running_loop().create_task(_lock_after_leave(key, delay))
+    _leave_locks[key] = task
+
+
+async def _lock_after_leave(key, delay: float) -> None:
+    """Lock the console ``delay`` seconds after its last Screen pane viewer left, unless one came back.
+
+    The lock is asserted, not assumed: the console state is read before and after the call, and a
+    lock that didn't take is logged as an error.
+    """
+    from tools.bot_desktop import host_display
+    me = asyncio.current_task()
+    try:
+        await asyncio.sleep(delay)
+        if _attached_viewers.get(key, 0) > 0:
+            return
+        before = await asyncio.to_thread(host_display.console_locked)
+        if before is True:
+            _log.info("display ws: console already locked %.0fs after the last viewer left", delay)
+            return
+        if _attached_viewers.get(key, 0) > 0:  # a viewer arrived while the state was being read
+            return
+        called = await asyncio.to_thread(host_display.lock_console)
+        await asyncio.sleep(_LOCK_CONFIRM_S)
+        after = await asyncio.to_thread(host_display.console_locked)
+        if after is True:
+            _log.info("display ws: locked the console %.0fs after the last viewer left", delay)
+        else:
+            _log.error("display ws: could not lock the console after the last viewer left "
+                       "(call_ok=%s locked=%s)", called, after)
+    except asyncio.CancelledError:
+        pass
+    finally:
+        if _leave_locks.get(key) is me:
+            _leave_locks.pop(key, None)
+
+
 def _lease_stamp(path: Optional[Path]):
     """A cheap fingerprint of the authoritative lease file the input gate is verified against.
 
@@ -992,6 +1045,8 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
     # From here until teardown this viewer counts toward the host's attached viewers; the poll
     # above reads that count to decide whether an edge is evidence for this connection.
     _attach_viewer(viewers_key)
+    if host_mode:
+        _cancel_leave_lock(viewers_key)  # a display switch or a reopen: the human is still here
     _log.info("display ws connect: viewer=%s profile=%s transport=%s",
               _viewer_label(viewer_id), profile_home, "remote" if endpoint is not None else "local")
     try:
@@ -1016,6 +1071,11 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 _log.debug("display ws ended: %r", exc)
     finally:
         _detach_viewer(viewers_key)
+        if host_mode and _attached_viewers.get(viewers_key, 0) == 0:
+            from tools.bot_desktop import host_display as _host_display
+            lock_delay = _host_display.lock_on_leave_s()
+            if lock_delay > 0:
+                _arm_leave_lock(viewers_key, lock_delay)
         span = stats["last_frame_at"] - stats["first_frame_at"]
         fps = (stats["frames"] - 1) / span if stats["frames"] > 1 and span > 0 else 0.0
         # Frames this viewer's own pipeline cut and sent. ``stats["frames"]`` also counts the
