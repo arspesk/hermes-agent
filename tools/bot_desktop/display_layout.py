@@ -8,7 +8,7 @@ rect of each display *in that framebuffer* — and Apple's server does not tell 
 
 Two independent sources are combined:
 
-* CoreGraphics (ctypes, no PyObjC needed) gives each active display's global point bounds
+* CoreGraphics (ctypes, no PyObjC needed) gives each connected display's global point bounds
   (``CGDisplayBounds``), its native pixel size (``CGDisplayPixelsWide/High``) and whether it
   is the main display. Display IDs are stable for a boot and are what the picker sends back.
 * ``system_profiler SPDisplaysDataType -json`` gives the human name for the same
@@ -116,11 +116,21 @@ def _native_pixels(cg, display_id: int) -> tuple[int, int]:
 
 
 def _coregraphics_displays() -> list[DisplayInfo]:
-    """Active displays straight from CoreGraphics. No screen-recording permission is involved."""
+    """Connected displays straight from CoreGraphics. No screen-recording permission is involved.
+
+    ONLINE, not active: a display that is asleep is not "active", and once the Mini locks by display
+    sleep its displays are asleep whenever the Screen pane connects (the console wakes them a beat
+    later). The active list was empty then, so the pane lost its picker and its input and showed the
+    raw merged framebuffer (2026-12-03 20:01). screensharingd's framebuffer still holds sleeping
+    displays, and their bounds and modes read the same asleep. A display that mirrors another draws
+    nothing of its own, so it is left out, as the active list leaves it out.
+    """
     cg = _library()
-    cg.CGGetActiveDisplayList.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+    cg.CGGetOnlineDisplayList.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
                                           ctypes.POINTER(ctypes.c_uint32)]
-    cg.CGGetActiveDisplayList.restype = ctypes.c_int32
+    cg.CGGetOnlineDisplayList.restype = ctypes.c_int32
+    cg.CGDisplayMirrorsDisplay.argtypes = [ctypes.c_uint32]
+    cg.CGDisplayMirrorsDisplay.restype = ctypes.c_uint32
     cg.CGDisplayBounds.argtypes = [ctypes.c_uint32]
     cg.CGDisplayBounds.restype = _CGRect
     cg.CGDisplayPixelsWide.argtypes = [ctypes.c_uint32]
@@ -144,12 +154,14 @@ def _coregraphics_displays() -> list[DisplayInfo]:
 
     ids = (ctypes.c_uint32 * 16)()
     count = ctypes.c_uint32(0)
-    if cg.CGGetActiveDisplayList(16, ids, ctypes.byref(count)) != 0:
-        raise OSError("CGGetActiveDisplayList failed")
+    if cg.CGGetOnlineDisplayList(16, ids, ctypes.byref(count)) != 0:
+        raise OSError("CGGetOnlineDisplayList failed")
     main_id = int(cg.CGMainDisplayID())
     displays: list[DisplayInfo] = []
     for index in range(count.value):
         display_id = int(ids[index])
+        if cg.CGDisplayMirrorsDisplay(display_id) != 0:  # kCGNullDirectDisplay = mirrors nothing
+            continue
         bounds = cg.CGDisplayBounds(display_id)
         pixels = _native_pixels(cg, display_id)
         displays.append(DisplayInfo(
