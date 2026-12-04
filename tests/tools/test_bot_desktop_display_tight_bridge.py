@@ -192,6 +192,13 @@ def _darwin(monkeypatch, tmp_path):
     monkeypatch.setattr(display_layout, "displays", lambda **kw: list(DISPLAYS))
     # These suites run on the Mini: no test may ever lock the real console.
     monkeypatch.setattr(host_display, "lock_console", lambda: pytest.fail("a test reached the real console lock"))
+    # Nor start or stop his real screensaver: suites that test it stub all four.
+    monkeypatch.setattr(host_display, "screensaver_on_leave", lambda: False)
+    monkeypatch.setattr(host_display, "screensaver_running", lambda: False)
+    monkeypatch.setattr(host_display, "start_screensaver",
+                        lambda: pytest.fail("a test reached the real screensaver start"))
+    monkeypatch.setattr(host_display, "stop_screensaver",
+                        lambda: pytest.fail("a test reached the real screensaver stop"))
     reset_lease()
     yield
     reset_lease()

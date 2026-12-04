@@ -171,6 +171,70 @@ async def _lock_after_leave(key, delay: float) -> None:
             _leave_locks.pop(key, None)
 
 
+#: How long the last viewer's connection stays open after it leaves, waiting for a display switch or
+#: a quick reopen (both re-attach within 0-2 s, gateway.log 2026-12-03) before the screensaver goes up.
+_SAVER_GRACE_S = 4.0
+#: How long to wait for a started screensaver to show up, and how long to let it take the screens.
+_SAVER_START_WAIT_S = 5.0
+_SAVER_SETTLE_S = 1.5
+_SAVER_POLL_S = 0.2
+
+
+async def _screensaver_before_release(key) -> None:
+    """The last viewer left: get the screensaver up BEFORE its upstream connection closes.
+
+    macOS's ScreensharingAgent locks the console as soon as the Screen Sharing client disconnects,
+    and the lock turns every display off 5-7 s later unless a screensaver is running. A screensaver
+    can't be started on a locked console, so it has to be running before that disconnect. Then it
+    keeps running behind the lock (the Wokyis flip clock stays up; verified 2026-12-03 21:24).
+
+    A display switch or a quick reopen is a detach plus an attach, so this waits out a grace
+    first. Any attach in the meantime (a viewer generation bump) means the human is still here.
+    """
+    from tools.bot_desktop import host_display
+    loop = asyncio.get_running_loop()
+    generation = _viewer_generation(key)
+
+    def came_back() -> bool:
+        return _viewer_generation(key) != generation
+
+    deadline = loop.time() + _SAVER_GRACE_S
+    while loop.time() < deadline:
+        if came_back():
+            return
+        await asyncio.sleep(_SAVER_POLL_S)
+    if came_back():
+        return
+    locked = await asyncio.to_thread(host_display.console_locked)
+    if locked is not False:
+        _log.info("display ws: no screensaver on leave, the console is %s",
+                  "already locked" if locked else "in an unknown state")
+        return
+    if await asyncio.to_thread(host_display.screensaver_running) is not True:
+        if came_back():
+            return
+        if not await asyncio.to_thread(host_display.start_screensaver):
+            _log.warning("display ws: could not start the screensaver on leave")
+            return
+        up = False
+        deadline = loop.time() + _SAVER_START_WAIT_S
+        while not up and loop.time() < deadline:
+            await asyncio.sleep(_SAVER_POLL_S)
+            up = await asyncio.to_thread(host_display.screensaver_running) is True
+        if not up:
+            _log.warning("display ws: the screensaver did not start within %.0fs of the last "
+                         "viewer leaving", _SAVER_START_WAIT_S)
+            return
+        await asyncio.sleep(_SAVER_SETTLE_S)  # let it take the screens before the lock lands
+    if came_back():
+        # A viewer arrived while it started: clear it so their keystrokes reach the console.
+        stopped = await asyncio.to_thread(host_display.stop_screensaver)
+        _log.info("display ws: a viewer came back while the screensaver started; cleared it "
+                  "(stopped=%s)", stopped)
+        return
+    _log.info("display ws: screensaver up before the last viewer's connection closed")
+
+
 def _lease_stamp(path: Optional[Path]):
     """A cheap fingerprint of the authoritative lease file the input gate is verified against.
 
@@ -385,6 +449,12 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
     # Every viewer attached to the same console shares this key, whichever profile opened it: the
     # sole-viewer test is about the HOST's viewers, not this pane's.
     viewers_key = endpoint if endpoint is not None else profile_home
+    # Screensaver handling (computer_use.host_display.screensaver_on_leave): ``up`` is the latest
+    # console poll's answer, so the input path never waits on a process lookup.
+    saver = {"on": False, "up": False}
+    if host_mode:
+        from tools.bot_desktop import host_display as _saver_host
+        saver["on"] = _saver_host.screensaver_on_leave()
     loop = asyncio.get_running_loop()
     evicted = asyncio.Event()
     # One lock around every viewer-bound write: the painter, the raw pumps and the control frames
@@ -954,6 +1024,15 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             except ValueError as exc:
                 await close_viewer(_CLOSE_PROTOCOL, str(exc)[:100])
                 return
+            if (saver["up"] and allowed["input"] and not _view_only()
+                    and any(frame.is_input for frame in frames)):
+                # Keys typed through Screen Sharing never reach the lock screen while the
+                # screensaver runs, and VNC input doesn't dismiss it: clear it before this input lands.
+                saver["up"] = False
+                from tools.bot_desktop import host_display as _saver_host
+                stopped = await asyncio.to_thread(_saver_host.stop_screensaver)
+                _log.info("display ws: cleared the screensaver for viewer=%s's input (stopped=%s)",
+                          _viewer_label(viewer_id), stopped)
             try:
                 wrote = _write_frames(writer, frames, profile_key=profile_home, viewer_id=viewer_id,
                                       view_only=_view_only(), route=_route)
@@ -1016,6 +1095,8 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 state = await asyncio.to_thread(host_display.host_state)
             except Exception:  # ioreg is best effort; never end a stream over it
                 state = None
+            if saver["on"]:
+                saver["up"] = await asyncio.to_thread(host_display.screensaver_running) is True
             payload = {
                 "op": "host_state",
                 "locked": None if state is None else state["locked"],
@@ -1071,11 +1152,7 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 _log.debug("display ws ended: %r", exc)
     finally:
         _detach_viewer(viewers_key)
-        if host_mode and _attached_viewers.get(viewers_key, 0) == 0:
-            from tools.bot_desktop import host_display as _host_display
-            lock_delay = _host_display.lock_on_leave_s()
-            if lock_delay > 0:
-                _arm_leave_lock(viewers_key, lock_delay)
+        last_out = host_mode and _attached_viewers.get(viewers_key, 0) == 0
         span = stats["last_frame_at"] - stats["first_frame_at"]
         fps = (stats["frames"] - 1) / span if stats["frames"] > 1 and span > 0 else 0.0
         # Frames this viewer's own pipeline cut and sent. ``stats["frames"]`` also counts the
@@ -1093,6 +1170,18 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                   stats["code"] if stats["code"] is not None else "-",
                   stats["reason"] or "-")
         unsubscribe()
+        cancelled = None
+        if last_out and saver["on"]:
+            # Before the upstream socket closes: that close is what makes macOS lock the console.
+            try:
+                await _screensaver_before_release(viewers_key)
+            except asyncio.CancelledError as exc:  # shutdown: finish the teardown, then honour it
+                cancelled = exc
+        if last_out and _attached_viewers.get(viewers_key, 0) == 0:
+            from tools.bot_desktop import host_display as _host_display
+            lock_delay = _host_display.lock_on_leave_s()
+            if lock_delay > 0:
+                _arm_leave_lock(viewers_key, lock_delay)
         writer.close()
         try:
             await writer.wait_closed()
@@ -1109,3 +1198,5 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
             await ws.close()
         except Exception:  # already closed by the peer or by an eviction
             pass
+        if cancelled is not None:
+            raise cancelled

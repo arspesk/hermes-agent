@@ -141,6 +141,75 @@ def lock_console() -> bool:
     return fn() == 0
 
 
+#: ``computer_use.host_display.screensaver_on_leave``. When the Screen pane's last viewer leaves an
+#: unlocked console, the bridge starts the screensaver before that connection closes. The next
+#: viewer's first input clears it again. Off by default.
+_TRUE_WORDS = {"1", "true", "yes", "on"}
+_SCREENSAVER_APP = "ScreenSaverEngine"
+
+
+def screensaver_on_leave() -> bool:
+    """Whether the bridge puts the screensaver up behind a closing pane. Never raises; off on doubt."""
+    try:
+        raw = _cfg().get("screensaver_on_leave", False)
+    except Exception:
+        logger.warning("computer_use.host_display.screensaver_on_leave unreadable; leaving the "
+                       "screensaver alone", exc_info=True)
+        return False
+    if isinstance(raw, str):
+        return raw.strip().lower() in _TRUE_WORDS
+    return raw is True
+
+
+def screensaver_running() -> Optional[bool]:
+    """True while the screensaver engine runs; ``None`` when pgrep could not tell."""
+    try:
+        done = subprocess.run(["/usr/bin/pgrep", "-x", _SCREENSAVER_APP], capture_output=True,
+                              check=False, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return {0: True, 1: False}.get(done.returncode)
+
+
+def start_screensaver() -> bool:
+    """Start the screensaver from the console user's session, like ``open -a ScreenSaverEngine``.
+
+    It only starts on an UNLOCKED console. On a locked one the engine quits at once
+    (``screenSaverDied status : 0``), and loginwindow ignores ``SACScreenSaverStartNow``
+    (both probed 2026-12-03). True when ``open`` succeeded; the caller confirms with
+    :func:`screensaver_running`.
+    """
+    try:
+        done = subprocess.run(["/usr/bin/open", "-a", _SCREENSAVER_APP], capture_output=True,
+                              check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        logger.warning("could not launch %s", _SCREENSAVER_APP, exc_info=True)
+        return False
+    return done.returncode == 0
+
+
+def stop_screensaver() -> bool:
+    """End a running screensaver, so a pane's keystrokes reach the lock screen's password field.
+
+    While the screensaver runs, keys typed through Screen Sharing never reach the password field
+    (each logs "View is hidden"), and VNC input does not dismiss the saver the way a real key
+    does. Killing the engine leaves the console locked (``screenSaverDied status : 15``). True once
+    it is gone.
+    """
+    import time
+    try:
+        subprocess.run(["/usr/bin/pkill", "-x", _SCREENSAVER_APP], capture_output=True, check=False,
+                       timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        logger.warning("could not stop %s", _SCREENSAVER_APP, exc_info=True)
+        return False
+    for _ in range(20):
+        if screensaver_running() is False:
+            return True
+        time.sleep(0.1)
+    return False
+
+
 def password_env_name() -> str:
     """The env var holding the password: ``vnc_password_env``, a LITERAL variable name (no ``${...}``
     interpolation, no path or shell syntax), else the default. ``ValueError`` for anything else, so a
